@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -29,6 +30,7 @@ namespace sraw {
 static constexpr uint32_t kFrameMagicFRM3 = 0x334D5246U; // "FRM3" LE
 static constexpr uint32_t kChunkMagicAUD3 = 0x33445541U; // "AUD3" LE (embedded 48 kHz PCM audio chunk)
 static constexpr uint32_t kPrefsMagicSRWP = 0x53525750U; // "SRWP" LE (Premiere Source Settings prefs)
+static constexpr uint32_t kRdc7Magic      = 0x37434452U; // "RDC7" LE (12-bit VBR SRAW LT v3 payload)
 static constexpr uint32_t kDefaultHeaderBytes = 4096U;
 static constexpr uint32_t kMinHeaderBytes = 416U;
 static constexpr uint32_t kMaxHeaderBytes = 65536U;
@@ -880,17 +882,22 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
     info.active_h &= ~1U;
 
     if (info.raw_fmt == 0U) {
+        uint8_t p4[4] = {0};
+        uint64_t p0_off = static_cast<uint64_t>(info.header_size ? info.header_size : kDefaultHeaderBytes) +
+                          static_cast<uint64_t>(info.frame_hdr_size ? info.frame_hdr_size : kDefaultFrameHdrBytes);
         uint64_t lt4_bytes = static_cast<uint64_t>(info.width / 64U) * (info.height / 2U) * 60ULL;
         uint64_t lt5_bytes = static_cast<uint64_t>(info.width / 64U) * (info.height / 2U) * 64ULL;
-        if (info.frame_bytes >= static_cast<uint64_t>(info.width) * info.height * 2ULL) info.raw_fmt = 16U;
+        if (p0_off + 4ULL <= info.file_size && pread_exact(fd, p4, 4, p0_off) && rd_u32(p4) == kRdc7Magic) info.raw_fmt = 7U;
+        else if (info.frame_bytes >= static_cast<uint64_t>(info.width) * info.height * 2ULL) info.raw_fmt = 16U;
         else if (info.frame_bytes == lt4_bytes) info.raw_fmt = 4U;
         else if (info.frame_bytes == lt5_bytes) info.raw_fmt = 5U;
         else info.raw_fmt = 6U;
     }
-    if (info.raw_fmt != 4U && info.raw_fmt != 5U && info.raw_fmt != 6U && (info.raw_fmt < 13U || info.raw_fmt > 16U)) {
+    if (info.raw_fmt != 4U && info.raw_fmt != 5U && info.raw_fmt != 6U && info.raw_fmt != 7U &&
+        (info.raw_fmt < 13U || info.raw_fmt > 16U)) {
         return false;
     }
-    if ((info.raw_fmt == 4U || info.raw_fmt == 5U || info.raw_fmt == 6U) && (info.width % 64U) != 0U) {
+    if ((info.raw_fmt >= 4U && info.raw_fmt <= 7U) && (info.width % 64U) != 0U) {
         return false;
     }
     if (info.fps_num == 0 || info.fps_den == 0) {
@@ -905,7 +912,7 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
     }
     if (info.black_level == 0U) info.black_level = 512U;
     if (info.white_level <= info.black_level) info.white_level = 65535U;
-    if (info.bit_depth == 0U) info.bit_depth = (info.raw_fmt == 4U || info.raw_fmt == 5U || info.raw_fmt == 6U) ? 12U : 16U;
+    if (info.bit_depth == 0U) info.bit_depth = (info.raw_fmt >= 4U && info.raw_fmt <= 7U) ? 12U : 16U;
     if (info.wb_kelvin < 1800U || info.wb_kelvin > 15000U) info.wb_kelvin = 5500U;
     if (info.iso == 0U) info.iso = ((info.color_hint & 4U) != 0U) ? 800U : 640U;
     if (info.shutter_num == 0U || info.shutter_den == 0U) {
@@ -2037,7 +2044,654 @@ static inline void transcode_rdc6_to_rdc5_lt(
     }
 }
 
-// Decode full RDC4 (legacy LT), RDC5 (SRAW LT v2), RDC6 (SRAW HQ), or RAW16 frame into contiguous 16-bit RGGB Bayer array
+// ---------- RDC7 (SRAW LT v3, raw_fmt = 7, 1-Pass Sub-Range Boosted Green + C-G Chroma-Diff VBR) ----------
+static constexpr int32_t kRdc7CStep1[16] = {
+    0, 2, 4, 7, 12, 20, 32, 48, 70, 100, 140, 200, 280, 400, 560, 800
+};
+
+struct Rdc7HalfDec {
+    int32_t g_lo[32];
+    int32_t g_mid[32];
+    int32_t g_hi[32];
+    int32_t dc_b12[32];
+    uint8_t b_mode;
+    uint8_t c_mode;
+};
+
+static inline uint32_t rdc7_half_byte_len(uint8_t mb) {
+    static constexpr uint8_t kBBytes[8] = { 2U, 7U, 11U, 15U, 19U, 20U, 20U, 20U };
+    static constexpr uint8_t kCBytes[4] = { 2U, 3U, 6U, 12U };
+    return 1U + static_cast<uint32_t>(kBBytes[mb & 7U]) + static_cast<uint32_t>(kCBytes[(mb >> 4) & 3U]);
+}
+
+static inline uint32_t decode_rdc7_half(
+    const uint8_t *in,
+    uint32_t avail,
+    const RdcTables &tbl,
+    Rdc7HalfDec &u)
+{
+    if (avail < 5U) {
+        std::memset(&u, 0, sizeof(u));
+        return avail;
+    }
+    uint8_t mb = in[0];
+    uint32_t need = rdc7_half_byte_len(mb);
+    if (need > avail) {
+        std::memset(&u, 0, sizeof(u));
+        return avail;
+    }
+    uint32_t b_mode  = mb & 7U;
+    uint32_t b_sh_hi = (mb >> 3) & 1U;
+    uint32_t c_mode  = (mb >> 4) & 3U;
+    uint32_t pos = 1U;
+    u.b_mode = static_cast<uint8_t>(b_mode);
+    u.c_mode = static_cast<uint8_t>(c_mode);
+
+    if (b_mode == 0U) {
+        int32_t b_x2 = std::clamp<int32_t>(static_cast<int32_t>(rd_u16(in + pos)) << 1, 0, 32768);
+        pos += 2U;
+        for (int k = 0; k < 32; ++k) u.g_lo[k] = u.g_mid[k] = u.g_hi[k] = b_x2;
+    } else if (b_mode <= 4U) {
+        uint32_t bh = static_cast<uint32_t>(in[pos]) |
+                      (static_cast<uint32_t>(in[pos + 1U]) << 8) |
+                      (static_cast<uint32_t>(in[pos + 2U]) << 16);
+        pos += 3U;
+        uint32_t b_imin   = bh & 31U;
+        int32_t  b_x2     = static_cast<int32_t>(((bh >> 5) & 0x3FFFU) << 1);
+        uint32_t b_step   = (bh >> 19) & 0xFU;
+        uint32_t b_sub_sh = ((bh >> 23) & 1U) | (b_sh_hi << 1);
+        int32_t  b_sc     = kScale14X2[b_step];
+
+        uint8_t vb_lo[32] = {0}, vb_mid[32] = {0}, vb_hi[32] = {0};
+        if (b_mode == 1U) {
+            uint32_t pk = rd_u32(in + pos);
+            pos += 4U;
+            for (int i = 0; i < 31; ++i) {
+                uint32_t q = (pk >> i) & 1U;
+                vb_lo[i]  = static_cast<uint8_t>((q * 128U) >> b_sub_sh);
+                vb_mid[i] = static_cast<uint8_t>((q * 128U + 64U) >> b_sub_sh);
+                vb_hi[i]  = static_cast<uint8_t>((q * 128U + 127U) >> b_sub_sh);
+            }
+        } else if (b_mode == 2U) {
+            uint64_t pk = rd_u64(in + pos);
+            pos += 8U;
+            for (int i = 0; i < 31; ++i) {
+                uint32_t q = static_cast<uint32_t>((pk >> (i * 2)) & 3ULL);
+                vb_lo[i]  = static_cast<uint8_t>((q * 64U) >> b_sub_sh);
+                vb_mid[i] = static_cast<uint8_t>((q * 64U + 32U) >> b_sub_sh);
+                vb_hi[i]  = static_cast<uint8_t>((q * 64U + 63U) >> b_sub_sh);
+            }
+        } else if (b_mode == 3U) {
+            for (int g = 0; g < 4; ++g) {
+                uint32_t pk = static_cast<uint32_t>(in[pos]) |
+                              (static_cast<uint32_t>(in[pos + 1U]) << 8) |
+                              (static_cast<uint32_t>(in[pos + 2U]) << 16);
+                pos += 3U;
+                for (int j = 0; j < 8; ++j) {
+                    int idx = g * 8 + j;
+                    if (idx < 31) {
+                        uint32_t q = (pk >> (j * 3)) & 7U;
+                        vb_lo[idx]  = static_cast<uint8_t>((q * 32U) >> b_sub_sh);
+                        vb_mid[idx] = static_cast<uint8_t>((q * 32U + 16U) >> b_sub_sh);
+                        vb_hi[idx]  = static_cast<uint8_t>((q * 32U + 31U) >> b_sub_sh);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                uint8_t b = in[pos++];
+                uint32_t q0 = b & 0xFU, q1 = b >> 4;
+                vb_lo[i * 2]  = static_cast<uint8_t>((q0 * 16U) >> b_sub_sh);
+                vb_mid[i * 2] = static_cast<uint8_t>((q0 * 16U + 8U) >> b_sub_sh);
+                vb_hi[i * 2]  = static_cast<uint8_t>((q0 * 16U + 15U) >> b_sub_sh);
+                if (i * 2 + 1 < 31) {
+                    vb_lo[i * 2 + 1]  = static_cast<uint8_t>((q1 * 16U) >> b_sub_sh);
+                    vb_mid[i * 2 + 1] = static_cast<uint8_t>((q1 * 16U + 8U) >> b_sub_sh);
+                    vb_hi[i * 2 + 1]  = static_cast<uint8_t>((q1 * 16U + 15U) >> b_sub_sh);
+                }
+            }
+        }
+        const uint8_t *gb = tbl.imin_gather[b_imin];
+        for (int k = 0; k < 32; ++k) {
+            uint8_t bi = gb[k];
+            if (bi == 31U) {
+                u.g_lo[k] = u.g_mid[k] = u.g_hi[k] = std::clamp<int32_t>(b_x2, 0, 32768);
+            } else {
+                u.g_lo[k]  = std::clamp<int32_t>(b_x2 + static_cast<int32_t>(vb_lo[bi])  * b_sc, 0, 32768);
+                u.g_mid[k] = std::clamp<int32_t>(b_x2 + static_cast<int32_t>(vb_mid[bi]) * b_sc, 0, 32768);
+                u.g_hi[k]  = std::clamp<int32_t>(b_x2 + static_cast<int32_t>(vb_hi[bi])  * b_sc, 0, 32768);
+            }
+        }
+    } else {
+        uint64_t ghdr = rd_u64(in + pos);
+        const uint8_t *gp = in + pos + 8U;
+        pos += 20U;
+        for (int s = 0; s < 4; ++s) {
+            uint32_t sh = static_cast<uint32_t>((ghdr >> (s * 16)) & 0xFFFFU);
+            int32_t gmin = static_cast<int32_t>(sh & 0xFFFU);
+            int32_t gst  = kRdc5GStep7[(sh >> 12) & 0xFU];
+            uint32_t pk = static_cast<uint32_t>(gp[s * 3]) |
+                          (static_cast<uint32_t>(gp[s * 3 + 1]) << 8) |
+                          (static_cast<uint32_t>(gp[s * 3 + 2]) << 16);
+            for (int j = 0; j < 8; ++j) {
+                int k = s * 8 + j;
+                int32_t b12 = std::min<int32_t>(4095, gmin + static_cast<int32_t>((pk >> (j * 3)) & 7U) * gst);
+                u.g_lo[k] = u.g_mid[k] = u.g_hi[k] = b12 << 3;
+            }
+        }
+    }
+
+    if (c_mode == 0U) {
+        int32_t mean_dc = static_cast<int16_t>(rd_u16(in + pos));
+        pos += 2U;
+        for (int k = 0; k < 32; ++k) u.dc_b12[k] = mean_dc;
+    } else if (c_mode == 1U) {
+        uint32_t pk24 = static_cast<uint32_t>(in[pos]) |
+                        (static_cast<uint32_t>(in[pos + 1U]) << 8) |
+                        (static_cast<uint32_t>(in[pos + 2U]) << 16);
+        pos += 3U;
+        int32_t mL = static_cast<int32_t>(pk24 & 0xFFFU); if (mL & 0x800) mL -= 4096;
+        int32_t mR = static_cast<int32_t>((pk24 >> 12) & 0xFFFU); if (mR & 0x800) mR -= 4096;
+        for (int k = 0; k < 32; ++k) {
+            int32_t num = (2 * k - 15) * (mR - mL);
+            u.dc_b12[k] = std::clamp<int32_t>(mL + ((num >= 0) ? ((num + 16) / 32) : ((num - 16) / 32)), -2048, 2047);
+        }
+    } else if (c_mode == 2U) {
+        uint16_t chdr = rd_u16(in + pos);
+        uint32_t pk32 = rd_u32(in + pos + 2U);
+        pos += 6U;
+        int32_t cmin = static_cast<int32_t>(chdr & 0xFFFU); if (cmin & 0x800) cmin -= 4096;
+        int32_t cst  = kRdc7CStep1[(chdr >> 12) & 0xFU];
+        for (int k = 0; k < 32; ++k) u.dc_b12[k] = cmin + static_cast<int32_t>((pk32 >> k) & 1U) * cst;
+    } else {
+        uint32_t chdr = rd_u32(in + pos);
+        uint32_t cp0  = rd_u32(in + pos + 4U);
+        uint32_t cp1  = rd_u32(in + pos + 8U);
+        pos += 12U;
+        for (int s = 0; s < 2; ++s) {
+            uint32_t sh = (chdr >> (s * 16)) & 0xFFFFU;
+            int32_t cmin = static_cast<int32_t>(sh & 0xFFFU); if (cmin & 0x800) cmin -= 4096;
+            int32_t cst  = kRdc5CStep3[(sh >> 12) & 0xFU];
+            uint32_t pk  = (s == 0) ? cp0 : cp1;
+            for (int j = 0; j < 16; ++j) u.dc_b12[s * 16 + j] = cmin + static_cast<int32_t>((pk >> (j * 2)) & 3U) * cst;
+        }
+    }
+    return pos;
+}
+
+static inline void decode_rdc7_row(
+    const uint8_t *row_in,
+    uint32_t row_len,
+    uint32_t cols_tile,
+    const RdcTables &tbl,
+    uint16_t *dr0,
+    uint16_t *dr1)
+{
+    if (cols_tile == 0U || cols_tile > 128U) return;
+    Rdc7HalfDec h0[128], h1[128];
+    uint32_t p = 0U;
+    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+        p += decode_rdc7_half(row_in + p, (p < row_len) ? (row_len - p) : 0U, tbl, h0[ct]);
+        p += decode_rdc7_half(row_in + p, (p < row_len) ? (row_len - p) : 0U, tbl, h1[ct]);
+
+        int32_t gr0[32], gb0[32];
+        for (int k = 0; k < 32; ++k) {
+            gr0[k] = h0[ct].g_mid[k];
+            gb0[k] = h1[ct].g_mid[k];
+        }
+        for (int k = 0; k < 32; ++k) {
+            int32_t hb0 = (h0[ct].g_hi[k] - h0[ct].g_lo[k]) >> 1;
+            if (h0[ct].b_mode >= 1U && h0[ct].b_mode <= 2U && hb0 >= 8) {
+                int32_t vp = (gb0[k] + gb0[k < 31 ? (k + 1) : 31] + 1) >> 1;
+                int32_t hp = (gr0[k > 0 ? (k - 1) : 0] + 2 * gr0[k] + gr0[k < 31 ? (k + 1) : 31] + 2) >> 2;
+                int32_t tgt = (std::abs(vp - gr0[k]) <= hb0 + 120) ? ((vp + hp + 1) >> 1) : hp;
+                h0[ct].g_mid[k] = std::clamp<int32_t>(tgt, h0[ct].g_lo[k], h0[ct].g_hi[k]);
+            }
+            int32_t hb1 = (h1[ct].g_hi[k] - h1[ct].g_lo[k]) >> 1;
+            if (h1[ct].b_mode >= 1U && h1[ct].b_mode <= 2U && hb1 >= 8) {
+                int32_t vp = (gr0[k > 0 ? (k - 1) : 0] + gr0[k] + 1) >> 1;
+                int32_t hp = (gb0[k > 0 ? (k - 1) : 0] + 2 * gb0[k] + gb0[k < 31 ? (k + 1) : 31] + 2) >> 2;
+                int32_t tgt = (std::abs(vp - gb0[k]) <= hb1 + 120) ? ((vp + hp + 1) >> 1) : hp;
+                h1[ct].g_mid[k] = std::clamp<int32_t>(tgt, h1[ct].g_lo[k], h1[ct].g_hi[k]);
+            }
+        }
+    }
+
+    auto emit_half_row = [&](Rdc7HalfDec *hv, bool swap_ab, uint16_t *dst_row) {
+        for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+            Rdc7HalfDec &u = hv[ct];
+            if (u.b_mode == 0U) {
+                int32_t g_cur  = u.g_mid[0];
+                int32_t g_L_nb = (ct > 0U) ? hv[ct - 1U].g_mid[31] : g_cur;
+                int32_t g_R_nb = (ct + 1U < cols_tile) ? hv[ct + 1U].g_mid[0] : g_cur;
+                bool smL = (ct > 0U && std::abs(g_L_nb - g_cur) <= 320);
+                bool smR = (ct + 1U < cols_tile && std::abs(g_R_nb - g_cur) <= 320);
+                if (smL || smR) {
+                    int32_t eL = smL ? ((g_L_nb + g_cur + 1) >> 1) : g_cur;
+                    int32_t eR = smR ? ((g_R_nb + g_cur + 1) >> 1) : g_cur;
+                    for (int k = 0; k < 16; ++k) {
+                        u.g_mid[k] = std::clamp<int32_t>(eL + (((g_cur - eL) * (2 * k + 1) + 16) >> 5), 0, 32768);
+                    }
+                    for (int k = 16; k < 32; ++k) {
+                        u.g_mid[k] = std::clamp<int32_t>(g_cur + (((eR - g_cur) * (2 * (k - 16) + 1) + 16) >> 5), 0, 32768);
+                    }
+                }
+            }
+        }
+
+        for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+            const Rdc7HalfDec &u = hv[ct];
+            int32_t dc_cur = u.dc_b12[0];
+            bool smooth_L = (u.c_mode == 0U && ct > 0U && std::abs(hv[ct - 1U].dc_b12[31] - dc_cur) <= 48);
+            bool smooth_R = (u.c_mode == 0U && ct + 1U < cols_tile && std::abs(hv[ct + 1U].dc_b12[0] - dc_cur) <= 48);
+            int32_t edge_L = smooth_L ? ((hv[ct - 1U].dc_b12[31] + dc_cur) >> 1) : dc_cur;
+            int32_t edge_R = smooth_R ? ((hv[ct + 1U].dc_b12[0]  + dc_cur) >> 1) : dc_cur;
+
+            uint16_t *d64 = dst_row + ct * 64U;
+            for (int k = 0; k < 32; ++k) {
+                int32_t gx2 = u.g_mid[k];
+                int32_t ga_x2;
+                if (!swap_ab) {
+                    int32_t g_prev = (k > 0) ? u.g_mid[k - 1] : ((ct > 0U) ? hv[ct - 1U].g_mid[31] : gx2);
+                    ga_x2 = (g_prev + gx2 + 1) >> 1;
+                } else {
+                    int32_t g_next = (k < 31) ? u.g_mid[k + 1] : ((ct + 1U < cols_tile) ? hv[ct + 1U].g_mid[0] : gx2);
+                    ga_x2 = (gx2 + g_next + 1) >> 1;
+                }
+                int32_t dc = u.dc_b12[k];
+                if (u.c_mode == 0U && (smooth_L || smooth_R)) {
+                    if (k < 16) dc = edge_L + (((dc_cur - edge_L) * (2 * k + 1)) >> 5);
+                    else        dc = dc_cur + (((edge_R - dc_cur) * (2 * (k - 16) + 1)) >> 5);
+                }
+                int32_t ax2 = std::clamp<int32_t>(ga_x2 + dc * 8, 0, 32768);
+                if (!swap_ab) {
+                    d64[k * 2 + 0] = tbl.inv_compand_u16[ax2];
+                    d64[k * 2 + 1] = tbl.inv_compand_u16[gx2];
+                } else {
+                    d64[k * 2 + 0] = tbl.inv_compand_u16[gx2];
+                    d64[k * 2 + 1] = tbl.inv_compand_u16[ax2];
+                }
+            }
+        }
+    };
+    emit_half_row(h0, false, dr0);
+    emit_half_row(h1, true,  dr1);
+}
+
+static inline bool validate_rdc7_header(
+    const uint8_t *payload,
+    size_t payload_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t *out_rows_half = nullptr,
+    uint32_t *out_cols_tile = nullptr,
+    uint32_t *out_total_bytes = nullptr)
+{
+    if (!payload || (width % 64U) != 0U || (height & 1U) != 0U) return false;
+    uint32_t rows_half = height / 2U;
+    uint32_t cols_tile = width / 64U;
+    if (cols_tile == 0U || cols_tile > 128U || rows_half == 0U) return false;
+    size_t min_hdr = 16U + static_cast<size_t>(rows_half + 1U) * 4U;
+    if (payload_len < min_hdr) return false;
+    if (rd_u32(payload + 0) != kRdc7Magic || payload[4] != 1U) return false;
+    if (rd_u16(payload + 6) != rows_half || rd_u16(payload + 8) != cols_tile) return false;
+    uint32_t total_bytes = rd_u32(payload + 12);
+    if (total_bytes < min_hdr || total_bytes > payload_len) return false;
+    uint32_t prev_off = rd_u32(payload + 16U);
+    if (prev_off < min_hdr || prev_off > total_bytes) return false;
+    for (uint32_t rh = 1U; rh <= rows_half; ++rh) {
+        uint32_t cur_off = rd_u32(payload + 16U + rh * 4U);
+        if (cur_off < prev_off || cur_off > total_bytes) return false;
+        prev_off = cur_off;
+    }
+    if (out_rows_half) *out_rows_half = rows_half;
+    if (out_cols_tile) *out_cols_tile = cols_tile;
+    if (out_total_bytes) *out_total_bytes = total_bytes;
+    return true;
+}
+
+static inline uint32_t encode_rdc7_half_portable(
+    const uint8_t half[64],
+    bool swap_ab,
+    const RdcTables &tbl,
+    uint8_t *out)
+{
+    static constexpr uint8_t kBModeSh[16] = { 0, 0, 0, 1, 1, 1, 2, 2, 3, 5, 5, 5, 5, 5, 5, 5 };
+    static constexpr uint8_t kBModeHi[16] = { 0, 0, 1, 1, 1, 2, 2, 3, 5, 5, 5, 5, 5, 5, 5, 5 };
+
+    uint64_t w0     = rd_u64(half);
+    uint32_t b_step = static_cast<uint32_t>((w0 >> 59) & 0xFU);
+    uint32_t b_b14  = static_cast<uint32_t>((w0 >> 45) & 0x3FFFU);
+    uint32_t b_imin = static_cast<uint32_t>((w0 >> 40) & 31U);
+    int32_t  b_sc   = kScale14X2[b_step];
+
+    uint32_t a_step = static_cast<uint32_t>((w0 >> 28) & 0xFU);
+    uint32_t a_b14  = static_cast<uint32_t>((w0 >> 14) & 0x3FFFU);
+    uint32_t a_imin = static_cast<uint32_t>((w0 >> 9) & 31U);
+    int32_t  a_sc   = kScale14X2[a_step];
+
+    uint8_t vb[32] = {0};
+    uint32_t max_vb = 0U;
+    for (int i = 0; i < 31; ++i) {
+        vb[i] = half[kIdxB[i]];
+        if (vb[i] > max_vb) max_vb = vb[i];
+    }
+
+    uint8_t buf29[29] = {0};
+    buf29[0] = static_cast<uint8_t>(half[1] & 1U);
+    buf29[1] = half[0];
+    for (int i = 0; i < 26; ++i) buf29[2 + i] = half[kIdxA[i]];
+    uint8_t va[32] = {0};
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t *gp = buf29 + g * 7;
+        uint8_t *vp = va + g * 8;
+        vp[0] = static_cast<uint8_t>(((gp[0] << 6) | (gp[1] >> 2)) & 0x7FU);
+        vp[1] = static_cast<uint8_t>(((gp[1] << 5) | (gp[2] >> 3)) & 0x7FU);
+        vp[2] = static_cast<uint8_t>(((gp[2] << 4) | (gp[3] >> 4)) & 0x7FU);
+        vp[3] = static_cast<uint8_t>(((gp[3] << 3) | (gp[4] >> 5)) & 0x7FU);
+        vp[4] = static_cast<uint8_t>(((gp[4] << 2) | (gp[5] >> 6)) & 0x7FU);
+        vp[5] = static_cast<uint8_t>(((gp[5] << 1) | (gp[6] >> 7)) & 0x7FU);
+        vp[6] = static_cast<uint8_t>(gp[6] & 0x7FU);
+        vp[7] = static_cast<uint8_t>((gp[7] >> 1) & 0x7FU);
+    }
+    va[31] = 0U;
+
+    uint32_t b_sub_sh  = 0U;
+    uint32_t b_span_x2 = 255U * static_cast<uint32_t>(b_sc);
+    if (b_step == 0U) {
+        b_span_x2 = max_vb * 2U;
+        b_sub_sh  = (max_vb < 32U) ? 3U : ((max_vb < 64U) ? 2U : ((max_vb < 128U) ? 1U : 0U));
+    }
+    bool deep_sh = (((b_b14 << 1) + b_span_x2) < 6800U);
+
+    uint32_t b_mode = deep_sh ? kBModeSh[b_step] : kBModeHi[b_step];
+    uint32_t g0_lim = deep_sh ? 600U : 260U;
+    uint32_t g1_lim = deep_sh ? 1400U : 680U;
+    if (b_span_x2 <= g0_lim) b_mode = 0U;
+    else if (b_mode == 0U)   b_mode = (b_span_x2 <= g1_lim) ? 1U : 2U;
+
+    const uint8_t *gb = tbl.imin_gather[b_imin];
+    const uint8_t *ga = tbl.imin_gather[a_imin];
+    int32_t gt[32], gr[32], a12[32];
+    for (int k = 0; k < 32; ++k) {
+        int32_t bx2 = std::clamp<int32_t>(static_cast<int32_t>(b_b14 << 1) + static_cast<int32_t>(vb[gb[k]]) * b_sc, 0, 32768);
+        int32_t ax2 = std::clamp<int32_t>(static_cast<int32_t>(a_b14 << 1) + static_cast<int32_t>(va[ga[k]]) * a_sc, 0, 32768);
+        gt[k]  = std::min<int32_t>(4095, (bx2 + 4) >> 3);
+        a12[k] = std::min<int32_t>(4095, (ax2 + 4) >> 3);
+    }
+
+    uint32_t pos = 1U;
+    if (b_mode == 0U) {
+        b_sub_sh = 0U;
+        uint32_t sum_vb = 0U;
+        for (int i = 0; i < 31; ++i) sum_vb += vb[i];
+        uint32_t b_mean_b14 = std::min<uint32_t>(16383U, b_b14 + ((((sum_vb + 16U) >> 5) * static_cast<uint32_t>(b_sc) + 1U) >> 1));
+        wr_u16(out + pos, static_cast<uint16_t>(b_mean_b14));
+        pos += 2U;
+        int32_t fb12 = static_cast<int32_t>(std::min<uint32_t>(4095U, (b_mean_b14 + 2U) >> 2));
+        for (int k = 0; k < 32; ++k) gr[k] = fb12;
+    } else if (b_mode <= 3U) {
+        uint32_t bh = (b_imin & 31U) | ((b_b14 & 0x3FFFU) << 5) | ((b_step & 0xFU) << 19) | ((b_sub_sh & 1U) << 23);
+        out[pos + 0] = static_cast<uint8_t>(bh);
+        out[pos + 1] = static_cast<uint8_t>(bh >> 8);
+        out[pos + 2] = static_cast<uint8_t>(bh >> 16);
+        pos += 3U;
+        uint8_t rvb[32] = {0};
+        if (b_mode == 1U) {
+            uint32_t pk1 = 0U;
+            for (int i = 0; i < 31; ++i) {
+                uint32_t q = (static_cast<uint32_t>(vb[i]) << b_sub_sh) >> 7;
+                if (q > 1U) q = 1U;
+                pk1 |= (q << i);
+                rvb[i] = static_cast<uint8_t>((q * 128U + 64U) >> b_sub_sh);
+            }
+            wr_u32(out + pos, pk1);
+            pos += 4U;
+        } else if (b_mode == 2U) {
+            uint64_t pk2 = 0ULL;
+            for (int i = 0; i < 31; ++i) {
+                uint32_t q = (static_cast<uint32_t>(vb[i]) << b_sub_sh) >> 6;
+                if (q > 3U) q = 3U;
+                pk2 |= (static_cast<uint64_t>(q) << (i * 2));
+                rvb[i] = static_cast<uint8_t>((q * 64U + 32U) >> b_sub_sh);
+            }
+            wr_u64(out + pos, pk2);
+            pos += 8U;
+        } else {
+            for (int g = 0; g < 4; ++g) {
+                uint32_t pk3 = 0U;
+                for (int j = 0; j < 8; ++j) {
+                    int idx = g * 8 + j;
+                    uint32_t q = 0U;
+                    if (idx < 31) {
+                        q = (static_cast<uint32_t>(vb[idx]) << b_sub_sh) >> 5;
+                        if (q > 7U) q = 7U;
+                        rvb[idx] = static_cast<uint8_t>((q * 32U + 16U) >> b_sub_sh);
+                    }
+                    pk3 |= (q << (j * 3));
+                }
+                out[pos + 0] = static_cast<uint8_t>(pk3);
+                out[pos + 1] = static_cast<uint8_t>(pk3 >> 8);
+                out[pos + 2] = static_cast<uint8_t>(pk3 >> 16);
+                pos += 3U;
+            }
+        }
+        for (int k = 0; k < 32; ++k) {
+            uint8_t bi = gb[k];
+            int32_t bx2 = (bi == 31U)
+                ? std::clamp<int32_t>(static_cast<int32_t>(b_b14 << 1), 0, 32768)
+                : std::clamp<int32_t>(static_cast<int32_t>(b_b14 << 1) + static_cast<int32_t>(rvb[bi]) * b_sc, 0, 32768);
+            gr[k] = std::min<int32_t>(4095, (bx2 + 4) >> 3);
+        }
+    } else {
+        b_sub_sh = 0U;
+        b_mode   = 5U;
+        uint64_t ghdr = 0ULL;
+        uint8_t pk_bytes[12] = {0};
+        for (int s = 0; s < 4; ++s) {
+            int32_t gmin = 4095, gmax = 0;
+            for (int j = 0; j < 8; ++j) {
+                int32_t v = gt[s * 8 + j];
+                if (v < gmin) gmin = v;
+                if (v > gmax) gmax = v;
+            }
+            uint32_t si = 15U;
+            for (uint32_t i = 0; i < 16U; ++i) {
+                if (7 * kRdc5GStep7[i] >= (gmax - gmin)) { si = i; break; }
+            }
+            int32_t gst = kRdc5GStep7[si];
+            ghdr |= (static_cast<uint64_t>((gmin & 0xFFF) | (si << 12)) << (s * 16));
+            uint32_t pk = 0U;
+            for (int j = 0; j < 8; ++j) {
+                int32_t v = gt[s * 8 + j];
+                uint32_t q = (gst > 0) ? static_cast<uint32_t>(std::clamp<int32_t>((v - gmin + (gst >> 1)) / gst, 0, 7)) : 0U;
+                pk |= (q << (j * 3));
+                gr[s * 8 + j] = std::min<int32_t>(4095, gmin + static_cast<int32_t>(q) * gst);
+            }
+            pk_bytes[s * 3 + 0] = static_cast<uint8_t>(pk);
+            pk_bytes[s * 3 + 1] = static_cast<uint8_t>(pk >> 8);
+            pk_bytes[s * 3 + 2] = static_cast<uint8_t>(pk >> 16);
+        }
+        wr_u64(out + pos, ghdr);
+        std::memcpy(out + pos + 8U, pk_bytes, 12U);
+        pos += 20U;
+    }
+
+    int32_t dc[32], dc_tmp[32];
+    for (int k = 0; k < 32; ++k) {
+        int32_t gat = (!swap_ab) ? ((k > 0) ? ((gt[k - 1] + gt[k]) >> 1) : gt[0])
+                                 : ((k < 31) ? ((gt[k] + gt[k + 1]) >> 1) : gt[31]);
+        dc[k] = std::clamp<int32_t>(a12[k] - gat, -2048, 2047);
+    }
+    int32_t cthr = deep_sh ? 140 : 72;
+    for (int k = 0; k < 32; ++k) {
+        int32_t L = dc[k > 0 ? (k - 1) : 0];
+        int32_t R = dc[k < 31 ? (k + 1) : 31];
+        if (std::abs(dc[k] - L) <= cthr && std::abs(dc[k] - R) <= cthr) {
+            int32_t lr = (L + R + 1) >> 1;
+            dc_tmp[k] = (dc[k] + lr + 1) >> 1;
+        } else {
+            dc_tmp[k] = dc[k];
+        }
+    }
+    for (int k = 0; k < 32; ++k) dc[k] = dc_tmp[k];
+
+    auto calc_bounds = [&](int32_t &cm0, int32_t &cx0, int32_t &cm1, int32_t &cx1) {
+        cm0 = 2047; cx0 = -2048; cm1 = 2047; cx1 = -2048;
+        for (int k = 0; k < 16; ++k) {
+            cm0 = std::min(cm0, dc[k]);      cx0 = std::max(cx0, dc[k]);
+            cm1 = std::min(cm1, dc[16 + k]); cx1 = std::max(cx1, dc[16 + k]);
+        }
+    };
+    int32_t cm0, cx0, cm1, cx1;
+    calc_bounds(cm0, cx0, cm1, cx1);
+    uint32_t cg_flat = deep_sh ? 140U : 48U;
+    uint32_t cg_ramp = deep_sh ? 200U : 76U;
+    uint32_t cg_1bit = deep_sh ? 260U : 96U;
+    uint32_t tot_span = static_cast<uint32_t>(std::max(cx0, cx1) - std::min(cm0, cm1));
+    uint32_t max_sub  = static_cast<uint32_t>(std::max(cx0 - cm0, cx1 - cm1));
+
+    if (tot_span > cg_flat && max_sub > cg_ramp) {
+        for (int k = 0; k < 32; ++k) {
+            int32_t gar = (!swap_ab) ? ((k > 0) ? ((gr[k - 1] + gr[k]) >> 1) : gr[0])
+                                     : ((k < 31) ? ((gr[k] + gr[k + 1]) >> 1) : gr[31]);
+            dc[k] = std::clamp<int32_t>(a12[k] - gar, -2048, 2047);
+        }
+        calc_bounds(cm0, cx0, cm1, cx1);
+        tot_span = static_cast<uint32_t>(std::max(cx0, cx1) - std::min(cm0, cm1));
+    }
+
+    uint32_t c_mode = 0U;
+    if (tot_span <= cg_flat) {
+        c_mode = 0U;
+        int32_t sum_dc = 0;
+        for (int k = 0; k < 32; ++k) sum_dc += dc[k];
+        int16_t mean_dc = static_cast<int16_t>((sum_dc >= 0) ? ((sum_dc + 16) >> 5) : ((sum_dc - 16) >> 5));
+        wr_u16(out + pos, static_cast<uint16_t>(mean_dc));
+        pos += 2U;
+    } else if (max_sub <= cg_ramp) {
+        c_mode = 1U;
+        int32_t sL = 0, sR = 0;
+        for (int k = 0; k < 16; ++k) { sL += dc[k]; sR += dc[16 + k]; }
+        int32_t mL = std::clamp<int32_t>((sL >= 0) ? ((sL + 8) >> 4) : ((sL - 8) >> 4), -2048, 2047);
+        int32_t mR = std::clamp<int32_t>((sR >= 0) ? ((sR + 8) >> 4) : ((sR - 8) >> 4), -2048, 2047);
+        uint32_t pk24 = (static_cast<uint32_t>(mL) & 0xFFFU) | ((static_cast<uint32_t>(mR) & 0xFFFU) << 12);
+        out[pos + 0] = static_cast<uint8_t>(pk24);
+        out[pos + 1] = static_cast<uint8_t>(pk24 >> 8);
+        out[pos + 2] = static_cast<uint8_t>(pk24 >> 16);
+        pos += 3U;
+    } else if (tot_span <= cg_1bit) {
+        c_mode = 2U;
+        int32_t cm = std::min(cm0, cm1);
+        uint32_t csi = 15U;
+        for (uint32_t i = 0; i < 16U; ++i) {
+            if (kRdc7CStep1[i] + (kRdc7CStep1[i] >> 1) >= static_cast<int32_t>(tot_span)) { csi = i; break; }
+        }
+        wr_u16(out + pos, static_cast<uint16_t>((static_cast<uint16_t>(cm) & 0xFFFU) | (csi << 12)));
+        int32_t thr = cm + (kRdc7CStep1[csi] >> 1);
+        uint32_t pk32 = 0U;
+        for (int k = 0; k < 32; ++k) {
+            if (dc[k] > thr) pk32 |= (1U << k);
+        }
+        wr_u32(out + pos + 2U, pk32);
+        pos += 6U;
+    } else {
+        c_mode = 3U;
+        auto pick_c3 = [](int32_t sp) -> uint32_t {
+            for (uint32_t i = 0; i < 16U; ++i) if (3 * kRdc5CStep3[i] >= sp) return i;
+            return 15U;
+        };
+        uint32_t csi0 = pick_c3(cx0 - cm0), csi1 = pick_c3(cx1 - cm1);
+        uint32_t chdr = (static_cast<uint32_t>((static_cast<uint16_t>(cm0) & 0xFFFU) | (csi0 << 12))) |
+                        (static_cast<uint32_t>((static_cast<uint16_t>(cm1) & 0xFFFU) | (csi1 << 12)) << 16);
+        wr_u32(out + pos, chdr);
+        for (int h = 0; h < 2; ++h) {
+            int32_t cm = (h == 0) ? cm0 : cm1;
+            int32_t cst = kRdc5CStep3[(h == 0) ? csi0 : csi1];
+            uint32_t pk32 = 0U;
+            for (int j = 0; j < 16; ++j) {
+                int32_t d = dc[h * 16 + j];
+                uint32_t q = (cst > 0) ? static_cast<uint32_t>(std::clamp<int32_t>((d - cm + (cst >> 1)) / cst, 0, 3)) : 0U;
+                pk32 |= (q << (j * 2));
+            }
+            wr_u32(out + pos + 4U + h * 4U, pk32);
+        }
+        pos += 12U;
+    }
+
+    out[0] = static_cast<uint8_t>((b_mode & 7U) | (((b_sub_sh >> 1) & 1U) << 3) | ((c_mode & 3U) << 4));
+    return pos;
+}
+
+static inline void transcode_rdc6_to_rdc7_lt(
+    const uint8_t *rdc6_src,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t> &out_rdc7)
+{
+    uint32_t rows_half = height / 2U;
+    uint32_t cols_tile = width / 64U;
+    const RdcTables &tbl = rdc_tables();
+
+    uint32_t hdr_bytes = (16U + (rows_half + 1U) * 4U + 15U) & ~15U;
+    uint32_t row_stride = ((cols_tile * 68U) + 63U) & ~63U;
+    std::vector<uint8_t> row_buf(static_cast<size_t>(rows_half) * row_stride, 0U);
+    std::vector<uint32_t> row_lens(rows_half, 0U);
+
+    auto encode_row = [&](uint32_t rh) {
+        const uint8_t *src_row = rdc6_src + static_cast<size_t>(rh) * cols_tile * 128U;
+        uint8_t *dst_row = row_buf.data() + static_cast<size_t>(rh) * row_stride;
+        uint32_t pos = 0U;
+        for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+            const uint8_t *tile = src_row + ct * 128U;
+            uint8_t h0[64], h1[64];
+            for (int blk = 0; blk < 8; ++blk) {
+                std::memcpy(h0 + blk * 8, tile + blk * 16 + 0, 8);
+                std::memcpy(h1 + blk * 8, tile + blk * 16 + 8, 8);
+            }
+            pos += encode_rdc7_half_portable(h0, false, tbl, dst_row + pos);
+            pos += encode_rdc7_half_portable(h1, true,  tbl, dst_row + pos);
+        }
+        while (pos & 3U) dst_row[pos++] = 0U;
+        row_lens[rh] = pos;
+    };
+
+#ifdef __APPLE__
+    uint8_t *p_rb = row_buf.data();
+    uint32_t *p_rl = row_lens.data();
+    (void)p_rb; (void)p_rl;
+    dispatch_apply(rows_half, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t rh) {
+        encode_row(static_cast<uint32_t>(rh));
+    });
+#else
+    for (uint32_t rh = 0; rh < rows_half; ++rh) encode_row(rh);
+#endif
+
+    uint32_t cur_off = hdr_bytes;
+    for (uint32_t rh = 0; rh < rows_half; ++rh) cur_off += row_lens[rh];
+    uint32_t total_bytes = (cur_off + 15U) & ~15U;
+
+    out_rdc7.assign(total_bytes, 0U);
+    wr_u32(out_rdc7.data() + 0,  kRdc7Magic);
+    out_rdc7[4] = 1U;
+    out_rdc7[5] = 0U;
+    wr_u16(out_rdc7.data() + 6,  static_cast<uint16_t>(rows_half));
+    wr_u16(out_rdc7.data() + 8,  static_cast<uint16_t>(cols_tile));
+    wr_u16(out_rdc7.data() + 10, 0U);
+    wr_u32(out_rdc7.data() + 12, total_bytes);
+
+    uint32_t wpos = hdr_bytes;
+    for (uint32_t rh = 0; rh < rows_half; ++rh) {
+        wr_u32(out_rdc7.data() + 16U + rh * 4U, wpos);
+        if (row_lens[rh] > 0U) {
+            std::memcpy(out_rdc7.data() + wpos, row_buf.data() + static_cast<size_t>(rh) * row_stride, row_lens[rh]);
+            wpos += row_lens[rh];
+        }
+    }
+    wr_u32(out_rdc7.data() + 16U + rows_half * 4U, wpos);
+}
+
+// Decode full RDC4 (legacy LT), RDC5 (SRAW LT v2), RDC6 (SRAW HQ), RDC7 (SRAW LT v3), or RAW16 frame into contiguous 16-bit RGGB Bayer array
 static inline bool decode_bayer_u16(
     const uint8_t *payload,
     size_t payload_len,
@@ -2046,6 +2700,28 @@ static inline bool decode_bayer_u16(
     uint32_t raw_fmt,
     uint16_t *out_bayer)
 {
+    if (raw_fmt == 7U) {
+        uint32_t rows_half = 0U, cols_tile = 0U;
+        if (!validate_rdc7_header(payload, payload_len, width, height, &rows_half, &cols_tile, nullptr)) {
+            return false;
+        }
+        const RdcTables &tbl = rdc_tables();
+        auto decode_lt7_row_pair = [&](uint32_t rh) {
+            uint32_t off0 = rd_u32(payload + 16U + rh * 4U);
+            uint32_t off1 = rd_u32(payload + 16U + (rh + 1U) * 4U);
+            uint16_t *d0 = out_bayer + static_cast<size_t>(rh * 2U + 0U) * width;
+            uint16_t *d1 = out_bayer + static_cast<size_t>(rh * 2U + 1U) * width;
+            decode_rdc7_row(payload + off0, off1 - off0, cols_tile, tbl, d0, d1);
+        };
+#ifdef __APPLE__
+        dispatch_apply(rows_half, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t rh) {
+            decode_lt7_row_pair(static_cast<uint32_t>(rh));
+        });
+#else
+        for (uint32_t rh = 0; rh < rows_half; ++rh) decode_lt7_row_pair(rh);
+#endif
+        return true;
+    }
     if (raw_fmt == 4U) {
         if ((width % 64U) != 0U || (height & 1U) != 0U) return false;
         size_t expected = static_cast<size_t>(height / 2U) * (width / 64U) * 60U;
@@ -2136,6 +2812,82 @@ static inline bool decode_bayer_u16(
     return false;
 }
 
+// ---------- Process-Wide Thread-Safe 8-Frame CPU Bayer LRU Cache ----------
+
+struct CpuCachedBayerEntry {
+    uint64_t                                     key = 0;
+    uint32_t                                     width = 0;
+    uint32_t                                     height = 0;
+    std::shared_ptr<const std::vector<uint16_t>> bayer;
+};
+
+static inline uint64_t make_bayer_cache_key(
+    const std::string &path,
+    uint64_t file_size,
+    int64_t mtime_sec,
+    uint32_t frame_idx)
+{
+    uint64_t h = fnv1a_64(reinterpret_cast<const uint8_t *>(path.data()), path.size());
+    h ^= file_size;
+    h *= 0x00000100000001B3ULL;
+    h ^= static_cast<uint64_t>(mtime_sec);
+    h *= 0x00000100000001B3ULL;
+    h ^= (static_cast<uint64_t>(frame_idx) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+    h *= 0x00000100000001B3ULL;
+    return (h != 0ULL) ? h : 1ULL;
+}
+
+static inline std::shared_ptr<const std::vector<uint16_t>> get_cached_or_decode_bayer_u16(
+    int fd,
+    const ClipInfo &clip,
+    uint32_t frame_idx,
+    uint64_t cache_key)
+{
+    if (fd < 0 || !clip.valid || clip.frames.empty()) return nullptr;
+    if (frame_idx >= clip.frames.size()) {
+        frame_idx = static_cast<uint32_t>(clip.frames.size() - 1U);
+    }
+
+    static std::mutex s_cpu_bayer_mu;
+    static std::deque<CpuCachedBayerEntry> s_cpu_bayer_lru;
+    static constexpr size_t kMaxCpuBayerEntries = 8U;
+
+    if (cache_key != 0ULL) {
+        std::lock_guard<std::mutex> lk(s_cpu_bayer_mu);
+        for (auto it = s_cpu_bayer_lru.begin(); it != s_cpu_bayer_lru.end(); ++it) {
+            if (it->key == cache_key && it->width == clip.width && it->height == clip.height && it->bayer) {
+                CpuCachedBayerEntry found = *it;
+                s_cpu_bayer_lru.erase(it);
+                s_cpu_bayer_lru.push_front(found);
+                return found.bayer;
+            }
+        }
+    }
+
+    const FrameEntry &fe = clip.frames[frame_idx];
+    std::vector<uint8_t> payload(fe.payload_len);
+    if (!pread_exact(fd, payload.data(), payload.size(), fe.file_offset + clip.frame_hdr_size)) {
+        return nullptr;
+    }
+
+    auto vec = std::make_shared<std::vector<uint16_t>>(static_cast<size_t>(clip.width) * clip.height);
+    if (!decode_bayer_u16(payload.data(), payload.size(), clip.width, clip.height, clip.raw_fmt, vec->data())) {
+        return nullptr;
+    }
+
+    if (cache_key != 0ULL) {
+        std::lock_guard<std::mutex> lk(s_cpu_bayer_mu);
+        for (const auto &e : s_cpu_bayer_lru) {
+            if (e.key == cache_key && e.bayer) return e.bayer;
+        }
+        s_cpu_bayer_lru.push_front(CpuCachedBayerEntry{cache_key, clip.width, clip.height, vec});
+        while (s_cpu_bayer_lru.size() > kMaxCpuBayerEntries) {
+            s_cpu_bayer_lru.pop_back();
+        }
+    }
+    return vec;
+}
+
 // ---------- Color Science: White Balance, Tint, Exposure EV, Highlight Recovery, S-Log3 & Rec.709 ----------
 
 static inline void compute_wb_gains(float kelvin, float &r_gain, float &g_gain, float &b_gain) {
@@ -2215,6 +2967,35 @@ static inline uint32_t estimate_camlv_clip_awb_kelvin(int fd, const ClipInfo &ci
                                 neu_b += b * w;
                                 ++neu_cnt;
                             }
+                        }
+                    }
+                }
+            }
+        } else if (ci.raw_fmt == 7U && validate_rdc7_header(pay.data(), pay.size(), ci.width, ci.height)) {
+            uint32_t cols_tile = ci.width / 64U;
+            std::vector<uint16_t> r0_full(ci.width), r1_full(ci.width);
+            for (uint32_t rh = 4U; rh + 4U < rows_half_act; rh += 8U) {
+                uint32_t off0 = rd_u32(pay.data() + 16U + rh * 4U);
+                uint32_t off1 = rd_u32(pay.data() + 16U + (rh + 1U) * 4U);
+                decode_rdc7_row(pay.data() + off0, off1 - off0, cols_tile, tbl, r0_full.data(), r1_full.data());
+                for (uint32_t x = 0U; x + 2U <= ci.active_w; x += 8U) {
+                    double r  = static_cast<double>(r0_full[x])      - static_cast<double>(ci.black_level);
+                    double gr = static_cast<double>(r0_full[x + 1U]) - static_cast<double>(ci.black_level);
+                    double gb = static_cast<double>(r1_full[x])      - static_cast<double>(ci.black_level);
+                    double b  = static_cast<double>(r1_full[x + 1U]) - static_cast<double>(ci.black_level);
+                    double g  = 0.5 * (gr + gb);
+                    if (g > 2200.0 && g < 38000.0) {
+                        double rg_ratio = r / g;
+                        double bg_ratio = b / g;
+                        double prod = rg_ratio * bg_ratio;
+                        if (rg_ratio > 0.68 && rg_ratio < 1.42 &&
+                            bg_ratio > 0.65 && bg_ratio < 1.45 &&
+                            prod > 0.84 && prod < 1.12) {
+                            double w = std::sqrt(g);
+                            neu_r += r * w;
+                            neu_g += g * w;
+                            neu_b += b * w;
+                            ++neu_cnt;
                         }
                     }
                 }
@@ -2670,10 +3451,10 @@ static inline bool read_wav_planar_f32(
                 std::memcpy(&v, sp, sizeof(v));
                 s = static_cast<float>(v) * (1.0f / 32768.0f);
             } else if (wav.bits_per_sample == 24U) {
-                int32_t v = (static_cast<int32_t>(sp[0]) << 8) |
-                            (static_cast<int32_t>(sp[1]) << 16) |
-                            (static_cast<int32_t>(sp[2]) << 24);
-                s = static_cast<float>(v >> 8) * (1.0f / 8388608.0f);
+                uint32_t u = (static_cast<uint32_t>(sp[0]) << 8) |
+                             (static_cast<uint32_t>(sp[1]) << 16) |
+                             (static_cast<uint32_t>(sp[2]) << 24);
+                s = static_cast<float>(static_cast<int32_t>(u) >> 8) * (1.0f / 8388608.0f);
             } else if (wav.bits_per_sample == 32U) {
                 int32_t v = rd_i32(sp);
                 s = static_cast<float>(static_cast<double>(v) * (1.0 / 2147483648.0));
@@ -2755,10 +3536,10 @@ static inline bool read_mp4_planar_f32(
                         : static_cast<int16_t>((static_cast<uint16_t>(sp[1]) << 8) | sp[0]);
                     s = static_cast<float>(v) * (1.0f / 32768.0f);
                 } else if (mp4.bits_per_sample == 24U) {
-                    int32_t v = mp4.big_endian
-                        ? ((static_cast<int32_t>(sp[0]) << 24) | (static_cast<int32_t>(sp[1]) << 16) | (static_cast<int32_t>(sp[2]) << 8))
-                        : ((static_cast<int32_t>(sp[2]) << 24) | (static_cast<int32_t>(sp[1]) << 16) | (static_cast<int32_t>(sp[0]) << 8));
-                    s = static_cast<float>(v >> 8) * (1.0f / 8388608.0f);
+                    uint32_t u = mp4.big_endian
+                        ? ((static_cast<uint32_t>(sp[0]) << 24) | (static_cast<uint32_t>(sp[1]) << 16) | (static_cast<uint32_t>(sp[2]) << 8))
+                        : ((static_cast<uint32_t>(sp[2]) << 24) | (static_cast<uint32_t>(sp[1]) << 16) | (static_cast<uint32_t>(sp[0]) << 8));
+                    s = static_cast<float>(static_cast<int32_t>(u) >> 8) * (1.0f / 8388608.0f);
                 }
                 out_channels[c][dst_cursor + static_cast<int64_t>(i)] = s;
             }

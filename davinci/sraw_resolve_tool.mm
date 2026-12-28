@@ -68,7 +68,11 @@ static bool generate_test_sraw(
     const uint32_t wav_samples = static_cast<uint32_t>((static_cast<uint64_t>(num_frames) * sr * fps_den + fps_num / 2) / fps_num);
     const uint64_t out_frame_bytes = (raw_fmt == 4U)
         ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 60ULL)
-        : (static_cast<uint64_t>(width) * height);
+        : (raw_fmt == 5U)
+            ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 64ULL)
+            : (raw_fmt == 7U)
+                ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 30ULL)
+                : (static_cast<uint64_t>(width) * height);
 
     std::vector<uint8_t> hdr(4096, 0);
     std::memcpy(hdr.data() + 0, "A7S3SRAW", 8);
@@ -184,6 +188,15 @@ static bool generate_test_sraw(
         if (raw_fmt == 4U) {
             lt_payload.resize(static_cast<size_t>(out_frame_bytes));
             sraw::transcode_rdc6_to_rdc4_lt(rdc_payload.data(), width, height, lt_payload.data());
+            pay_ptr = lt_payload.data();
+            pay_sz = lt_payload.size();
+        } else if (raw_fmt == 5U) {
+            lt_payload.resize(static_cast<size_t>(out_frame_bytes));
+            sraw::transcode_rdc6_to_rdc5_lt(rdc_payload.data(), width, height, lt_payload.data());
+            pay_ptr = lt_payload.data();
+            pay_sz = lt_payload.size();
+        } else if (raw_fmt == 7U) {
+            sraw::transcode_rdc6_to_rdc7_lt(rdc_payload.data(), width, height, lt_payload);
             pay_ptr = lt_payload.data();
             pay_sz = lt_payload.size();
         }
@@ -409,7 +422,10 @@ static int print_json_info(const std::string &path) {
         return 1;
     }
     const sraw::ClipInfo &ci = oc.info;
-    const char *fmt = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
+    const char *fmt = (ci.raw_fmt == 4U) ? "RDC4-LT"
+                    : (ci.raw_fmt == 5U) ? "RDC5-LTv2"
+                    : (ci.raw_fmt == 6U) ? "RDC6-HQ"
+                    : (ci.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
     double fps = (ci.fps_den > 0) ? (static_cast<double>(ci.fps_num) / static_cast<double>(ci.fps_den)) : 24.0;
     uint64_t gyro_samples = 0;
     for (const auto &fe : ci.frames) gyro_samples += fe.gyro_bytes / sizeof(sraw::ImuSample);
@@ -546,7 +562,7 @@ static int run_self_test() {
     std::string dng_dir   = dir + "/CDNG";
     std::string xml_dir   = dir + "/FCPXML";
 
-    assert(generate_test_sraw(lt_clip, 6, 4288, 2848, 4U /* RDC4 LT */, true /* gyro */));
+    assert(generate_test_sraw(lt_clip, 6, 4288, 2848, 7U /* RDC7 LTv3 */, true /* gyro */));
 
     {
         FILE *lf = std::fopen(lut_file.c_str(), "wb");
@@ -613,7 +629,16 @@ static int run_self_test() {
             rp.dst_row_bytes    = static_cast<int32_t>(tw * 4 * sizeof(float));
             rp.cache_key        = 100ULL + cs;
 
-            assert(sraw_ofx::render_bayer_to_ofx_metal((__bridge void *)queue, bayer.data(), (__bridge void *)gpu_buf, rp));
+            assert(sraw_ofx::render_compressed_to_ofx_metal(
+                (__bridge void *)queue,
+                oc.fd,
+                oc.info.frames[0].file_offset + oc.info.frame_hdr_size,
+                oc.info.frames[0].payload_len,
+                oc.info.raw_fmt,
+                oc.info.width,
+                oc.info.height,
+                (__bridge void *)gpu_buf,
+                rp));
             id<MTLCommandBuffer> sync_cb = [queue commandBuffer];
             [sync_cb commit];
             [sync_cb waitUntilCompleted];
@@ -714,7 +739,10 @@ int main(int argc, char **argv) {
             return 1;
         }
         const sraw::ClipInfo &ci = oc.info;
-        const char *fmt = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
+        const char *fmt = (ci.raw_fmt == 4U) ? "RDC4-LT"
+                    : (ci.raw_fmt == 5U) ? "RDC5-LTv2"
+                    : (ci.raw_fmt == 6U) ? "RDC6-HQ"
+                    : (ci.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
         double fps = (ci.fps_den > 0) ? (static_cast<double>(ci.fps_num) / static_cast<double>(ci.fps_den)) : 24.0;
         char tc[18];
         sraw::format_smpte_timecode(ci.tc_packed, ci.fps_num, ci.fps_den, tc);

@@ -1871,7 +1871,7 @@ static void try_patch_ram_uxc_cand(uint64_t cand) {
             replace_ram_uxc_str(ram_uxc, 0x061bc, 12, "SRAW LT");
             replace_ram_uxc_str(ram_uxc, 0x061cc, 16, "SRAW HQ");
             replace_ram_uxc_str(ram_uxc, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.");
-            replace_ram_uxc_str(ram_uxc, 0x060dc, 92, "12-bit SRAW LT + MP4 (~146 MB/s): 4240x2832 RAW + native camera playback.");
+            replace_ram_uxc_str(ram_uxc, 0x060dc, 92, "12-bit SRAW LT + MP4 (~70 MB/s): 4240x2832 RAW + native camera playback.");
             replace_ram_uxc_str(ram_uxc, 0x0613c, 108, "12-bit SRAW HQ + MP4 (~293 MB/s): 1:1 RDC6 Bayer + native playback (CFexpress Type A).");
             replace_ram_uxc_str(ram_uxc, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD (+MP4).");
         } else if (lang == 0x0f && ram_uxc[0x15a38] == 0x34 && ram_uxc[0x15a39] == 0x65) {
@@ -1990,7 +1990,7 @@ static void patch_uxc_doom_strings(void) {
         pwrite_uxc_str(fd, 0x061bc, 12, "SRAW LT");
         pwrite_uxc_str(fd, 0x061cc, 16, "SRAW HQ");
         pwrite_uxc_str(fd, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.");
-        pwrite_uxc_str(fd, 0x060dc, 92, "12-bit SRAW LT + MP4 (~146 MB/s): 4240x2832 RAW + native camera playback.");
+        pwrite_uxc_str(fd, 0x060dc, 92, "12-bit SRAW LT + MP4 (~70 MB/s): 4240x2832 RAW + native camera playback.");
         pwrite_uxc_str(fd, 0x0613c, 108, "12-bit SRAW HQ + MP4 (~293 MB/s): 1:1 RDC6 Bayer + native playback (CFexpress Type A).");
         pwrite_uxc_str(fd, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD (+MP4).");
         sc4(57, fd, 0, 0, 0);
@@ -3114,6 +3114,10 @@ static void *og_worker(void *) {
                     sraw::set_raw_fmt_override(4U);
                 } else if (contains(cmd_buf, "fmt5")) {
                     sraw::set_raw_fmt_override(5U);
+                } else if (contains(cmd_buf, "fmt6")) {
+                    sraw::set_raw_fmt_override(6U);
+                } else if (contains(cmd_buf, "fmt7")) {
+                    sraw::set_raw_fmt_override(7U);
                 } else if (contains(cmd_buf, "fmt0")) {
                     sraw::set_raw_fmt_override(0U);
                 } else if (contains(cmd_buf, "start")) {

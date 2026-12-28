@@ -47,8 +47,8 @@
 #endif
 
 #define SRAW_FX_MAJOR_VERSION 1
-#define SRAW_FX_MINOR_VERSION 3
-#define SRAW_FX_BUG_VERSION   1
+#define SRAW_FX_MINOR_VERSION 4
+#define SRAW_FX_BUG_VERSION   0
 #define SRAW_FX_STAGE_VERSION PF_Stage_RELEASE
 #define SRAW_FX_BUILD_VERSION 0
 
@@ -174,7 +174,7 @@ struct SrawEffectSeqData {
     uint32_t clip_wb_kelvin = 5500U;
     uint32_t clip_iso       = 800U;
     uint32_t is_slog3       = 0U;
-    uint32_t raw_fmt        = 5U;
+    uint32_t raw_fmt        = 7U;
     uint32_t initialized    = 0U;
     uint32_t reserved       = 0U;
     char     clip_path[1024] = {0};

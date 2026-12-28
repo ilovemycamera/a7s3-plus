@@ -38,7 +38,7 @@
 #endif
 
 static constexpr csSDK_uint32 kSrawFileType = 'SRAW';
-static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1310;
+static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1400;
 
 extern "C" DllExport PREMPLUGENTRY xImportEntry(
     csSDK_int32 selector,
@@ -130,6 +130,7 @@ static sraw::ColorOutputMode detect_color_mode(const std::string &path, const sr
 struct SrawPrivateState {
     std::string            path;
     int                    fd = -1;
+    int64_t                mtime_sec = 0;
     sraw::ClipInfo         clip;
     sraw::ColorOutputMode  color_mode = sraw::COLOR_REC709_SCENE;
     csSDK_int32            importer_id = 0;
@@ -337,7 +338,7 @@ static prMALError on_perform_source_settings_cmd(
     pkt->clip_wb_kelvin = (ci.valid && ci.wb_kelvin >= 2000U && ci.wb_kelvin <= 12000U) ? ci.wb_kelvin : 5500U;
     pkt->clip_iso       = (ci.valid && ci.iso > 0U) ? ci.iso : 800U;
     pkt->is_slog3       = (ci.valid && ((ci.color_hint & 4U) != 0U)) ? 1U : 0U;
-    pkt->raw_fmt        = ci.valid ? ci.raw_fmt : 5U;
+    pkt->raw_fmt        = ci.valid ? ci.raw_fmt : 7U;
     pkt->active_w       = (ci.valid && ci.active_w > 0U) ? ci.active_w : 4240U;
     pkt->active_h       = (ci.valid && ci.active_h > 0U) ? ci.active_h : 2832U;
     std::memset(pkt->clip_path, 0, sizeof(pkt->clip_path));
@@ -499,6 +500,10 @@ static prMALError on_get_info8(imStdParms *stdParms, imFileAccessRec8 *accessRec
             st->close_fd();
             return imBadFile;
         }
+        struct stat fst {};
+        if (::fstat(fd, &fst) == 0) {
+            st->mtime_sec = static_cast<int64_t>(fst.st_mtime);
+        }
         st->color_mode = detect_color_mode(st->path, st->clip);
     }
 
@@ -516,7 +521,8 @@ static prMALError on_get_info8(imStdParms *stdParms, imFileAccessRec8 *accessRec
     infoRec->hasVideo                        = kPrTrue;
     infoRec->vidInfo.subType                 = (st->clip.raw_fmt == 4U) ? 'RDC4'
                                              : (st->clip.raw_fmt == 5U) ? 'RDC5'
-                                             : (st->clip.raw_fmt == 6U) ? 'RDC6' : 'RW16';
+                                             : (st->clip.raw_fmt == 6U) ? 'RDC6'
+                                             : (st->clip.raw_fmt == 7U) ? 'RDC7' : 'RW16';
     copy_ascii_to_utf16(
         sraw::kSourceSettingsMatchName,
         infoRec->sourceSettingsMatchName,
@@ -593,6 +599,7 @@ static prMALError on_get_time_info8(imTimeInfoRec8 *rec) {
     const char *fmt_desc = (st->clip.raw_fmt == 4U) ? "RDC4 SRAW-LT Compressed Bayer RAW"
                          : (st->clip.raw_fmt == 5U) ? "RDC5 SRAW-LT v2 Compressed Bayer RAW"
                          : (st->clip.raw_fmt == 6U) ? "RDC6 SRAW-HQ Compressed Bayer RAW"
+                         : (st->clip.raw_fmt == 7U) ? "RDC7 SRAW-LT v3 Compressed Bayer RAW"
                                                     : "Linear 16-bit Bayer RAW";
     std::snprintf(rec->logcomment, sizeof(rec->logcomment),
                   "Sony %u-bit %s (%ux%u, ISO %u, %u/%us, %uK WB%s)",
@@ -626,6 +633,7 @@ static prMALError on_analysis(imAnalysisRec *rec) {
     const char *fmt_short = (st->clip.raw_fmt == 4U) ? "RDC4 SRAW-LT Bayer"
                           : (st->clip.raw_fmt == 5U) ? "RDC5 SRAW-LT v2 Bayer"
                           : (st->clip.raw_fmt == 6U) ? "RDC6 SRAW-HQ Bayer"
+                          : (st->clip.raw_fmt == 7U) ? "RDC7 SRAW-LT v3 Bayer"
                                                      : "RAW16 Linear Bayer";
     const char *cs_label = (cm == sraw::COLOR_SLOG3_SGAMUT3_CINE) ? "S-Log3 / S-Gamut3.Cine"
                          : (cm == sraw::COLOR_LINEAR_REC709)      ? "Linear Rec.709 32f"
@@ -742,25 +750,6 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
     uint32_t dst_w = (chosen.inFrameWidth > 0)  ? static_cast<uint32_t>(chosen.inFrameWidth)  : st->clip.active_w;
     uint32_t dst_h = (chosen.inFrameHeight > 0) ? static_cast<uint32_t>(chosen.inFrameHeight) : st->clip.active_h;
 
-    const sraw::FrameEntry &fe = st->clip.frames[static_cast<size_t>(frame_idx)];
-    std::vector<uint8_t> payload(fe.payload_len);
-    {
-        std::lock_guard<std::mutex> lk(st->io_mu);
-        int fd = st->ensure_fd();
-        if (fd < 0) return imDiskErr;
-        uint64_t pay_off = fe.file_offset + st->clip.frame_hdr_size;
-        if (!sraw::pread_exact(fd, payload.data(), payload.size(), pay_off)) {
-            return imDiskErr;
-        }
-    }
-
-    std::vector<uint16_t> bayer(static_cast<size_t>(st->clip.width) * st->clip.height);
-    if (!sraw::decode_bayer_u16(payload.data(), payload.size(),
-                                st->clip.width, st->clip.height,
-                                st->clip.raw_fmt, bayer.data())) {
-        return imBadFile;
-    }
-
     prRect bounds;
     prSetRect(&bounds, 0, 0, static_cast<csSDK_int32>(dst_w), static_cast<csSDK_int32>(dst_h));
     if (st->ppix_creator->CreatePPix(rec->outFrame, PrPPixBufferAccess_ReadWrite, chosen.inPixelFormat, &bounds) != suiteError_NoError ||
@@ -785,12 +774,20 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
     bool wb_pre = ((st->clip.color_hint & 1U) != 0U);
     bool want_gpu = (!prefs || prefs->use_metal_gpu != 0U);
 
+    const sraw::FrameEntry &fe = st->clip.frames[static_cast<size_t>(frame_idx)];
+    const uint64_t bayer_key = sraw::make_bayer_cache_key(
+        st->path, st->clip.file_size, st->mtime_sec, static_cast<uint32_t>(frame_idx));
+
     bool gpu_done = false;
 #ifdef __APPLE__
     if (want_gpu && row_bytes > 0) {
-        gpu_done = sraw::metal_debayer_to_bgra(
-            bayer.data(),
+        // 1. Lock-free GPU Bayer LRU cache hit path (0 disk I/O + 0 unpack + zero-copy output!)
+        gpu_done = sraw::metal_decode_and_debayer_to_bgra(
+            -1, 0ULL, 0U, nullptr,
+            st->clip.raw_fmt,
+            bayer_key,
             st->clip.width,
+            st->clip.height,
             st->clip.active_w,
             st->clip.active_h,
             st->clip.black_level,
@@ -807,11 +804,58 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
             prefs,
             force_lin709,
             st->clip.iso);
+
+        // 2. Cold GPU unpack + debayer in a single Metal command buffer
+        if (!gpu_done) {
+            std::lock_guard<std::mutex> lk(st->io_mu);
+            int fd = st->ensure_fd();
+            if (fd >= 0) {
+                gpu_done = sraw::metal_decode_and_debayer_to_bgra(
+                    fd,
+                    fe.file_offset + st->clip.frame_hdr_size,
+                    fe.payload_len,
+                    nullptr,
+                    st->clip.raw_fmt,
+                    bayer_key,
+                    st->clip.width,
+                    st->clip.height,
+                    st->clip.active_w,
+                    st->clip.active_h,
+                    st->clip.black_level,
+                    st->clip.white_level,
+                    st->clip.wb_kelvin,
+                    st->color_mode,
+                    reinterpret_cast<uint8_t *>(pix_ptr),
+                    row_bytes,
+                    dst_w,
+                    dst_h,
+                    is_f32,
+                    bottom_up,
+                    wb_pre,
+                    prefs,
+                    force_lin709,
+                    st->clip.iso);
+            }
+        }
     }
 #endif
     if (!gpu_done) {
+        std::shared_ptr<const std::vector<uint16_t>> bayer;
+        {
+            std::lock_guard<std::mutex> lk(st->io_mu);
+            int fd = st->ensure_fd();
+            if (fd >= 0) {
+                bayer = sraw::get_cached_or_decode_bayer_u16(
+                    fd, st->clip, static_cast<uint32_t>(frame_idx), bayer_key);
+            }
+        }
+        if (!bayer || bayer->empty()) {
+            st->ppix_suite->Dispose(*rec->outFrame);
+            *rec->outFrame = nullptr;
+            return imBadFile;
+        }
         sraw::debayer_to_bgra(
-            bayer.data(),
+            bayer->data(),
             st->clip.width,
             st->clip.active_w,
             st->clip.active_h,

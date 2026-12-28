@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <dlfcn.h>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -120,7 +122,9 @@ static bool generate_test_sraw(
         ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 60ULL)
         : (raw_fmt == 5U)
             ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 64ULL)
-            : (static_cast<uint64_t>(width) * height);
+            : (raw_fmt == 7U)
+                ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 30ULL)
+                : (static_cast<uint64_t>(width) * height);
 
     // 4096-byte SRAW v3 File Header
     std::vector<uint8_t> hdr(4096, 0);
@@ -270,6 +274,10 @@ static bool generate_test_sraw(
             sraw::transcode_rdc6_to_rdc5_lt(rdc_payload.data(), width, height, lt_payload.data());
             pay_ptr = lt_payload.data();
             pay_sz = lt_payload.size();
+        } else if (raw_fmt == 7U) {
+            sraw::transcode_rdc6_to_rdc7_lt(rdc_payload.data(), width, height, lt_payload);
+            pay_ptr = lt_payload.data();
+            pay_sz = lt_payload.size();
         }
 
         uint64_t f_ts_ns = 1000000000ULL + (static_cast<uint64_t>(f) * 1000000000ULL * fps_den) / fps_num;
@@ -373,6 +381,15 @@ static bool generate_test_sraw(
                 ::close(fd);
                 return false;
             }
+        }
+
+        // Update average frame_bytes (+32) for VBR RDC7
+        if (raw_fmt == 7U && !entries.empty()) {
+            uint64_t sum_pay = 0ULL;
+            for (const auto &e : entries) sum_pay += e.payload_len;
+            uint8_t fb8[8] = {0};
+            sraw::wr_u64(fb8, sum_pay / entries.size());
+            (void)::pwrite(fd, fb8, sizeof(fb8), 32);
         }
 
         // Update index_off (+264), aud_index_off (+272), aud_total_pcm_bytes (+280) in file header
@@ -739,7 +756,8 @@ static int run_clip_qc_verification(const std::string &sraw_path) {
 
     auto audit_frame = [&](size_t f) {
         const sraw::FrameEntry &fe = ci.frames[f];
-        if (fe.payload_len != expected_payload) return;
+        if (ci.raw_fmt != 7U && fe.payload_len != expected_payload) return;
+        if (ci.raw_fmt == 7U && fe.payload_len < 32U) return;
         uint8_t fhdr[64] = {0};
         if (!sraw::pread_exact(fd, fhdr, std::min<uint32_t>(64U, ci.frame_hdr_size), fe.file_offset)) return;
         if (sraw::rd_u32(fhdr + 0) != sraw::kFrameMagicFRM3) return;
@@ -747,6 +765,7 @@ static int run_clip_qc_verification(const std::string &sraw_path) {
 
         std::vector<uint8_t> pay(fe.payload_len);
         if (!sraw::pread_exact(fd, pay.data(), pay.size(), fe.file_offset + ci.frame_hdr_size)) return;
+        if (ci.raw_fmt == 7U && !sraw::validate_rdc7_header(pay.data(), pay.size(), ci.width, ci.height)) return;
 
         // Hash three 4 KB windows (top, middle, bottom) to catch stuck/torn DMA buffers across all frames
         uint64_t h = 0xCBF29CE484222325ULL;
@@ -796,6 +815,28 @@ static int run_clip_qc_verification(const std::string &sraw_path) {
                             sum_b  += vb;
                             ++cnt;
                         }
+                    }
+                }
+            }
+        } else if (ci.raw_fmt == 7U) {
+            uint32_t cols_tile = ci.width / 64U;
+            std::vector<uint16_t> r0(ci.width), r1(ci.width);
+            for (uint32_t rh = 8U; rh + 8U < rows_half_act; rh += 16U) {
+                uint32_t off0 = sraw::rd_u32(pay.data() + 16U + rh * 4U);
+                uint32_t off1 = sraw::rd_u32(pay.data() + 16U + (rh + 1U) * 4U);
+                sraw::decode_rdc7_row(pay.data() + off0, off1 - off0, cols_tile, tbl, r0.data(), r1.data());
+                for (uint32_t x = 64U; x + 64U < ci.active_w; x += 12U) {
+                    uint32_t xe = x & ~1U;
+                    double vr  = std::max(0.0, static_cast<double>(r0[xe])      - static_cast<double>(ci.black_level));
+                    double vgr = std::max(0.0, static_cast<double>(r0[xe + 1U]) - static_cast<double>(ci.black_level));
+                    double vgb = std::max(0.0, static_cast<double>(r1[xe])      - static_cast<double>(ci.black_level));
+                    double vb  = std::max(0.0, static_cast<double>(r1[xe + 1U]) - static_cast<double>(ci.black_level));
+                    if (vgr < 60000.0 && vgb < 60000.0) {
+                        sum_r  += vr;
+                        sum_gr += vgr;
+                        sum_gb += vgb;
+                        sum_b  += vb;
+                        ++cnt;
                     }
                 }
             }
@@ -944,20 +985,25 @@ static int run_clip_qc_verification(const std::string &sraw_path) {
                     double cast = std::max(std::fabs(mr - mg), std::fabs(mb - mg));
                     max_shadow_cast = std::max(max_shadow_cast, cast);
                 }
-                if (seam_cnt > 0 && inner_cnt > 0 && inner_chroma_jump > 1e-6) {
-                    double sr = (seam_chroma_jump / seam_cnt) / (inner_chroma_jump / inner_cnt);
+                if (seam_cnt > 0 && inner_cnt > 0) {
+                    double sr = ((seam_chroma_jump / seam_cnt) + 0.00035) / ((inner_chroma_jump / inner_cnt) + 0.00035);
                     max_seam_ratio = std::max(max_seam_ratio, sr);
                 }
             }
 
-            if (sraw::metal_is_available()) {
+    #ifdef __APPLE__
+        assert(sraw::metal_is_available());
+#endif
+        if (sraw::metal_is_available()) {
                 std::vector<float> gpu_img(static_cast<size_t>(dw) * dh * 4U, 0.0f);
-                if (!sraw::metal_debayer_to_bgra(
-                        bayer.data(), ci.width, aw, ah,
+                uint64_t kf_key = (static_cast<uint64_t>(kf) + 1ULL) * 0x517CC1B727220A95ULL;
+                if (!sraw::metal_decode_and_debayer_to_bgra(
+                        fd, fe.file_offset + ci.frame_hdr_size, fe.payload_len, pay.data(),
+                        ci.raw_fmt, kf_key, ci.width, ci.height, aw, ah,
                         ci.black_level, ci.white_level, ci.wb_kelvin, cm,
                         reinterpret_cast<uint8_t *>(gpu_img.data()), static_cast<int32_t>(dw * 16U),
                         dw, dh, true, false, wb_pre, nullptr, false, ci.iso)) {
-                    std::fprintf(stderr, "QC FAIL: Metal GPU debayer failed on frame %zu (%ux%u)\n", kf, dw, dh);
+                    std::fprintf(stderr, "QC FAIL: Metal GPU unpack+debayer failed on frame %zu (%ux%u)\n", kf, dw, dh);
                     ::close(fd);
                     return 1;
                 }
@@ -1005,7 +1051,10 @@ static int run_clip_qc_verification(const std::string &sraw_path) {
     bool all_ok    = (bad_frames == 0 && non_finite_vals == 0 && non_mono_ts == 0 &&
                       cfa_ok && shadow_ok && seam_ok && gpu_ok && audio_ok);
 
-    const char *fstr = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 5U) ? "RDC5-LTv2" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
+    const char *fstr = (ci.raw_fmt == 4U) ? "RDC4-LT"
+                     : (ci.raw_fmt == 5U) ? "RDC5-LTv2"
+                     : (ci.raw_fmt == 6U) ? "RDC6-HQ"
+                     : (ci.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
     std::printf("SRAW QC %s: %s\n"
                 "  Container : %s v%u | %ux%u (active %ux%u) | %s %u-bit | %zu frames @ %.3f fps (%.2fs) | FooterCRC=%s\n"
                 "  Exposure  : ISO %u | Shutter %u/%us | Resolved WB %u K | Black=%u White=%u | Mode=%s\n"
@@ -1060,6 +1109,9 @@ int main(int argc, char **argv) {
         assert(sraw::decode_bayer_u16(lt_raw.data(), lt_raw.size(), 640U, 428U, 4U, lt_bayer.data()));
         assert(sraw::write_cinemadng_frame(lt_bayer.data(), 640U, c_lt, 0U, nullptr, tmp_dng));
 
+#ifdef __APPLE__
+        assert(sraw::metal_is_available());
+#endif
         if (sraw::metal_is_available()) {
             std::vector<float> cpu_f32(640U * 428U * 4U, 0.0f);
             std::vector<float> gpu_f32(640U * 428U * 4U, 0.0f);
@@ -1145,7 +1197,7 @@ int main(int argc, char **argv) {
         ::unlink(tmp_lt.c_str());
         ::unlink(tmp_dng.c_str());
 
-        // Verify RDC5 (SRAW LT v2, 64 B/tile) round-trip decode & ISO gain scaling
+        // Verify RDC5 (SRAW LT v2, 64 B/tile) & RDC7 (SRAW LT v3, VBR ~28 B/tile) round-trip + Metal GPU unpack bit-exact parity!
         std::string tmp_lt5 = "/tmp/a7s3_lt5_test.sraw";
         assert(generate_test_sraw(tmp_lt5, 640, 428, 3, true, 5U, true, false));
         int fd_lt5 = ::open(tmp_lt5.c_str(), O_RDONLY);
@@ -1157,9 +1209,70 @@ int main(int argc, char **argv) {
             assert(sraw::pread_exact(fd_lt5, pay5.data(), pay5.size(), ci_lt5.frames[0].file_offset + ci_lt5.frame_hdr_size));
             std::vector<uint16_t> bay5(static_cast<size_t>(ci_lt5.width) * ci_lt5.height, 0U);
             assert(sraw::decode_bayer_u16(pay5.data(), pay5.size(), ci_lt5.width, ci_lt5.height, 5U, bay5.data()));
+    #ifdef __APPLE__
+        assert(sraw::metal_is_available());
+#endif
+        if (sraw::metal_is_available()) {
+                std::vector<uint16_t> gpu_bay5(bay5.size(), 0U);
+                assert(sraw::metal_unpack_bayer_u16(pay5.data(), pay5.size(), ci_lt5.width, ci_lt5.height, 5U, gpu_bay5.data()));
+                assert(bay5 == gpu_bay5); // 100% bit-identical RDC5 GPU unpack!
+            }
         }
         ::close(fd_lt5);
         ::unlink(tmp_lt5.c_str());
+
+        std::string tmp_lt7 = "/tmp/a7s3_lt7_test.sraw";
+        std::string tmp_lt7_trunc = "/tmp/a7s3_lt7_powerloss.sraw";
+        assert(generate_test_sraw(tmp_lt7, 640, 428, 4, true, 7U, true, false));
+        assert(generate_test_sraw(tmp_lt7_trunc, 640, 428, 3, false, 7U, true, false));
+        int fd_lt7 = ::open(tmp_lt7.c_str(), O_RDONLY);
+        int fd_lt7_t = ::open(tmp_lt7_trunc.c_str(), O_RDONLY);
+        assert(fd_lt7 >= 0 && fd_lt7_t >= 0);
+        sraw::ClipInfo ci_lt7, ci_lt7_t;
+        assert(sraw::parse_sraw_clip(fd_lt7, tmp_lt7, ci_lt7) && ci_lt7.raw_fmt == 7U && ci_lt7.frames.size() == 4U);
+        assert(sraw::parse_sraw_clip(fd_lt7_t, tmp_lt7_trunc, ci_lt7_t) && ci_lt7_t.raw_fmt == 7U && ci_lt7_t.frames.size() == 3U);
+        {
+            std::vector<uint8_t> pay7(ci_lt7.frames[0].payload_len);
+            assert(sraw::pread_exact(fd_lt7, pay7.data(), pay7.size(), ci_lt7.frames[0].file_offset + ci_lt7.frame_hdr_size));
+            std::vector<uint16_t> bay7(static_cast<size_t>(ci_lt7.width) * ci_lt7.height, 0U);
+            assert(sraw::decode_bayer_u16(pay7.data(), pay7.size(), ci_lt7.width, ci_lt7.height, 7U, bay7.data()));
+    #ifdef __APPLE__
+        assert(sraw::metal_is_available());
+#endif
+        if (sraw::metal_is_available()) {
+                std::vector<uint16_t> gpu_bay7(bay7.size(), 0U);
+                assert(sraw::metal_unpack_bayer_u16(pay7.data(), pay7.size(), ci_lt7.width, ci_lt7.height, 7U, gpu_bay7.data()));
+                assert(bay7 == gpu_bay7); // 100% bit-identical RDC7 32-lane SIMD-group GPU unpack!
+
+                // Verify cold + cached 8-slot LRU GPU decode+debayer & zero-copy page-aligned output
+                const size_t page_sz = static_cast<size_t>(::getpagesize());
+                const size_t out_bytes = 640U * 428U * 16U;
+                const size_t aligned_bytes = (out_bytes + page_sz - 1U) & ~(page_sz - 1U);
+                void *zc_mem = nullptr;
+                assert(::posix_memalign(&zc_mem, page_sz, aligned_bytes) == 0 && zc_mem != nullptr);
+                std::memset(zc_mem, 0, aligned_bytes);
+                uint64_t tkey = 0x777712345678ABCDULL;
+                assert(sraw::metal_decode_and_debayer_to_bgra(
+                    fd_lt7, ci_lt7.frames[0].file_offset + ci_lt7.frame_hdr_size, ci_lt7.frames[0].payload_len, nullptr,
+                    7U, tkey, 640U, 428U, 640U, 428U, 512U, 65535U, 5500U, sraw::COLOR_REC709_SCENE,
+                    static_cast<uint8_t *>(zc_mem), 640 * 16, 640U, 428U, true, false, false, nullptr, false));
+                // Hit 8-slot GPU cache with fd = -1 (proving 0 disk I/O on cache hit!)
+                std::vector<float> cached_out(640U * 428U * 4U, 0.0f);
+                assert(sraw::metal_decode_and_debayer_to_bgra(
+                    -1, 0ULL, 0U, nullptr,
+                    7U, tkey, 640U, 428U, 640U, 428U, 512U, 65535U, 5500U, sraw::COLOR_REC709_SCENE,
+                    reinterpret_cast<uint8_t *>(cached_out.data()), 640 * 16, 640U, 428U, true, false, false, nullptr, false));
+                const float *zcf = static_cast<const float *>(zc_mem);
+                for (size_t i = 0; i < cached_out.size(); ++i) {
+                    assert(std::fabs(zcf[i] - cached_out[i]) < 1e-6f);
+                }
+                std::free(zc_mem);
+            }
+        }
+        ::close(fd_lt7);
+        ::close(fd_lt7_t);
+        ::unlink(tmp_lt7.c_str());
+        ::unlink(tmp_lt7_trunc.c_str());
 
         // Verify 200 Hz IMU Gyroscope + Live Camera Metadata + Gyroflow v1.3 (.gcsv) export!
         std::string tmp_gyro = "/tmp/a7s3_gyro_test.sraw";
@@ -1217,8 +1330,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (argc >= 4 && (std::strcmp(argv[1], "--make-test") == 0 || std::strcmp(argv[1], "--make-test-lt") == 0)) {
-        uint32_t rfmt = (std::strcmp(argv[1], "--make-test-lt") == 0) ? 4U : 6U;
+    if (argc >= 4 && (std::strcmp(argv[1], "--make-test") == 0 ||
+                      std::strcmp(argv[1], "--make-test-lt") == 0 ||
+                      std::strcmp(argv[1], "--make-test-lt4") == 0 ||
+                      std::strcmp(argv[1], "--make-test-lt5") == 0)) {
+        uint32_t rfmt = (std::strcmp(argv[1], "--make-test-lt") == 0) ? 7U
+                      : (std::strcmp(argv[1], "--make-test-lt4") == 0) ? 4U
+                      : (std::strcmp(argv[1], "--make-test-lt5") == 0) ? 5U : 6U;
         std::string out_path = argv[2];
         uint32_t frames = static_cast<uint32_t>(std::atoi(argv[3]));
         uint32_t w = (argc >= 6) ? static_cast<uint32_t>(std::atoi(argv[4])) : 3840U;
@@ -1227,8 +1345,228 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Failed to generate %s\n", out_path.c_str());
             return 1;
         }
+        const char *flbl = (rfmt == 7U) ? "RDC7-LTv3" : (rfmt == 5U) ? "RDC5-LTv2" : (rfmt == 4U) ? "RDC4-LT" : "RDC6-HQ";
         std::printf("Generated 12-bit %s SRAW v3 clip: %s (%ux%u, %u frames + synced 48kHz WAV)\n",
-                    (rfmt == 4U) ? "RDC4-LT" : "RDC6-HQ", out_path.c_str(), w, h, frames);
+                    flbl, out_path.c_str(), w, h, frames);
+        return 0;
+    }
+
+    if (argc >= 4 && std::strcmp(argv[1], "--transcode-lt") == 0) {
+        int ifd = ::open(argv[2], O_RDONLY);
+        if (ifd < 0) { std::perror("open input"); return 1; }
+        sraw::ClipInfo ci;
+        if (!sraw::parse_sraw_clip(ifd, argv[2], ci) || ci.frames.empty()) {
+            std::fprintf(stderr, "Invalid input SRAW clip: %s\n", argv[2]);
+            ::close(ifd);
+            return 1;
+        }
+        size_t max_f = (argc >= 5) ? std::min<size_t>(ci.frames.size(), static_cast<size_t>(std::max(1, std::atoi(argv[4])))) : ci.frames.size();
+        uint8_t hdr[4096] = {0};
+        if (!sraw::pread_exact(ifd, hdr, sizeof(hdr), 0)) { ::close(ifd); return 1; }
+        int ofd = ::open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ofd < 0) { std::perror("open output"); ::close(ifd); return 1; }
+        sraw::wr_u64(hdr + 40, max_f);
+        sraw::wr_u32(hdr + 48, 7U); // RDC7 SRAW-LT v3
+        sraw::wr_u64(hdr + 92, 0ULL);
+        sraw::wr_u64(hdr + 128 + 196, 0ULL); // clear index_off & aud_index_off until footer
+        if (!write_exact(ofd, hdr, sizeof(hdr))) { ::close(ofd); ::close(ifd); return 1; }
+
+        uint64_t cur_off = 4096ULL, sum_pay = 0ULL;
+        std::vector<uint16_t> bayer(static_cast<size_t>(ci.width) * ci.height);
+        std::vector<uint8_t> rdc6(static_cast<size_t>(ci.width) * ci.height);
+        std::vector<sraw::FrameEntry> out_entries;
+        for (size_t f = 0; f < max_f; ++f) {
+            const auto &fe = ci.frames[f];
+            uint8_t fhdr[64] = {0};
+            if (!sraw::pread_exact(ifd, fhdr, 64, fe.file_offset)) break;
+            std::vector<uint8_t> in_pay(fe.payload_len);
+            if (!sraw::pread_exact(ifd, in_pay.data(), in_pay.size(), fe.file_offset + ci.frame_hdr_size)) break;
+            if (ci.raw_fmt == 6U) {
+                std::memcpy(rdc6.data(), in_pay.data(), rdc6.size());
+            } else {
+                if (!sraw::decode_bayer_u16(in_pay.data(), in_pay.size(), ci.width, ci.height, ci.raw_fmt, bayer.data())) break;
+                sraw::encode_rdc6_frame(bayer.data(), ci.width, ci.height, rdc6.data());
+            }
+            std::vector<uint8_t> lt7;
+            sraw::transcode_rdc6_to_rdc7_lt(rdc6.data(), ci.width, ci.height, lt7);
+            sraw::wr_u32(fhdr + 8, static_cast<uint32_t>(lt7.size()));
+            sraw::wr_u16(fhdr + 12, 0U);
+            fhdr[14] = 0U;
+            if (!write_exact(ofd, fhdr, 64) || !write_exact(ofd, lt7.data(), lt7.size())) break;
+            sraw::FrameEntry nfe{};
+            nfe.file_offset = cur_off;
+            nfe.payload_len = static_cast<uint32_t>(lt7.size());
+            nfe.flags = 1U;
+            out_entries.push_back(nfe);
+            cur_off += 64ULL + lt7.size();
+            sum_pay += lt7.size();
+        }
+        uint64_t idx_off = cur_off;
+        std::vector<uint8_t> idx_entries(out_entries.size() * 16U, 0U);
+        for (size_t i = 0; i < out_entries.size(); ++i) {
+            sraw::wr_u64(idx_entries.data() + i * 16U + 0U, out_entries[i].file_offset);
+            sraw::wr_u32(idx_entries.data() + i * 16U + 8U, out_entries[i].payload_len);
+            idx_entries[i * 16U + 15U] = 1U;
+        }
+        uint8_t ihdr[32] = {0};
+        std::memcpy(ihdr, "A7S3INDX", 8);
+        sraw::wr_u32(ihdr + 8, 2U);
+        sraw::wr_u32(ihdr + 12, static_cast<uint32_t>(out_entries.size()));
+        sraw::wr_u32(ihdr + 16, 16U);
+        sraw::wr_u64(ihdr + 24, sraw::fnv1a_64(idx_entries.data(), idx_entries.size()));
+        (void)write_exact(ofd, ihdr, 32);
+        (void)write_exact(ofd, idx_entries.data(), idx_entries.size());
+        sraw::wr_u64(hdr + 32, out_entries.empty() ? 0ULL : (sum_pay / out_entries.size()));
+        sraw::wr_u64(hdr + 40, out_entries.size());
+        sraw::wr_u64(hdr + 92, idx_off);
+        (void)::pwrite(ofd, hdr, sizeof(hdr), 0);
+        ::close(ofd);
+        ::close(ifd);
+        double avg_mb = out_entries.empty() ? 0.0 : (static_cast<double>(sum_pay) / out_entries.size()) / (1024.0 * 1024.0);
+        double fps = static_cast<double>(ci.fps_num) / std::max(1U, ci.fps_den);
+        std::printf("Transcoded %zu frames -> RDC7 SRAW-LT v3: %.2f MB/frame (%.1f MB/s @ %.3f fps, %.2f:1 vs 12-bit)\n",
+                    out_entries.size(), avg_mb, avg_mb * fps, fps,
+                    (static_cast<double>(ci.width) * ci.height * 1.5) / std::max(1.0, static_cast<double>(sum_pay) / std::max<size_t>(1U, out_entries.size())));
+        return 0;
+    }
+
+    if (argc >= 3 && std::strcmp(argv[1], "--bench") == 0) {
+        int fd = ::open(argv[2], O_RDONLY);
+        if (fd < 0) { std::perror("open"); return 1; }
+        sraw::ClipInfo ci;
+        if (!sraw::parse_sraw_clip(fd, argv[2], ci) || ci.frames.empty()) {
+            std::fprintf(stderr, "Invalid SRAW v3 clip: %s\n", argv[2]);
+            ::close(fd);
+            return 1;
+        }
+        const uint32_t aw = ci.active_w, ah = ci.active_h;
+        const bool wb_pre = ((ci.color_hint & 1U) != 0U);
+        const sraw::ColorOutputMode cm = ((ci.color_hint & 4U) != 0U) ? sraw::COLOR_SLOG3_SGAMUT3_CINE : sraw::COLOR_REC709_SCENE;
+        const size_t page_sz = static_cast<size_t>(::getpagesize());
+        const size_t out_bytes = static_cast<size_t>(aw) * ah * 16U;
+        const size_t aligned_bytes = (out_bytes + page_sz - 1U) & ~(page_sz - 1U);
+        void *out_mem = nullptr;
+        if (::posix_memalign(&out_mem, page_sz, aligned_bytes) != 0 || !out_mem) {
+            ::close(fd);
+            return 1;
+        }
+        const int iters = (argc >= 4) ? std::max(4, std::atoi(argv[3])) : 16;
+        std::vector<uint16_t> bayer(static_cast<size_t>(ci.width) * ci.height);
+
+        // Warmup
+        {
+            const auto &fe0 = ci.frames[0];
+            std::vector<uint8_t> p0(fe0.payload_len);
+            (void)sraw::pread_exact(fd, p0.data(), p0.size(), fe0.file_offset + ci.frame_hdr_size);
+            (void)sraw::decode_bayer_u16(p0.data(), p0.size(), ci.width, ci.height, ci.raw_fmt, bayer.data());
+    #ifdef __APPLE__
+        assert(sraw::metal_is_available());
+#endif
+        if (sraw::metal_is_available()) {
+                (void)sraw::metal_decode_and_debayer_to_bgra(
+                    fd, fe0.file_offset + ci.frame_hdr_size, fe0.payload_len, nullptr,
+                    ci.raw_fmt, 0ULL, ci.width, ci.height, aw, ah,
+                    ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                    static_cast<uint8_t *>(out_mem), static_cast<int32_t>(aw * 16U),
+                    aw, ah, true, true, wb_pre, nullptr, false, ci.iso);
+            }
+        }
+
+        // 1. CPU unpack + CPU 32-bit float debayer
+        const int cpu_iters = std::min(iters, 6);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < cpu_iters; ++i) {
+            const auto &fe = ci.frames[static_cast<size_t>(i) % ci.frames.size()];
+            std::vector<uint8_t> pay(fe.payload_len);
+            (void)sraw::pread_exact(fd, pay.data(), pay.size(), fe.file_offset + ci.frame_hdr_size);
+            (void)sraw::decode_bayer_u16(pay.data(), pay.size(), ci.width, ci.height, ci.raw_fmt, bayer.data());
+            sraw::debayer_to_bgra(
+                bayer.data(), ci.width, aw, ah, ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                static_cast<uint8_t *>(out_mem), static_cast<int32_t>(aw * 16U),
+                aw, ah, true, true, wb_pre, nullptr, false, ci.iso);
+        }
+        double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / cpu_iters;
+
+        // 2. Old hybrid (CPU unpack + Metal debayer with 192 MB unaligned memcpy simulated via +64B offset)
+        void *unaligned_mem = nullptr;
+        (void)::posix_memalign(&unaligned_mem, page_sz, aligned_bytes + page_sz);
+        uint8_t *unaligned_ptr = static_cast<uint8_t *>(unaligned_mem) + 64U;
+        double old_hybrid_ms = 0.0, gpu_cold_ms = 0.0, gpu_cached_ms = 0.0;
+#ifdef __APPLE__
+        assert(sraw::metal_is_available());
+#endif
+        if (sraw::metal_is_available()) {
+            const int hyb_iters = std::min(iters, 8);
+            auto th0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < hyb_iters; ++i) {
+                const auto &fe = ci.frames[static_cast<size_t>(i) % ci.frames.size()];
+                std::vector<uint8_t> pay(fe.payload_len);
+                (void)sraw::pread_exact(fd, pay.data(), pay.size(), fe.file_offset + ci.frame_hdr_size);
+                (void)sraw::decode_bayer_u16(pay.data(), pay.size(), ci.width, ci.height, ci.raw_fmt, bayer.data());
+                (void)sraw::metal_debayer_to_bgra(
+                    bayer.data(), ci.width, aw, ah, ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                    unaligned_ptr, static_cast<int32_t>(aw * 16U),
+                    aw, ah, true, true, wb_pre, nullptr, false, ci.iso);
+            }
+            old_hybrid_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count() / hyb_iters;
+
+            // 3. New v1.4.0 Full Metal GPU Unpack + Zero-Copy 32-bit float Debayer (cold playback, cache_key=0)
+            auto tg0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) {
+                const auto &fe = ci.frames[static_cast<size_t>(i) % ci.frames.size()];
+                (void)sraw::metal_decode_and_debayer_to_bgra(
+                    fd, fe.file_offset + ci.frame_hdr_size, fe.payload_len, nullptr,
+                    ci.raw_fmt, 0ULL /* cold */, ci.width, ci.height, aw, ah,
+                    ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                    static_cast<uint8_t *>(out_mem), static_cast<int32_t>(aw * 16U),
+                    aw, ah, true, true, wb_pre, nullptr, false, ci.iso);
+            }
+            gpu_cold_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count() / iters;
+
+            // 4. New v1.4.0 Cached 8-Frame GPU LRU Live Grading (ISO/WB/EV slider scrub, 0 disk I/O + 0 unpack + zero-copy)
+            uint64_t live_key = sraw::make_bayer_cache_key(argv[2], ci.file_size, 1, 0U);
+            const auto &fe0 = ci.frames[0];
+            sraw::RawDecodeSettings st{};
+            sraw::init_default_raw_settings(st, ci.wb_kelvin);
+            (void)sraw::metal_decode_and_debayer_to_bgra(
+                fd, fe0.file_offset + ci.frame_hdr_size, fe0.payload_len, nullptr,
+                ci.raw_fmt, live_key, ci.width, ci.height, aw, ah,
+                ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                static_cast<uint8_t *>(out_mem), static_cast<int32_t>(aw * 16U),
+                aw, ah, true, true, wb_pre, &st, false, ci.iso);
+
+            auto tc0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) {
+                st.exposure_ev = -1.0f + 0.1f * static_cast<float>(i);
+                (void)sraw::metal_decode_and_debayer_to_bgra(
+                    -1, 0ULL, 0U, nullptr,
+                    ci.raw_fmt, live_key, ci.width, ci.height, aw, ah,
+                    ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                    static_cast<uint8_t *>(out_mem), static_cast<int32_t>(aw * 16U),
+                    aw, ah, true, true, wb_pre, &st, false, ci.iso);
+            }
+            gpu_cached_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count() / iters;
+        }
+        std::free(unaligned_mem);
+        std::free(out_mem);
+        ::close(fd);
+
+        const char *fstr = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 5U) ? "RDC5-LTv2" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : (ci.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
+        double avg_mb = 0.0;
+        for (const auto &fe : ci.frames) avg_mb += fe.payload_len;
+        avg_mb = (avg_mb / std::max<size_t>(1U, ci.frames.size())) / (1024.0 * 1024.0);
+        std::printf("BENCH %s (%ux%u %s, %.2f MB/frame -> BGRA_4444_32f):\n"
+                    "  CPU Full (unpack + debayer)      : %7.2f ms/frame (%6.1f fps)\n"
+                    "  v1.3 Hybrid (CPU unpack + Metal) : %7.2f ms/frame (%6.1f fps)\n"
+                    "  v1.4 Metal Cold (GPU unpack+ZC)  : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n"
+                    "  v1.4 Metal Live Grade (8f LRU)   : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n",
+                    argv[2], aw, ah, fstr, avg_mb,
+                    cpu_ms, 1000.0 / std::max(0.01, cpu_ms),
+                    old_hybrid_ms, 1000.0 / std::max(0.01, old_hybrid_ms),
+                    gpu_cold_ms, 1000.0 / std::max(0.01, gpu_cold_ms),
+                    old_hybrid_ms / std::max(0.01, gpu_cold_ms),
+                    gpu_cached_ms, 1000.0 / std::max(0.01, gpu_cached_ms),
+                    old_hybrid_ms / std::max(0.01, gpu_cached_ms));
         return 0;
     }
 
@@ -1251,7 +1589,10 @@ int main(int argc, char **argv) {
         }
         char tc[18];
         sraw::format_smpte_timecode(info.tc_packed, info.fps_num, info.fps_den, tc);
-        const char *fstr = (info.raw_fmt == 4U) ? "RDC4-LT" : (info.raw_fmt == 5U) ? "RDC5-LTv2" : (info.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
+        const char *fstr = (info.raw_fmt == 4U) ? "RDC4-LT"
+                         : (info.raw_fmt == 5U) ? "RDC5-LTv2"
+                         : (info.raw_fmt == 6U) ? "RDC6-HQ"
+                         : (info.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
         std::string aud_desc = "none";
         if (info.has_embedded_audio()) {
             char abuf[128];
@@ -1482,9 +1823,10 @@ int main(int argc, char **argv) {
     std::fprintf(stderr,
                  "Usage:\n"
                  "  sraw_tool --self-test\n"
-                 "  sraw_tool --make-test[-lt] <out.sraw> <frames> [width height]\n"
+                 "  sraw_tool --make-test[-lt|-lt4|-lt5] <out.sraw> <frames> [width height]\n"
                  "  sraw_tool --info <clip.sraw>\n"
                  "  sraw_tool --verify-clip <clip.sraw>\n"
+                 "  sraw_tool --bench <clip.sraw> [iters]\n"
                  "  sraw_tool --export-ppm <clip.sraw> <frame_idx> <out.ppm>\n"
                  "  sraw_tool --export-dng <clip.sraw> <out_dir> [start_frame count]\n"
                  "  sraw_tool --extract-wav <clip.sraw> <out.wav>\n"

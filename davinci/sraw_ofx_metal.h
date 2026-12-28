@@ -48,9 +48,8 @@ struct OpenedSrawClip {
         return true;
     }
 
-    bool decode_frame_bayer(
+    bool read_frame_meta(
         uint32_t frame_idx,
-        std::vector<uint16_t> &out_bayer,
         uint32_t &out_wb_kelvin,
         bool &out_wb_premult,
         uint32_t *out_iso = nullptr,
@@ -84,7 +83,25 @@ struct OpenedSrawClip {
         if (out_iso) *out_iso = f_iso;
         if (out_sh_num) *out_sh_num = f_shn;
         if (out_sh_den) *out_sh_den = f_shd;
+        return true;
+    }
 
+    bool decode_frame_bayer(
+        uint32_t frame_idx,
+        std::vector<uint16_t> &out_bayer,
+        uint32_t &out_wb_kelvin,
+        bool &out_wb_premult,
+        uint32_t *out_iso = nullptr,
+        uint32_t *out_sh_num = nullptr,
+        uint32_t *out_sh_den = nullptr) const
+    {
+        if (!read_frame_meta(frame_idx, out_wb_kelvin, out_wb_premult, out_iso, out_sh_num, out_sh_den)) {
+            return false;
+        }
+        if (frame_idx >= info.frames.size()) {
+            frame_idx = static_cast<uint32_t>(info.frames.size() - 1U);
+        }
+        const sraw::FrameEntry &fe = info.frames[frame_idx];
         std::vector<uint8_t> payload(fe.payload_len);
         if (!sraw::pread_exact(fd, payload.data(), fe.payload_len, fe.file_offset + info.frame_hdr_size)) {
             return false;
@@ -182,6 +199,17 @@ void compute_resolve_color_matrix_and_gains(
 bool render_bayer_to_ofx_metal(
     void *p_MetalCmdQ,
     const uint16_t *bayer,
+    void *p_DstMetalBuffer,
+    const OfxRenderParams &params);
+
+bool render_compressed_to_ofx_metal(
+    void *p_MetalCmdQ,
+    int fd,
+    uint64_t payload_file_off,
+    uint32_t payload_len,
+    uint32_t raw_fmt,
+    uint32_t width,
+    uint32_t height,
     void *p_DstMetalBuffer,
     const OfxRenderParams &params);
 

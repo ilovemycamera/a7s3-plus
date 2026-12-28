@@ -16,9 +16,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <malloc/malloc.h>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -72,6 +74,15 @@ struct SrawGpuParams {
     float    m20, m21, m22, contrast;
     float    lut_dmin0, lut_dmin1, lut_dmin2, saturation;
     float    lut_dinv0, lut_dinv1, lut_dinv2, lut_dpad1;
+};
+
+struct SrawUnpackParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t rows_half;
+    uint32_t cols_tile;
+    uint32_t payload_len;
+    uint32_t raw_fmt;
 };
 
 static const char *kMetalShaderSrc = R"MSL(
@@ -319,6 +330,771 @@ kernel void sraw_debayer_u8(
     uint out_row = ((p.flags & 2u) != 0u) ? (p.dst_h - 1u - gid.y) : gid.y;
     dst[out_row * p.dst_stride_px + gid.x] = uchar4(uchar(bgr.x), uchar(bgr.y), uchar(bgr.z), 255u);
 }
+
+// ==================== Apple Metal GPU Bayer Unpack Kernels (RDC4 / RDC5 / RDC6 / RDC7 / RAW16) ====================
+
+struct SrawUnpackParams {
+    uint width;
+    uint height;
+    uint rows_half;
+    uint cols_tile;
+    uint payload_len;
+    uint raw_fmt;
+};
+
+struct MslRdc4Bucket {
+    short  lo_g_x2;
+    short  lo_diff_x2;
+    short  hi_g_x2;
+    short  hi_diff_x2;
+    ushort a_scale;
+    ushort lo_w;
+    ushort hi_w;
+    ushort pad;
+};
+
+constant int kMslScale14X2[16] = {
+    2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384
+};
+constant uchar kMslIdxB[31] = {
+    4, 15, 14, 13, 12, 23, 22, 21, 20, 31, 30, 29, 28, 39, 38, 37,
+    36, 47, 46, 45, 44, 55, 54, 53, 52, 63, 62, 61, 60, 59, 58
+};
+constant uchar kMslIdxA[26] = {
+    11, 10, 9, 8, 19, 18, 17, 16, 27, 26, 25, 24, 35, 34, 33, 32,
+    43, 42, 41, 40, 51, 50, 49, 48, 57, 56
+};
+constant uchar kMslRdc4Lut4[16] = {
+    0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 242
+};
+constant int kMslGStep7[16] = {
+    0, 1, 2, 4, 7, 12, 20, 32, 50, 76, 112, 162, 230, 320, 440, 586
+};
+constant int kMslCStep1[16] = {
+    0, 2, 4, 7, 12, 20, 32, 48, 70, 100, 140, 200, 280, 400, 560, 800
+};
+constant int kMslCStep3[16] = {
+    0, 1, 2, 4, 7, 12, 20, 33, 54, 88, 140, 220, 340, 520, 800, 1366
+};
+
+inline ushort rd_u16_le(device const uchar *p) {
+    return ushort(p[0]) | (ushort(p[1]) << 8);
+}
+inline uint rd_u24_le(device const uchar *p) {
+    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+}
+inline uint rd_u32_le(device const uchar *p) {
+    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+}
+inline ulong rd_u64_le(device const uchar *p) {
+    return ulong(rd_u32_le(p)) | (ulong(rd_u32_le(p + 4)) << 32);
+}
+
+kernel void sraw_unpack_raw16(
+    device const uchar      *payload   [[buffer(0)]],
+    device ushort           *out_bayer [[buffer(1)]],
+    constant SrawUnpackParams &up      [[buffer(2)]],
+    uint2                    gid       [[thread_position_in_grid]])
+{
+    uint cols_half = up.width >> 1;
+    if (gid.x >= cols_half || gid.y >= up.rows_half) return;
+    device const uchar *sp = payload + (ulong(gid.y) * cols_half + gid.x) * 8ul;
+    device ushort *d0 = out_bayer + ulong(gid.y * 2u + 0u) * up.width + gid.x * 2u;
+    device ushort *d1 = out_bayer + ulong(gid.y * 2u + 1u) * up.width + gid.x * 2u;
+    d0[0] = rd_u16_le(sp + 0);
+    d0[1] = rd_u16_le(sp + 2);
+    d1[0] = rd_u16_le(sp + 4);
+    d1[1] = rd_u16_le(sp + 6);
+}
+
+inline void msl_decode_rdc6_half64(
+    thread const uchar       *half64,
+    device ushort            *dst64,
+    bool                      swap_ab,
+    device const ushort      *inv_compand,
+    device const uchar       *imin_gather)
+{
+    ulong w0 = ulong(uint(half64[0]) | (uint(half64[1]) << 8) | (uint(half64[2]) << 16) | (uint(half64[3]) << 24)) |
+               (ulong(uint(half64[4]) | (uint(half64[5]) << 8) | (uint(half64[6]) << 16) | (uint(half64[7]) << 24)) << 32);
+    uint b_step   = uint((w0 >> 59) & 0xFul);
+    int  b_b14_x2 = int(((w0 >> 45) & 0x3FFFul) << 1);
+    uint b_imin   = uint((w0 >> 40) & 31ul);
+    int  b_scale  = kMslScale14X2[b_step];
+
+    uchar vb32[32];
+    for (int i = 0; i < 31; ++i) vb32[i] = half64[kMslIdxB[i]];
+    vb32[31] = 0u;
+
+    uint a_step   = uint((w0 >> 28) & 0xFul);
+    int  a_b14_x2 = int(((w0 >> 14) & 0x3FFFul) << 1);
+    uint a_imin   = uint((w0 >> 9)  & 31ul);
+    int  a_scale  = kMslScale14X2[a_step];
+
+    uchar buf29[29];
+    buf29[0] = uchar(half64[1] & 1u);
+    buf29[1] = half64[0];
+    for (int i = 0; i < 26; ++i) buf29[2 + i] = half64[kMslIdxA[i]];
+    buf29[28] = 0u;
+
+    uchar va32[32];
+    for (int g = 0; g < 4; ++g) {
+        thread const uchar *gp = buf29 + g * 7;
+        thread uchar *vp = va32 + g * 8;
+        vp[0] = uchar(((gp[0] << 6) | (gp[1] >> 2)) & 0x7Fu);
+        vp[1] = uchar(((gp[1] << 5) | (gp[2] >> 3)) & 0x7Fu);
+        vp[2] = uchar(((gp[2] << 4) | (gp[3] >> 4)) & 0x7Fu);
+        vp[3] = uchar(((gp[3] << 3) | (gp[4] >> 5)) & 0x7Fu);
+        vp[4] = uchar(((gp[4] << 2) | (gp[5] >> 6)) & 0x7Fu);
+        vp[5] = uchar(((gp[5] << 1) | (gp[6] >> 7)) & 0x7Fu);
+        vp[6] = uchar(gp[6] & 0x7Fu);
+        vp[7] = uchar((gp[7] >> 1) & 0x7Fu);
+    }
+    va32[31] = 0u;
+
+    device const uchar *ga = imin_gather + a_imin * 32u;
+    device const uchar *gb = imin_gather + b_imin * 32u;
+    for (int k = 0; k < 32; ++k) {
+        int ax2 = clamp(a_b14_x2 + int(va32[ga[k]]) * a_scale, 0, 32768);
+        int bx2 = clamp(b_b14_x2 + int(vb32[gb[k]]) * b_scale, 0, 32768);
+        ushort av = inv_compand[uint(ax2)];
+        ushort bv = inv_compand[uint(bx2)];
+        if (!swap_ab) { dst64[k * 2 + 0] = av; dst64[k * 2 + 1] = bv; }
+        else          { dst64[k * 2 + 0] = bv; dst64[k * 2 + 1] = av; }
+    }
+}
+
+kernel void sraw_unpack_rdc6(
+    device const uchar        *payload     [[buffer(0)]],
+    device ushort             *out_bayer   [[buffer(1)]],
+    constant SrawUnpackParams &up          [[buffer(2)]],
+    device const ushort       *inv_compand [[buffer(3)]],
+    device const uchar        *imin_gather [[buffer(4)]],
+    uint2                      gid         [[thread_position_in_grid]])
+{
+    if (gid.x >= up.cols_tile || gid.y >= up.rows_half) return;
+    device const uchar *tile = payload + (ulong(gid.y) * up.cols_tile + gid.x) * 128ul;
+    uchar h0[64], h1[64];
+    for (int blk = 0; blk < 8; ++blk) {
+        for (int b = 0; b < 8; ++b) {
+            h0[blk * 8 + b] = tile[blk * 16 + b];
+            h1[blk * 8 + b] = tile[blk * 16 + 8 + b];
+        }
+    }
+    device ushort *d0 = out_bayer + ulong(gid.y * 2u + 0u) * up.width + gid.x * 64u;
+    device ushort *d1 = out_bayer + ulong(gid.y * 2u + 1u) * up.width + gid.x * 64u;
+    msl_decode_rdc6_half64(h0, d0, false, inv_compand, imin_gather);
+    msl_decode_rdc6_half64(h1, d1, true,  inv_compand, imin_gather);
+}
+
+inline void msl_decode_rdc5_half32(
+    device const uchar  *in32,
+    device ushort       *dst64,
+    bool                 swap_ab,
+    device const ushort *inv_compand)
+{
+    int g12[32];
+    for (int s = 0; s < 4; ++s) {
+        ushort hdr = rd_u16_le(in32 + s * 2);
+        int gmin   = int(hdr & 0xFFFu);
+        int step   = kMslGStep7[(hdr >> 12) & 0xFu];
+        uint pk24  = rd_u24_le(in32 + 8 + s * 3);
+        for (int j = 0; j < 8; ++j) {
+            uint q = (pk24 >> (j * 3)) & 7u;
+            g12[s * 8 + j] = clamp(gmin + int(q) * step, 0, 4095);
+        }
+    }
+    for (int h = 0; h < 2; ++h) {
+        ushort chdr = rd_u16_le(in32 + 20 + h * 2);
+        int cmin    = int(chdr & 0xFFFu);
+        if (cmin & 0x800) cmin -= 4096;
+        int step    = kMslCStep3[(chdr >> 12) & 0xFu];
+        uint pk32   = rd_u32_le(in32 + 24 + h * 4);
+        for (int j = 0; j < 16; ++j) {
+            int k = h * 16 + j;
+            uint q = (pk32 >> (j * 2)) & 3u;
+            int ga = (!swap_ab) ? ((k > 0)  ? ((g12[k - 1] + g12[k]) >> 1) : g12[0])
+                                : ((k < 31) ? ((g12[k] + g12[k + 1]) >> 1) : g12[31]);
+            int a12 = clamp(ga + cmin + int(q) * step, 0, 4095);
+            ushort av = inv_compand[uint(a12 << 3)];
+            ushort bv = inv_compand[uint(g12[k] << 3)];
+            if (!swap_ab) { dst64[k * 2 + 0] = av; dst64[k * 2 + 1] = bv; }
+            else          { dst64[k * 2 + 0] = bv; dst64[k * 2 + 1] = av; }
+        }
+    }
+}
+
+kernel void sraw_unpack_rdc5(
+    device const uchar        *payload     [[buffer(0)]],
+    device ushort             *out_bayer   [[buffer(1)]],
+    constant SrawUnpackParams &up          [[buffer(2)]],
+    device const ushort       *inv_compand [[buffer(3)]],
+    uint2                      gid         [[thread_position_in_grid]])
+{
+    if (gid.x >= up.cols_tile || gid.y >= up.rows_half) return;
+    device const uchar *tile64 = payload + (ulong(gid.y) * up.cols_tile + gid.x) * 64ul;
+    device ushort *d0 = out_bayer + ulong(gid.y * 2u + 0u) * up.width + gid.x * 64u;
+    device ushort *d1 = out_bayer + ulong(gid.y * 2u + 1u) * up.width + gid.x * 64u;
+    msl_decode_rdc5_half32(tile64 + 0,  d0, false, inv_compand);
+    msl_decode_rdc5_half32(tile64 + 32, d1, true,  inv_compand);
+}
+
+inline MslRdc4Bucket msl_summarize_rdc4_half30(
+    device const uchar *in30,
+    bool                swap_ab,
+    device const uchar *imin_gather)
+{
+    uint b_hdr    = rd_u24_le(in30 + 0);
+    uint b_imin   = b_hdr & 31u;
+    int  b_b14_x2 = int(((b_hdr >> 5) & 0x3FFFu) << 1);
+    int  b_scale  = kMslScale14X2[(b_hdr >> 19) & 0xFu];
+
+    uint a_hdr    = rd_u24_le(in30 + 3);
+    uint a_imin   = (a_hdr >> 1) & 31u;
+    int  a_b14_x2 = int(((a_hdr >> 6) & 0x3FFFu) << 1);
+    int  a_scale  = kMslScale14X2[(a_hdr >> 20) & 0xFu];
+
+    uchar vb32[32];
+    for (int i = 0; i < 16; ++i) {
+        uchar b = in30[6 + i];
+        vb32[i * 2 + 0] = kMslRdc4Lut4[b & 0xFu];
+        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kMslRdc4Lut4[b >> 4];
+    }
+    vb32[31] = 0u;
+
+    uchar qa_mid[32];
+    for (int i = 0; i < 8; ++i) {
+        uchar b = in30[22 + i];
+        for (int s = 0; s < 4; ++s) {
+            int idx = i * 4 + s;
+            uchar code = (b >> (s * 2)) & 3u;
+            if ((i & 1) == 0 && s == 0) qa_mid[idx] = (code >= 2u) ? 96u : 32u;
+            else                        qa_mid[idx] = uchar(code * 32u + 16u);
+        }
+    }
+    qa_mid[31] = 0u;
+
+    device const uchar *ga = imin_gather + a_imin * 32u;
+    device const uchar *gb = imin_gather + b_imin * 32u;
+    int gx2[32], g_at_a[32];
+    int gmin = 32768, gmax = 0;
+    for (int k = 0; k < 32; ++k) {
+        gx2[k] = clamp(b_b14_x2 + int(vb32[gb[k]]) * b_scale, 0, 32768);
+    }
+    for (int k = 0; k < 32; ++k) {
+        int ga_v = (!swap_ab) ? ((k > 0)  ? ((gx2[k - 1] + gx2[k]) >> 1) : gx2[0])
+                              : ((k < 31) ? ((gx2[k] + gx2[k + 1]) >> 1) : gx2[31]);
+        g_at_a[k] = ga_v;
+        gmin = min(gmin, ga_v);
+        gmax = max(gmax, ga_v);
+    }
+    int gsplit = (gmin + gmax) >> 1;
+    uint base_q = (a_scale <= 8) ? 96u : (a_scale <= 16) ? 64u : (a_scale <= 32) ? 32u : (a_scale <= 64) ? 10u : (a_scale <= 128) ? 3u : 1u;
+
+    long lg = 0, ld = 0, lw = 0;
+    long hg = 0, hd = 0, hw = 0;
+    for (int k = 0; k < 32; ++k) {
+        uchar ai = ga[k];
+        int a_mid = (ai == 31u) ? clamp(a_b14_x2, 0, 32768)
+                                : clamp(a_b14_x2 + int(qa_mid[ai]) * a_scale, 0, 32768);
+        int w = (ai == 31u) ? 96 : int(((((ai & 7u) == 0u) ? 1u : 3u) * base_q) / 3u + 1u);
+        int diff = a_mid - g_at_a[k];
+        if (g_at_a[k] <= gsplit) {
+            lg += long(g_at_a[k]) * w; ld += long(diff) * w; lw += w;
+        } else {
+            hg += long(g_at_a[k]) * w; hd += long(diff) * w; hw += w;
+        }
+    }
+    if (hw == 0) { hg = lg; hd = ld; hw = lw; }
+    if (lw == 0) { lg = hg; ld = hd; lw = hw; }
+
+    MslRdc4Bucket s;
+    s.lo_g_x2    = short(clamp(lg / max(1l, lw), 0l, 32767l));
+    s.lo_diff_x2 = short(clamp(ld / max(1l, lw), -16384l, 16384l));
+    s.hi_g_x2    = short(clamp(hg / max(1l, hw), 0l, 32767l));
+    s.hi_diff_x2 = short(clamp(hd / max(1l, hw), -16384l, 16384l));
+    s.a_scale    = ushort(a_scale);
+    s.lo_w       = ushort(min(65535l, max(1l, lw / 8l)));
+    s.hi_w       = ushort(min(65535l, max(1l, hw / 8l)));
+    s.pad        = 0u;
+    return s;
+}
+
+kernel void sraw_unpack_rdc4_sum(
+    device const uchar        *payload     [[buffer(0)]],
+    device MslRdc4Bucket      *sum_grid    [[buffer(1)]],
+    constant SrawUnpackParams &up          [[buffer(2)]],
+    device const uchar        *imin_gather [[buffer(3)]],
+    uint2                      gid         [[thread_position_in_grid]])
+{
+    if (gid.x >= up.cols_tile || gid.y >= up.rows_half) return;
+    ulong n_tiles = ulong(up.rows_half) * up.cols_tile;
+    ulong idx = ulong(gid.y) * up.cols_tile + gid.x;
+    device const uchar *tp = payload + idx * 60ul;
+    sum_grid[idx]           = msl_summarize_rdc4_half30(tp + 0,  false, imin_gather);
+    sum_grid[n_tiles + idx] = msl_summarize_rdc4_half30(tp + 30, true,  imin_gather);
+}
+
+inline void msl_decode_rdc4_half30_bilateral(
+    uint                        rh,
+    uint                        ct,
+    uint                        rows_half,
+    uint                        cols_tile,
+    device const uchar         *in30,
+    bool                        swap_ab,
+    device const MslRdc4Bucket *sgrid,
+    device const ushort        *inv_compand,
+    device const uchar         *imin_gather,
+    device ushort              *dst64)
+{
+    uint b_hdr    = rd_u24_le(in30 + 0);
+    uint b_imin   = b_hdr & 31u;
+    int  b_b14_x2 = int(((b_hdr >> 5) & 0x3FFFu) << 1);
+    int  b_scale  = kMslScale14X2[(b_hdr >> 19) & 0xFu];
+
+    uint a_hdr    = rd_u24_le(in30 + 3);
+    uint a_imin   = (a_hdr >> 1) & 31u;
+    int  a_b14_x2 = int(((a_hdr >> 6) & 0x3FFFu) << 1);
+    int  a_scale  = kMslScale14X2[(a_hdr >> 20) & 0xFu];
+
+    uchar vb32[32];
+    for (int i = 0; i < 16; ++i) {
+        uchar b = in30[6 + i];
+        vb32[i * 2 + 0] = kMslRdc4Lut4[b & 0xFu];
+        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kMslRdc4Lut4[b >> 4];
+    }
+    vb32[31] = 0u;
+
+    uchar qa_lo[32], qa_hi[32], qa_mid[32];
+    for (int i = 0; i < 8; ++i) {
+        uchar b = in30[22 + i];
+        for (int s = 0; s < 4; ++s) {
+            int idx = i * 4 + s;
+            uchar code = (b >> (s * 2)) & 3u;
+            if ((i & 1) == 0 && s == 0) {
+                bool hi_half = (code >= 2u);
+                qa_lo[idx]  = hi_half ? 64u : 0u;
+                qa_hi[idx]  = hi_half ? 127u : 63u;
+                qa_mid[idx] = hi_half ? 96u : 32u;
+            } else {
+                qa_lo[idx]  = uchar(code * 32u);
+                qa_hi[idx]  = uchar(code * 32u + 31u);
+                qa_mid[idx] = uchar(code * 32u + 16u);
+            }
+        }
+    }
+    qa_lo[31] = 0u; qa_hi[31] = 0u; qa_mid[31] = 0u;
+
+    device const uchar *ga_tbl = imin_gather + a_imin * 32u;
+    device const uchar *gb_tbl = imin_gather + b_imin * 32u;
+    int g_x2[32], g_at_a[32], a_lo[32], a_hi[32], a_mid[32], local_diff[32];
+    uchar u_ga[32];
+    for (int k = 0; k < 32; ++k) {
+        uchar ai = ga_tbl[k];
+        u_ga[k] = ai;
+        g_x2[k] = clamp(b_b14_x2 + int(vb32[gb_tbl[k]]) * b_scale, 0, 32768);
+        if (ai == 31u) {
+            a_lo[k] = a_hi[k] = a_mid[k] = clamp(a_b14_x2, 0, 32768);
+        } else {
+            a_lo[k]  = clamp(a_b14_x2 + int(qa_lo[ai])  * a_scale, 0, 32768);
+            a_hi[k]  = clamp(a_b14_x2 + int(qa_hi[ai])  * a_scale, 0, 32768);
+            a_mid[k] = clamp(a_b14_x2 + int(qa_mid[ai]) * a_scale, 0, 32768);
+        }
+    }
+    for (int k = 0; k < 32; ++k) {
+        g_at_a[k] = (!swap_ab) ? ((k > 0)  ? ((g_x2[k - 1] + g_x2[k]) >> 1) : g_x2[0])
+                               : ((k < 31) ? ((g_x2[k] + g_x2[k + 1]) >> 1) : g_x2[31]);
+        local_diff[k] = a_mid[k] - g_at_a[k];
+    }
+
+    for (int k = 0; k < 32; ++k) {
+        int bx2 = g_x2[k];
+        int ax2 = a_mid[k];
+        uchar ai = u_ga[k];
+        if (ai == 31u) {
+            ax2 = a_lo[k];
+        } else {
+            int half_bin = (a_hi[k] - a_lo[k]) >> 1;
+            bool is_1bit = ((ai & 7u) == 0u);
+            if (a_scale <= 12) {
+                if (is_1bit && a_scale >= 6) {
+                    int kL = (k > 0) ? (k - 1) : (k + 1);
+                    int kR = (k < 31) ? (k + 1) : (k - 1);
+                    int avg_d = (local_diff[kL] + local_diff[kR]) >> 1;
+                    ax2 = clamp(g_at_a[k] + avg_d, a_lo[k], a_hi[k]);
+                }
+            } else if (half_bin >= 200) {
+                int gp = g_at_a[k];
+                float w_tot = 0.0f;
+                float d_tot = 0.0f;
+                if (a_scale <= 48) {
+                    float intra_q = (a_scale <= 16) ? 40.0f : (a_scale <= 24) ? 22.0f : (a_scale <= 32) ? 10.0f : 4.0f;
+                    int m0 = max(0, k - 4), m1 = min(31, k + 4);
+                    for (int m = m0; m <= m1; ++m) {
+                        if (m == k) continue;
+                        uchar mai = u_ga[m];
+                        if (mai != 31u && (mai & 7u) == 0u) continue;
+                        int dg = abs(g_at_a[m] - gp);
+                        if (dg < 2200) {
+                            float wm = ((mai == 31u) ? 80.0f : intra_q) * (1.0f - float(dg) * (1.0f / 2200.0f));
+                            int md = (mai == 31u) ? (a_lo[m] - g_at_a[m]) : local_diff[m];
+                            d_tot += wm * float(md);
+                            w_tot += wm;
+                        }
+                    }
+                }
+                int r0 = max(0, int(rh) - 8);
+                int r1 = min(int(rows_half) - 1, int(rh) + 8);
+                int c0 = max(0, int(ct) - 2);
+                int c1 = min(int(cols_tile) - 1, int(ct) + 2);
+                for (int nr = r0; nr <= r1; ++nr) {
+                    float wy = 1.0f / (1.0f + 0.30f * float(abs(nr - int(rh))));
+                    for (int nc = c0; nc <= c1; ++nc) {
+                        float wx = 1.0f / (1.0f + 0.75f * float(abs(nc - int(ct))));
+                        MslRdc4Bucket ns = sgrid[ulong(nr) * cols_tile + uint(nc)];
+                        int dg0 = abs(int(ns.lo_g_x2) - gp);
+                        if (dg0 < 3200) {
+                            float wl = 1.0f - float(dg0) * (1.0f / 3200.0f);
+                            float w = float(ns.lo_w) * wy * wx * wl * wl;
+                            d_tot += w * float(ns.lo_diff_x2);
+                            w_tot += w;
+                        }
+                        int dg1 = abs(int(ns.hi_g_x2) - gp);
+                        if (dg1 < 3200) {
+                            float wl = 1.0f - float(dg1) * (1.0f / 3200.0f);
+                            float w = float(ns.hi_w) * wy * wx * wl * wl;
+                            d_tot += w * float(ns.hi_diff_x2);
+                            w_tot += w;
+                        }
+                    }
+                }
+                float pred_diff = (w_tot > 0.5f) ? (d_tot / w_tot) : 0.0f;
+                float blend = clamp((float(half_bin) - 180.0f) * (1.0f / 520.0f), 0.0f, 1.0f);
+                int target_a  = gp + int(rint(pred_diff));
+                int blended_a = int(rint((1.0f - blend) * float(ax2) + blend * float(target_a)));
+                ax2 = clamp(blended_a, a_lo[k], a_hi[k]);
+            }
+        }
+        ushort av = inv_compand[uint(ax2)];
+        ushort bv = inv_compand[uint(bx2)];
+        if (!swap_ab) { dst64[k * 2 + 0] = av; dst64[k * 2 + 1] = bv; }
+        else          { dst64[k * 2 + 0] = bv; dst64[k * 2 + 1] = av; }
+    }
+}
+
+kernel void sraw_unpack_rdc4_bilateral(
+    device const uchar         *payload     [[buffer(0)]],
+    device const MslRdc4Bucket *sum_grid    [[buffer(1)]],
+    device ushort              *out_bayer   [[buffer(2)]],
+    constant SrawUnpackParams  &up          [[buffer(3)]],
+    device const ushort        *inv_compand [[buffer(4)]],
+    device const uchar         *imin_gather [[buffer(5)]],
+    uint2                       gid         [[thread_position_in_grid]])
+{
+    if (gid.x >= up.cols_tile || gid.y >= up.rows_half) return;
+    ulong n_tiles = ulong(up.rows_half) * up.cols_tile;
+    device const uchar *tp = payload + (ulong(gid.y) * up.cols_tile + gid.x) * 60ul;
+    device ushort *d0 = out_bayer + ulong(gid.y * 2u + 0u) * up.width + gid.x * 64u;
+    device ushort *d1 = out_bayer + ulong(gid.y * 2u + 1u) * up.width + gid.x * 64u;
+    msl_decode_rdc4_half30_bilateral(gid.y, gid.x, up.rows_half, up.cols_tile, tp + 0,  false, sum_grid,           inv_compand, imin_gather, d0);
+    msl_decode_rdc4_half30_bilateral(gid.y, gid.x, up.rows_half, up.cols_tile, tp + 30, true,  sum_grid + n_tiles, inv_compand, imin_gather, d1);
+}
+
+inline uint rdc7_msl_half_len(uchar mb) {
+    constexpr uchar kBBytes[8] = { 2u, 7u, 11u, 15u, 19u, 20u, 20u, 20u };
+    constexpr uchar kCBytes[4] = { 2u, 3u, 6u, 12u };
+    return 1u + uint(kBBytes[mb & 7u]) + uint(kCBytes[(mb >> 4) & 3u]);
+}
+
+inline void rdc7_msl_unpack_lane(
+    device const uchar *in,
+    uint                avail,
+    uint                k,
+    device const uchar *imin_gather,
+    thread int         &glo,
+    thread int         &gmid,
+    thread int         &ghi,
+    thread int         &dc,
+    thread uchar       &bm_out,
+    thread uchar       &cm_out)
+{
+    if (avail < 5u) {
+        glo = gmid = ghi = 0; dc = 0; bm_out = 0u; cm_out = 0u;
+        return;
+    }
+    uchar mb = in[0];
+    if (rdc7_msl_half_len(mb) > avail) {
+        glo = gmid = ghi = 0; dc = 0; bm_out = 0u; cm_out = 0u;
+        return;
+    }
+    uint b_mode  = mb & 7u;
+    uint b_sh_hi = (mb >> 3) & 1u;
+    uint c_mode  = (mb >> 4) & 3u;
+    bm_out = uchar(b_mode);
+    cm_out = uchar(c_mode);
+
+    uint pos = 1u;
+    if (b_mode == 0u) {
+        int b_x2 = clamp(int(rd_u16_le(in + 1u)) << 1, 0, 32768);
+        glo = gmid = ghi = b_x2;
+        pos = 3u;
+    } else if (b_mode <= 4u) {
+        uint bh       = rd_u24_le(in + 1u);
+        uint b_imin   = bh & 31u;
+        int  b_x2     = int(((bh >> 5) & 0x3FFFu) << 1);
+        uint b_step   = (bh >> 19) & 0xFu;
+        uint b_sub_sh = ((bh >> 23) & 1u) | (b_sh_hi << 1);
+        int  b_sc     = kMslScale14X2[b_step];
+        uint bi       = imin_gather[b_imin * 32u + k];
+        if (bi == 31u) {
+            glo = gmid = ghi = clamp(b_x2, 0, 32768);
+        } else {
+            uint vlo = 0u, vmd = 0u, vhi = 0u;
+            if (b_mode == 1u) {
+                uint q = (rd_u32_le(in + 4u) >> bi) & 1u;
+                vlo = (q * 128u) >> b_sub_sh; vmd = (q * 128u + 64u) >> b_sub_sh; vhi = (q * 128u + 127u) >> b_sub_sh;
+            } else if (b_mode == 2u) {
+                uint q = uint((rd_u64_le(in + 4u) >> (bi * 2u)) & 3ul);
+                vlo = (q * 64u) >> b_sub_sh;  vmd = (q * 64u + 32u) >> b_sub_sh;  vhi = (q * 64u + 63u) >> b_sub_sh;
+            } else if (b_mode == 3u) {
+                uint g = bi >> 3, j = bi & 7u;
+                uint q = (rd_u24_le(in + 4u + g * 3u) >> (j * 3u)) & 7u;
+                vlo = (q * 32u) >> b_sub_sh;  vmd = (q * 32u + 16u) >> b_sub_sh;  vhi = (q * 32u + 31u) >> b_sub_sh;
+            } else {
+                uchar b = in[4u + (bi >> 1)];
+                uint q = ((bi & 1u) == 0u) ? uint(b & 0xFu) : uint(b >> 4);
+                vlo = (q * 16u) >> b_sub_sh;  vmd = (q * 16u + 8u) >> b_sub_sh;   vhi = (q * 16u + 15u) >> b_sub_sh;
+            }
+            glo  = clamp(b_x2 + int(vlo) * b_sc, 0, 32768);
+            gmid = clamp(b_x2 + int(vmd) * b_sc, 0, 32768);
+            ghi  = clamp(b_x2 + int(vhi) * b_sc, 0, 32768);
+        }
+        pos = 4u + (b_mode == 1u ? 4u : (b_mode == 2u ? 8u : (b_mode == 3u ? 12u : 16u)));
+    } else {
+        uint s = k >> 3, j = k & 7u;
+        uint sh = uint((rd_u64_le(in + 1u) >> (s * 16u)) & 0xFFFFul);
+        int gmin = int(sh & 0xFFFu);
+        int gst  = kMslGStep7[(sh >> 12) & 0xFu];
+        uint q   = (rd_u24_le(in + 9u + s * 3u) >> (j * 3u)) & 7u;
+        int b12  = min(4095, gmin + int(q) * gst);
+        glo = gmid = ghi = b12 << 3;
+        pos = 21u;
+    }
+
+    if (c_mode == 0u) {
+        dc = int(short(rd_u16_le(in + pos)));
+    } else if (c_mode == 1u) {
+        uint pk24 = rd_u24_le(in + pos);
+        int mL = int(pk24 & 0xFFFu);         if (mL & 0x800) mL -= 4096;
+        int mR = int((pk24 >> 12) & 0xFFFu); if (mR & 0x800) mR -= 4096;
+        int num = (2 * int(k) - 15) * (mR - mL);
+        dc = clamp(mL + ((num >= 0) ? ((num + 16) / 32) : ((num - 16) / 32)), -2048, 2047);
+    } else if (c_mode == 2u) {
+        ushort chdr = rd_u16_le(in + pos);
+        uint   pk32 = rd_u32_le(in + pos + 2u);
+        int cmin = int(chdr & 0xFFFu); if (cmin & 0x800) cmin -= 4096;
+        int cst  = kMslCStep1[(chdr >> 12) & 0xFu];
+        dc = cmin + int((pk32 >> k) & 1u) * cst;
+    } else {
+        uint s = k >> 4, j = k & 15u;
+        uint sh = (rd_u32_le(in + pos) >> (s * 16u)) & 0xFFFFu;
+        int cmin = int(sh & 0xFFFu); if (cmin & 0x800) cmin -= 4096;
+        int cst  = kMslCStep3[(sh >> 12) & 0xFu];
+        uint pk  = rd_u32_le(in + pos + 4u + s * 4u);
+        dc = cmin + int((pk >> (j * 2u)) & 3u) * cst;
+    }
+}
+
+kernel void sraw_unpack_rdc7(
+    device const uchar        *payload     [[buffer(0)]],
+    device ushort             *out_bayer   [[buffer(1)]],
+    constant SrawUnpackParams &up          [[buffer(2)]],
+    device const ushort       *inv_compand [[buffer(3)]],
+    device const uchar        *imin_gather [[buffer(4)]],
+    uint                       rh          [[threadgroup_position_in_grid]],
+    uint                       k           [[thread_index_in_threadgroup]])
+{
+    if (rh >= up.rows_half || k >= 32u || up.cols_tile == 0u || up.cols_tile > 128u) return;
+    uint off0 = rd_u32_le(payload + 16u + rh * 4u);
+    uint off1 = rd_u32_le(payload + 16u + (rh + 1u) * 4u);
+    if (off0 >= off1 || off1 > up.payload_len) return;
+
+    device const uchar *row_in = payload + off0;
+    uint row_len = off1 - off0;
+    device ushort *d0 = out_bayer + ulong(rh * 2u + 0u) * up.width;
+    device ushort *d1 = out_bayer + ulong(rh * 2u + 1u) * up.width;
+
+    threadgroup uint   tg_off0[128];
+    threadgroup uint   tg_off1[128];
+    threadgroup ushort tg_g0_L[128], tg_g0_R[128], tg_g1_L[128], tg_g1_R[128];
+    threadgroup ushort tg_g0_eL[128], tg_g0_eR[128], tg_g1_eL[128], tg_g1_eR[128];
+    threadgroup uchar  tg_g0_sm[128], tg_g1_sm[128];
+    threadgroup short  tg_dc0_L[128], tg_dc0_R[128], tg_dc1_L[128], tg_dc1_R[128];
+    threadgroup uchar  tg_bm0[128], tg_bm1[128], tg_cm0[128], tg_cm1[128];
+    threadgroup int    tg_gr[32], tg_gb[32];
+
+    if (k == 0u) {
+        uint p = 0u;
+        for (uint ct = 0u; ct < up.cols_tile; ++ct) {
+            tg_off0[ct] = p;
+            uint l0 = (p < row_len) ? rdc7_msl_half_len(row_in[p]) : 0u;
+            p = (p + l0 <= row_len) ? (p + l0) : row_len;
+            tg_off1[ct] = p;
+            uint l1 = (p < row_len) ? rdc7_msl_half_len(row_in[p]) : 0u;
+            p = (p + l1 <= row_len) ? (p + l1) : row_len;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ct = 0u; ct < up.cols_tile; ++ct) {
+        int glo0, gmid0, ghi0, dc0, glo1, gmid1, ghi1, dc1;
+        uchar bm0, cm0, bm1, cm1;
+        uint o0 = tg_off0[ct], o1 = tg_off1[ct];
+        rdc7_msl_unpack_lane(row_in + o0, (o0 < row_len) ? (row_len - o0) : 0u, k, imin_gather, glo0, gmid0, ghi0, dc0, bm0, cm0);
+        rdc7_msl_unpack_lane(row_in + o1, (o1 < row_len) ? (row_len - o1) : 0u, k, imin_gather, glo1, gmid1, ghi1, dc1, bm1, cm1);
+
+        tg_gr[k] = gmid0;
+        tg_gb[k] = gmid1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int hb0 = (ghi0 - glo0) >> 1;
+        if (bm0 >= 1u && bm0 <= 2u && hb0 >= 8) {
+            int vp = (tg_gb[k] + tg_gb[min(k + 1u, 31u)] + 1) >> 1;
+            int hp = (tg_gr[k > 0u ? (k - 1u) : 0u] + 2 * tg_gr[k] + tg_gr[min(k + 1u, 31u)] + 2) >> 2;
+            int tgt = (abs(vp - tg_gr[k]) <= hb0 + 120) ? ((vp + hp + 1) >> 1) : hp;
+            gmid0 = clamp(tgt, glo0, ghi0);
+        }
+        int hb1 = (ghi1 - glo1) >> 1;
+        if (bm1 >= 1u && bm1 <= 2u && hb1 >= 8) {
+            int vp = (tg_gr[k > 0u ? (k - 1u) : 0u] + tg_gr[k] + 1) >> 1;
+            int hp = (tg_gb[k > 0u ? (k - 1u) : 0u] + 2 * tg_gb[k] + tg_gb[min(k + 1u, 31u)] + 2) >> 2;
+            int tgt = (abs(vp - tg_gb[k]) <= hb1 + 120) ? ((vp + hp + 1) >> 1) : hp;
+            gmid1 = clamp(tgt, glo1, ghi1);
+        }
+
+        d0[ct * 64u + k * 2u + 0u] = ushort(short(dc0));
+        d0[ct * 64u + k * 2u + 1u] = ushort(gmid0);
+        d1[ct * 64u + k * 2u + 0u] = ushort(gmid1);
+        d1[ct * 64u + k * 2u + 1u] = ushort(short(dc1));
+
+        if (k == 0u) {
+            tg_g0_L[ct]  = ushort(gmid0); tg_g1_L[ct]  = ushort(gmid1);
+            tg_dc0_L[ct] = short(dc0);    tg_dc1_L[ct] = short(dc1);
+            tg_bm0[ct]   = bm0;           tg_bm1[ct]   = bm1;
+            tg_cm0[ct]   = cm0;           tg_cm1[ct]   = cm1;
+        }
+        if (k == 31u) {
+            tg_g0_R[ct]  = ushort(gmid0); tg_g1_R[ct]  = ushort(gmid1);
+            tg_dc0_R[ct] = short(dc0);    tg_dc1_R[ct] = short(dc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (k == 0u) {
+        for (uint ct = 0u; ct < up.cols_tile; ++ct) {
+            if (tg_bm0[ct] == 0u) {
+                int g_cur  = int(tg_g0_L[ct]);
+                int g_L_nb = (ct > 0u) ? int(tg_g0_R[ct - 1u]) : g_cur;
+                int g_R_nb = (ct + 1u < up.cols_tile) ? int(tg_g0_L[ct + 1u]) : g_cur;
+                bool smL = (ct > 0u && abs(g_L_nb - g_cur) <= 320);
+                bool smR = (ct + 1u < up.cols_tile && abs(g_R_nb - g_cur) <= 320);
+                if (smL || smR) {
+                    int eL = smL ? ((g_L_nb + g_cur + 1) >> 1) : g_cur;
+                    int eR = smR ? ((g_R_nb + g_cur + 1) >> 1) : g_cur;
+                    tg_g0_sm[ct] = 1u;
+                    tg_g0_eL[ct] = ushort(eL);
+                    tg_g0_eR[ct] = ushort(eR);
+                    tg_g0_L[ct]  = ushort(clamp(eL + (((g_cur - eL) * 1 + 16) >> 5), 0, 32768));
+                    tg_g0_R[ct]  = ushort(clamp(g_cur + (((eR - g_cur) * 31 + 16) >> 5), 0, 32768));
+                } else {
+                    tg_g0_sm[ct] = 0u;
+                }
+            } else {
+                tg_g0_sm[ct] = 0u;
+            }
+            if (tg_bm1[ct] == 0u) {
+                int g_cur  = int(tg_g1_L[ct]);
+                int g_L_nb = (ct > 0u) ? int(tg_g1_R[ct - 1u]) : g_cur;
+                int g_R_nb = (ct + 1u < up.cols_tile) ? int(tg_g1_L[ct + 1u]) : g_cur;
+                bool smL = (ct > 0u && abs(g_L_nb - g_cur) <= 320);
+                bool smR = (ct + 1u < up.cols_tile && abs(g_R_nb - g_cur) <= 320);
+                if (smL || smR) {
+                    int eL = smL ? ((g_L_nb + g_cur + 1) >> 1) : g_cur;
+                    int eR = smR ? ((g_R_nb + g_cur + 1) >> 1) : g_cur;
+                    tg_g1_sm[ct] = 1u;
+                    tg_g1_eL[ct] = ushort(eL);
+                    tg_g1_eR[ct] = ushort(eR);
+                    tg_g1_L[ct]  = ushort(clamp(eL + (((g_cur - eL) * 1 + 16) >> 5), 0, 32768));
+                    tg_g1_R[ct]  = ushort(clamp(g_cur + (((eR - g_cur) * 31 + 16) >> 5), 0, 32768));
+                } else {
+                    tg_g1_sm[ct] = 0u;
+                }
+            } else {
+                tg_g1_sm[ct] = 0u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ct = 0u; ct < up.cols_tile; ++ct) {
+        int dc0 = int(short(d0[ct * 64u + k * 2u + 0u]));
+        int g0  = int(d0[ct * 64u + k * 2u + 1u]);
+        int g1  = int(d1[ct * 64u + k * 2u + 0u]);
+        int dc1 = int(short(d1[ct * 64u + k * 2u + 1u]));
+
+        if (tg_g0_sm[ct] != 0u) {
+            int g_cur = g0;
+            int eL = int(tg_g0_eL[ct]), eR = int(tg_g0_eR[ct]);
+            if (k < 16u) g0 = clamp(eL + (((g_cur - eL) * (2 * int(k) + 1) + 16) >> 5), 0, 32768);
+            else         g0 = clamp(g_cur + (((eR - g_cur) * (2 * (int(k) - 16) + 1) + 16) >> 5), 0, 32768);
+        }
+        if (tg_g1_sm[ct] != 0u) {
+            int g_cur = g1;
+            int eL = int(tg_g1_eL[ct]), eR = int(tg_g1_eR[ct]);
+            if (k < 16u) g1 = clamp(eL + (((g_cur - eL) * (2 * int(k) + 1) + 16) >> 5), 0, 32768);
+            else         g1 = clamp(g_cur + (((eR - g_cur) * (2 * (int(k) - 16) + 1) + 16) >> 5), 0, 32768);
+        }
+
+        tg_gr[k] = g0;
+        tg_gb[k] = g1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int g0_prev = (k > 0u)  ? tg_gr[k - 1u] : ((ct > 0u) ? int(tg_g0_R[ct - 1u]) : g0);
+        int g1_next = (k < 31u) ? tg_gb[k + 1u] : ((ct + 1u < up.cols_tile) ? int(tg_g1_L[ct + 1u]) : g1);
+        int ga0 = (g0_prev + g0 + 1) >> 1;
+        int ga1 = (g1 + g1_next + 1) >> 1;
+
+        if (tg_cm0[ct] == 0u) {
+            int dc_cur = int(tg_dc0_L[ct]);
+            bool smL = (ct > 0u && abs(int(tg_dc0_R[ct - 1u]) - dc_cur) <= 48);
+            bool smR = (ct + 1u < up.cols_tile && abs(int(tg_dc0_L[ct + 1u]) - dc_cur) <= 48);
+            if (smL || smR) {
+                int eL = smL ? ((int(tg_dc0_R[ct - 1u]) + dc_cur) >> 1) : dc_cur;
+                int eR = smR ? ((int(tg_dc0_L[ct + 1u]) + dc_cur) >> 1) : dc_cur;
+                if (k < 16u) dc0 = eL + (((dc_cur - eL) * (2 * int(k) + 1)) >> 5);
+                else         dc0 = dc_cur + (((eR - dc_cur) * (2 * (int(k) - 16) + 1)) >> 5);
+            }
+        }
+        if (tg_cm1[ct] == 0u) {
+            int dc_cur = int(tg_dc1_L[ct]);
+            bool smL = (ct > 0u && abs(int(tg_dc1_R[ct - 1u]) - dc_cur) <= 48);
+            bool smR = (ct + 1u < up.cols_tile && abs(int(tg_dc1_L[ct + 1u]) - dc_cur) <= 48);
+            if (smL || smR) {
+                int eL = smL ? ((int(tg_dc1_R[ct - 1u]) + dc_cur) >> 1) : dc_cur;
+                int eR = smR ? ((int(tg_dc1_L[ct + 1u]) + dc_cur) >> 1) : dc_cur;
+                if (k < 16u) dc1 = eL + (((dc_cur - eL) * (2 * int(k) + 1)) >> 5);
+                else         dc1 = dc_cur + (((eR - dc_cur) * (2 * (int(k) - 16) + 1)) >> 5);
+            }
+        }
+
+        int ax0 = clamp(ga0 + dc0 * 8, 0, 32768);
+        int ax1 = clamp(ga1 + dc1 * 8, 0, 32768);
+        d0[ct * 64u + k * 2u + 0u] = inv_compand[uint(ax0)];
+        d0[ct * 64u + k * 2u + 1u] = inv_compand[uint(g0)];
+        d1[ct * 64u + k * 2u + 0u] = inv_compand[uint(g1)];
+        d1[ct * 64u + k * 2u + 1u] = inv_compand[uint(ax1)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 )MSL";
 
 struct MetalLutCacheEntry {
@@ -328,14 +1104,35 @@ struct MetalLutCacheEntry {
     id<MTLTexture> tex   = nil;
 };
 
+struct GpuBayerLruSlot {
+    id<MTLBuffer> buf      = nil;
+    size_t        cap      = 0;
+    uint64_t      key      = 0;
+    uint64_t      last_use = 0;
+    uint32_t      width    = 0;
+    uint32_t      height   = 0;
+};
+
 struct MetalContext {
-    id<MTLDevice>               device        = nil;
-    id<MTLCommandQueue>         queue         = nil;
-    id<MTLComputePipelineState> pso_f32       = nil;
-    id<MTLComputePipelineState> pso_u8        = nil;
-    id<MTLSamplerState>         lut_sampler   = nil;
-    id<MTLTexture>              dummy_lut_tex = nil;
-    bool                        ok            = false;
+    id<MTLDevice>               device                 = nil;
+    id<MTLCommandQueue>         queue                  = nil;
+    id<MTLComputePipelineState> pso_f32                = nil;
+    id<MTLComputePipelineState> pso_u8                 = nil;
+    id<MTLComputePipelineState> pso_unpack_raw16       = nil;
+    id<MTLComputePipelineState> pso_unpack_rdc6        = nil;
+    id<MTLComputePipelineState> pso_unpack_rdc5        = nil;
+    id<MTLComputePipelineState> pso_unpack_rdc4_sum    = nil;
+    id<MTLComputePipelineState> pso_unpack_rdc4_bilat  = nil;
+    id<MTLComputePipelineState> pso_unpack_rdc7        = nil;
+    id<MTLBuffer>               inv_compand_buf        = nil;
+    id<MTLBuffer>               imin_gather_buf        = nil;
+    id<MTLSamplerState>         lut_sampler            = nil;
+    id<MTLTexture>              dummy_lut_tex          = nil;
+    bool                        ok                     = false;
+
+    mutable std::mutex          bayer_cache_mu;
+    mutable GpuBayerLruSlot     bayer_slots[8];
+    mutable uint64_t            bayer_use_clock        = 0;
 
     MetalContext() {
         @autoreleasepool {
@@ -350,13 +1147,34 @@ struct MetalContext {
             id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
             if (!lib) return;
 
-            id<MTLFunction> fn_f32 = [lib newFunctionWithName:@"sraw_debayer_f32"];
-            id<MTLFunction> fn_u8  = [lib newFunctionWithName:@"sraw_debayer_u8"];
-            if (!fn_f32 || !fn_u8) return;
+            auto make_pso = [&](NSString *name) -> id<MTLComputePipelineState> {
+                id<MTLFunction> fn = [lib newFunctionWithName:name];
+                if (!fn) return nil;
+                NSError *perr = nil;
+                return [device newComputePipelineStateWithFunction:fn error:&perr];
+            };
 
-            pso_f32 = [device newComputePipelineStateWithFunction:fn_f32 error:&err];
-            pso_u8  = [device newComputePipelineStateWithFunction:fn_u8 error:&err];
-            if (!pso_f32 || !pso_u8) return;
+            pso_f32               = make_pso(@"sraw_debayer_f32");
+            pso_u8                = make_pso(@"sraw_debayer_u8");
+            pso_unpack_raw16      = make_pso(@"sraw_unpack_raw16");
+            pso_unpack_rdc6       = make_pso(@"sraw_unpack_rdc6");
+            pso_unpack_rdc5       = make_pso(@"sraw_unpack_rdc5");
+            pso_unpack_rdc4_sum   = make_pso(@"sraw_unpack_rdc4_sum");
+            pso_unpack_rdc4_bilat = make_pso(@"sraw_unpack_rdc4_bilateral");
+            pso_unpack_rdc7       = make_pso(@"sraw_unpack_rdc7");
+            if (!pso_f32 || !pso_u8 || !pso_unpack_raw16 || !pso_unpack_rdc6 ||
+                !pso_unpack_rdc5 || !pso_unpack_rdc4_sum || !pso_unpack_rdc4_bilat || !pso_unpack_rdc7) {
+                return;
+            }
+
+            const sraw::RdcTables &rt = sraw::rdc_tables();
+            inv_compand_buf = [device newBufferWithBytes:rt.inv_compand_u16
+                                                  length:sizeof(rt.inv_compand_u16)
+                                                 options:MTLResourceStorageModeShared];
+            imin_gather_buf = [device newBufferWithBytes:rt.imin_gather
+                                                  length:sizeof(rt.imin_gather)
+                                                 options:MTLResourceStorageModeShared];
+            if (!inv_compand_buf || !imin_gather_buf) return;
 
             MTLSamplerDescriptor *sdesc = [[MTLSamplerDescriptor alloc] init];
             sdesc.minFilter = MTLSamplerMinMagFilterLinear;
@@ -446,11 +1264,284 @@ static id<MTLTexture> get_or_create_metal_lut_texture(
 }
 
 struct ThreadGpuBuffers {
-    id<MTLBuffer> src_buf = nil;
-    size_t        src_cap = 0;
-    id<MTLBuffer> dst_buf = nil;
-    size_t        dst_cap = 0;
+    id<MTLBuffer> comp_buf     = nil;
+    size_t        comp_cap     = 0;
+    id<MTLBuffer> rdc4_sum_buf = nil;
+    size_t        rdc4_sum_cap = 0;
+    id<MTLBuffer> src_buf      = nil;
+    size_t        src_cap      = 0;
+    id<MTLBuffer> dst_buf      = nil;
+    size_t        dst_cap      = 0;
 };
+
+static bool encode_metal_unpack_commands(
+    const MetalContext &ctx,
+    id<MTLCommandBuffer> cmd,
+    id<MTLBuffer> comp_buf,
+    uint32_t payload_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t raw_fmt,
+    id<MTLBuffer> out_bayer_buf,
+    ThreadGpuBuffers &tls)
+{
+    if ((width & 1U) != 0U || (height & 1U) != 0U) return false;
+    uint32_t rows_half = height / 2U;
+    uint32_t cols_tile = width / 64U;
+
+    SrawUnpackParams up{};
+    up.width       = width;
+    up.height      = height;
+    up.rows_half   = rows_half;
+    up.cols_tile   = cols_tile;
+    up.payload_len = payload_len;
+    up.raw_fmt     = raw_fmt;
+
+    if (raw_fmt == 7U) {
+        const uint8_t *pay = static_cast<const uint8_t *>([comp_buf contents]);
+        if (!sraw::validate_rdc7_header(pay, payload_len, width, height)) return false;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:ctx.pso_unpack_rdc7];
+        [enc setBuffer:comp_buf offset:0 atIndex:0];
+        [enc setBuffer:out_bayer_buf offset:0 atIndex:1];
+        [enc setBytes:&up length:sizeof(up) atIndex:2];
+        [enc setBuffer:ctx.inv_compand_buf offset:0 atIndex:3];
+        [enc setBuffer:ctx.imin_gather_buf offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(rows_half, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        return true;
+    }
+
+    if (raw_fmt == 6U) {
+        if ((width % 64U) != 0U || payload_len < static_cast<size_t>(width) * height) return false;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:ctx.pso_unpack_rdc6];
+        [enc setBuffer:comp_buf offset:0 atIndex:0];
+        [enc setBuffer:out_bayer_buf offset:0 atIndex:1];
+        [enc setBytes:&up length:sizeof(up) atIndex:2];
+        [enc setBuffer:ctx.inv_compand_buf offset:0 atIndex:3];
+        [enc setBuffer:ctx.imin_gather_buf offset:0 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(cols_tile, rows_half, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [enc endEncoding];
+        return true;
+    }
+
+    if (raw_fmt == 5U) {
+        if ((width % 64U) != 0U || payload_len < static_cast<size_t>(rows_half) * cols_tile * 64U) return false;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:ctx.pso_unpack_rdc5];
+        [enc setBuffer:comp_buf offset:0 atIndex:0];
+        [enc setBuffer:out_bayer_buf offset:0 atIndex:1];
+        [enc setBytes:&up length:sizeof(up) atIndex:2];
+        [enc setBuffer:ctx.inv_compand_buf offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(cols_tile, rows_half, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [enc endEncoding];
+        return true;
+    }
+
+    if (raw_fmt == 4U) {
+        if ((width % 64U) != 0U || payload_len < static_cast<size_t>(rows_half) * cols_tile * 60U) return false;
+        size_t sum_bytes = static_cast<size_t>(rows_half) * cols_tile * 2U * 16U;
+        if (!tls.rdc4_sum_buf || tls.rdc4_sum_cap < sum_bytes) {
+            size_t alloc_sz = std::max<size_t>(sum_bytes, 1424U * 67U * 2U * 16U);
+            tls.rdc4_sum_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModePrivate];
+            if (!tls.rdc4_sum_buf) { tls.rdc4_sum_cap = 0; return false; }
+            tls.rdc4_sum_cap = alloc_sz;
+        }
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:ctx.pso_unpack_rdc4_sum];
+        [enc setBuffer:comp_buf offset:0 atIndex:0];
+        [enc setBuffer:tls.rdc4_sum_buf offset:0 atIndex:1];
+        [enc setBytes:&up length:sizeof(up) atIndex:2];
+        [enc setBuffer:ctx.imin_gather_buf offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(cols_tile, rows_half, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+
+        [enc setComputePipelineState:ctx.pso_unpack_rdc4_bilat];
+        [enc setBuffer:comp_buf offset:0 atIndex:0];
+        [enc setBuffer:tls.rdc4_sum_buf offset:0 atIndex:1];
+        [enc setBuffer:out_bayer_buf offset:0 atIndex:2];
+        [enc setBytes:&up length:sizeof(up) atIndex:3];
+        [enc setBuffer:ctx.inv_compand_buf offset:0 atIndex:4];
+        [enc setBuffer:ctx.imin_gather_buf offset:0 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(cols_tile, rows_half, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [enc endEncoding];
+        return true;
+    }
+
+    if (raw_fmt >= 13U && raw_fmt <= 16U) {
+        if (payload_len < static_cast<size_t>(width) * height * 2U) return false;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:ctx.pso_unpack_raw16];
+        [enc setBuffer:comp_buf offset:0 atIndex:0];
+        [enc setBuffer:out_bayer_buf offset:0 atIndex:1];
+        [enc setBytes:&up length:sizeof(up) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(width / 2U, rows_half, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [enc endEncoding];
+        return true;
+    }
+    return false;
+}
+
+static bool encode_and_run_metal_debayer(
+    const MetalContext &ctx,
+    id<MTLCommandBuffer> opt_existing_cmd,
+    id<MTLBuffer> bayer_buf,
+    uint32_t src_stride,
+    uint32_t act_w,
+    uint32_t act_h,
+    uint32_t black_level,
+    uint32_t white_level,
+    uint32_t wb_kelvin,
+    sraw::ColorOutputMode default_color_mode,
+    uint8_t *dst_base,
+    int32_t dst_row_bytes,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    bool is_float32,
+    bool bottom_up,
+    bool wb_premultiplied,
+    const sraw::RawDecodeSettings *settings,
+    bool force_linear_709,
+    uint32_t clip_iso,
+    ThreadGpuBuffers &tls)
+{
+    sraw::ColorOutputMode eff_cmode = default_color_mode;
+    float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 1.0f, contrast = 0.0f, saturation = 0.0f, mtx[9];
+    sraw::resolve_raw_color_params(wb_kelvin, wb_premultiplied, default_color_mode, force_linear_709, settings,
+                                   eff_cmode, rg, gg, bg, exp_gain, hl_rec, mtx, clip_iso, &contrast, &saturation);
+
+    std::shared_ptr<const sraw::CubeLut3D> lut3d = sraw::get_cached_cube_lut(settings);
+    id<MTLTexture> lut_tex = ctx.dummy_lut_tex;
+    bool lut_active = false;
+    if (lut3d && lut3d->valid) {
+        id<MTLTexture> real_tex = get_or_create_metal_lut_texture(ctx, *lut3d);
+        if (real_tex != nil) {
+            lut_tex = real_tex;
+            lut_active = true;
+        }
+    }
+
+    const size_t px_bytes = is_float32 ? 16U : 4U;
+    const size_t packed_row_bytes = static_cast<size_t>(dst_w) * px_bytes;
+    const size_t dst_bytes = packed_row_bytes * dst_h;
+    const size_t page_sz = static_cast<size_t>(::getpagesize());
+
+    // Zero-copy Apple Silicon Unified Memory output mapping (eliminates 192.1 MB CPU memcpy per 4.2K 32f frame!)
+    id<MTLBuffer> out_mtl_buf = nil;
+    uint32_t dst_stride_px = dst_w;
+    bool zero_copy = false;
+    if (dst_row_bytes > 0 &&
+        static_cast<size_t>(dst_row_bytes) >= packed_row_bytes &&
+        (static_cast<size_t>(dst_row_bytes) % px_bytes) == 0U &&
+        (reinterpret_cast<uintptr_t>(dst_base) & (page_sz - 1U)) == 0U) {
+        size_t span_bytes = static_cast<size_t>(dst_h - 1U) * static_cast<size_t>(dst_row_bytes) + packed_row_bytes;
+        size_t aligned_bytes = (span_bytes + page_sz - 1U) & ~(page_sz - 1U);
+        size_t msz = ::malloc_size(dst_base);
+        if (aligned_bytes == span_bytes || msz >= aligned_bytes) {
+            out_mtl_buf = [ctx.device newBufferWithBytesNoCopy:dst_base
+                                                        length:aligned_bytes
+                                                       options:MTLResourceStorageModeShared
+                                                   deallocator:nil];
+            if (out_mtl_buf != nil) {
+                dst_stride_px = static_cast<uint32_t>(static_cast<size_t>(dst_row_bytes) / px_bytes);
+                zero_copy = true;
+            }
+        }
+    }
+
+    if (!zero_copy) {
+        if (tls.dst_cap < dst_bytes || !tls.dst_buf) {
+            size_t alloc_sz = std::max<size_t>(dst_bytes, 4240U * 2832U * 16U);
+            tls.dst_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+            if (!tls.dst_buf) { tls.dst_cap = 0; return false; }
+            tls.dst_cap = alloc_sz;
+        }
+        out_mtl_buf = tls.dst_buf;
+    }
+
+    SrawGpuParams p{};
+    p.src_stride    = src_stride;
+    p.act_w         = act_w;
+    p.act_h         = act_h;
+    p.dst_w         = dst_w;
+    p.dst_h         = dst_h;
+    p.dst_stride_px = dst_stride_px;
+    p.color_mode    = static_cast<uint32_t>(eff_cmode);
+    bool full_res   = (dst_w == act_w && dst_h == act_h);
+    bool quarter_aa = (!full_res && (dst_w * 3U <= act_w) && (dst_h * 3U <= act_h));
+    p.flags         = (is_float32 ? 1U : 0U) |
+                      (bottom_up ? 2U : 0U) |
+                      (full_res ? 4U : 0U) |
+                      (lut_active ? 8U : 0U) |
+                      (wb_premultiplied ? 16U : 0U) |
+                      (quarter_aa ? 32U : 0U);
+    p.black_level   = static_cast<float>(black_level);
+    p.inv_range     = 1.0f / std::max(1.0f, static_cast<float>(white_level) - static_cast<float>(black_level));
+    p.rg            = rg;
+    p.gg            = gg;
+    p.bg            = bg;
+    p.exp_gain      = exp_gain;
+    p.hl_rec        = hl_rec;
+    p.lut_mix       = (lut_active && settings) ? std::clamp(settings->lut_intensity, 0.0f, 1.0f) : 0.0f;
+    p.m00 = mtx[0]; p.m01 = mtx[1]; p.m02 = mtx[2];
+    p.m10 = mtx[3]; p.m11 = mtx[4]; p.m12 = mtx[5];
+    p.m20 = mtx[6]; p.m21 = mtx[7]; p.m22 = mtx[8];
+    p.contrast   = contrast;
+    p.saturation = saturation;
+
+    if (lut_active) {
+        float nf = static_cast<float>(lut3d->size);
+        p.lut_scale = (nf - 1.0f) / nf;
+        p.lut_bias  = 0.5f / nf;
+        p.lut_dmin0 = lut3d->domain_min[0];
+        p.lut_dmin1 = lut3d->domain_min[1];
+        p.lut_dmin2 = lut3d->domain_min[2];
+        auto inv_span = [](float lo, float hi) -> float {
+            float s = hi - lo;
+            return (std::fabs(s) > 1e-6f) ? (1.0f / s) : 1.0f;
+        };
+        p.lut_dinv0 = inv_span(lut3d->domain_min[0], lut3d->domain_max[0]);
+        p.lut_dinv1 = inv_span(lut3d->domain_min[1], lut3d->domain_max[1]);
+        p.lut_dinv2 = inv_span(lut3d->domain_min[2], lut3d->domain_max[2]);
+    }
+
+    id<MTLCommandBuffer> cmd = opt_existing_cmd ? opt_existing_cmd : [ctx.queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    if (!cmd || !enc) return false;
+
+    id<MTLComputePipelineState> pso = is_float32 ? ctx.pso_f32 : ctx.pso_u8;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:bayer_buf offset:0 atIndex:0];
+    [enc setBuffer:out_mtl_buf offset:0 atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    [enc setTexture:lut_tex atIndex:0];
+    [enc setSamplerState:ctx.lut_sampler atIndex:0];
+
+    [enc dispatchThreads:MTLSizeMake(dst_w, dst_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != MTLCommandBufferStatusCompleted) return false;
+
+    if (!zero_copy) {
+        const uint8_t *gpu_out = static_cast<const uint8_t *>([tls.dst_buf contents]);
+        if (dst_row_bytes == static_cast<int32_t>(packed_row_bytes)) {
+            std::memcpy(dst_base, gpu_out, dst_bytes);
+        } else {
+            for (uint32_t r = 0; r < dst_h; ++r) {
+                std::memcpy(dst_base + static_cast<int64_t>(r) * dst_row_bytes,
+                            gpu_out + static_cast<size_t>(r) * packed_row_bytes,
+                            packed_row_bytes);
+            }
+        }
+    }
+    return true;
+}
 
 static NSImage *make_nsimage_from_bgra8(const uint8_t *bgra, int w, int h) {
     if (!bgra || w <= 0 || h <= 0) return nil;
@@ -1023,119 +2114,187 @@ bool metal_debayer_to_bgra(
     if (!ctx.ok) return false;
 
     @autoreleasepool {
-        ColorOutputMode eff_cmode = default_color_mode;
-        float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 1.0f, contrast = 0.0f, saturation = 0.0f, mtx[9];
-        resolve_raw_color_params(wb_kelvin, wb_premultiplied, default_color_mode, force_linear_709, settings,
-                                 eff_cmode, rg, gg, bg, exp_gain, hl_rec, mtx, clip_iso, &contrast, &saturation);
-
-        std::shared_ptr<const CubeLut3D> lut3d = get_cached_cube_lut(settings);
-        id<MTLTexture> lut_tex = ctx.dummy_lut_tex;
-        bool lut_active = false;
-        if (lut3d && lut3d->valid) {
-            id<MTLTexture> real_tex = get_or_create_metal_lut_texture(ctx, *lut3d);
-            if (real_tex != nil) {
-                lut_tex = real_tex;
-                lut_active = true;
-            }
-        }
-
-        size_t px_bytes = is_float32 ? 16U : 4U;
-        size_t src_bytes = static_cast<size_t>(src_stride) * act_h * sizeof(uint16_t);
-        size_t packed_row_bytes = static_cast<size_t>(dst_w) * px_bytes;
-        size_t dst_bytes = packed_row_bytes * dst_h;
-
         static thread_local ThreadGpuBuffers tls;
+        size_t src_bytes = static_cast<size_t>(src_stride) * act_h * sizeof(uint16_t);
         if (tls.src_cap < src_bytes || !tls.src_buf) {
             size_t alloc_sz = std::max<size_t>(src_bytes, 4288U * 2848U * sizeof(uint16_t));
             tls.src_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
             if (!tls.src_buf) { tls.src_cap = 0; return false; }
             tls.src_cap = alloc_sz;
         }
-        if (tls.dst_cap < dst_bytes || !tls.dst_buf) {
-            size_t alloc_sz = std::max<size_t>(dst_bytes, 4240U * 2832U * 16U);
-            tls.dst_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
-            if (!tls.dst_buf) { tls.dst_cap = 0; return false; }
-            tls.dst_cap = alloc_sz;
-        }
-
         std::memcpy([tls.src_buf contents], bayer, src_bytes);
 
-        SrawGpuParams p{};
-        p.src_stride    = src_stride;
-        p.act_w         = act_w;
-        p.act_h         = act_h;
-        p.dst_w         = dst_w;
-        p.dst_h         = dst_h;
-        p.dst_stride_px = dst_w;
-        p.color_mode    = static_cast<uint32_t>(eff_cmode);
-        bool full_res = (dst_w == act_w && dst_h == act_h);
-        bool quarter_aa = (!full_res && (dst_w * 3U <= act_w) && (dst_h * 3U <= act_h));
-        p.flags         = (is_float32 ? 1U : 0U) |
-                          (bottom_up ? 2U : 0U) |
-                          (full_res ? 4U : 0U) |
-                          (lut_active ? 8U : 0U) |
-                          (wb_premultiplied ? 16U : 0U) |
-                          (quarter_aa ? 32U : 0U);
-        p.black_level   = static_cast<float>(black_level);
-        p.inv_range     = 1.0f / std::max(1.0f, static_cast<float>(white_level) - static_cast<float>(black_level));
-        p.rg            = rg;
-        p.gg            = gg;
-        p.bg            = bg;
-        p.exp_gain      = exp_gain;
-        p.hl_rec        = hl_rec;
-        p.lut_mix       = (lut_active && settings) ? std::clamp(settings->lut_intensity, 0.0f, 1.0f) : 0.0f;
-        p.m00 = mtx[0]; p.m01 = mtx[1]; p.m02 = mtx[2];
-        p.m10 = mtx[3]; p.m11 = mtx[4]; p.m12 = mtx[5];
-        p.m20 = mtx[6]; p.m21 = mtx[7]; p.m22 = mtx[8];
-        p.contrast   = contrast;
-        p.saturation = saturation;
+        return encode_and_run_metal_debayer(
+            ctx, nil, tls.src_buf, src_stride, act_w, act_h,
+            black_level, white_level, wb_kelvin, default_color_mode,
+            dst_base, dst_row_bytes, dst_w, dst_h,
+            is_float32, bottom_up, wb_premultiplied, settings, force_linear_709, clip_iso, tls);
+    }
+}
 
-        if (lut_active) {
-            float nf = static_cast<float>(lut3d->size);
-            p.lut_scale = (nf - 1.0f) / nf;
-            p.lut_bias  = 0.5f / nf;
-            p.lut_dmin0 = lut3d->domain_min[0];
-            p.lut_dmin1 = lut3d->domain_min[1];
-            p.lut_dmin2 = lut3d->domain_min[2];
-            auto inv_span = [](float lo, float hi) -> float {
-                float s = hi - lo;
-                return (std::fabs(s) > 1e-6f) ? (1.0f / s) : 1.0f;
-            };
-            p.lut_dinv0 = inv_span(lut3d->domain_min[0], lut3d->domain_max[0]);
-            p.lut_dinv1 = inv_span(lut3d->domain_min[1], lut3d->domain_max[1]);
-            p.lut_dinv2 = inv_span(lut3d->domain_min[2], lut3d->domain_max[2]);
+bool metal_decode_and_debayer_to_bgra(
+    int fd,
+    uint64_t payload_file_off,
+    uint32_t payload_len,
+    const uint8_t *opt_payload_ptr,
+    uint32_t raw_fmt,
+    uint64_t bayer_cache_key,
+    uint32_t width,
+    uint32_t height,
+    uint32_t act_w,
+    uint32_t act_h,
+    uint32_t black_level,
+    uint32_t white_level,
+    uint32_t wb_kelvin,
+    ColorOutputMode default_color_mode,
+    uint8_t *dst_base,
+    int32_t dst_row_bytes,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    bool is_float32,
+    bool bottom_up,
+    bool wb_premultiplied,
+    const RawDecodeSettings *settings,
+    bool force_linear_709,
+    uint32_t clip_iso)
+{
+    if (!dst_base || dst_w == 0 || dst_h == 0 || width < 4 || height < 4 || act_w < 4 || act_h < 4) return false;
+    if (raw_fmt == 7U && (width / 64U) > 128U) return false;
+    const MetalContext &ctx = metal_ctx();
+    if (!ctx.ok) return false;
+
+    @autoreleasepool {
+        static thread_local ThreadGpuBuffers tls;
+        size_t bayer_bytes = static_cast<size_t>(width) * height * sizeof(uint16_t);
+
+        // 1. Check 8-slot process-wide GPU unpacked-Bayer LRU cache (0 disk I/O + 0 unpack on hit!)
+        if (bayer_cache_key != 0ULL) {
+            id<MTLBuffer> cached_buf = nil;
+            {
+                std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
+                for (int i = 0; i < 8; ++i) {
+                    if (ctx.bayer_slots[i].buf != nil &&
+                        ctx.bayer_slots[i].key == bayer_cache_key &&
+                        ctx.bayer_slots[i].width == width &&
+                        ctx.bayer_slots[i].height == height &&
+                        ctx.bayer_slots[i].cap >= bayer_bytes) {
+                        ctx.bayer_slots[i].last_use = ++ctx.bayer_use_clock;
+                        cached_buf = ctx.bayer_slots[i].buf;
+                        break;
+                    }
+                }
+            }
+            if (cached_buf != nil) {
+                return encode_and_run_metal_debayer(
+                    ctx, nil, cached_buf, width, act_w, act_h,
+                    black_level, white_level, wb_kelvin, default_color_mode,
+                    dst_base, dst_row_bytes, dst_w, dst_h,
+                    is_float32, bottom_up, wb_premultiplied, settings, force_linear_709, clip_iso, tls);
+            }
         }
 
+        // 2. Cache miss: read compressed payload directly into shared MTLBuffer (single copy from page cache / disk)
+        if (payload_len == 0U) return false;
+        if (!tls.comp_buf || tls.comp_cap < payload_len) {
+            size_t alloc_sz = std::max<size_t>(payload_len, 12212224U);
+            tls.comp_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+            if (!tls.comp_buf) { tls.comp_cap = 0; return false; }
+            tls.comp_cap = alloc_sz;
+        }
+        if (opt_payload_ptr) {
+            std::memcpy([tls.comp_buf contents], opt_payload_ptr, payload_len);
+        } else {
+            if (fd < 0 || !sraw::pread_exact(fd, [tls.comp_buf contents], payload_len, payload_file_off)) {
+                return false;
+            }
+        }
+
+        // 3. Allocate a private GPU Bayer buffer, encode BOTH GPU unpack AND GPU debayer into 1 command buffer!
+        id<MTLBuffer> unpacked_buf = [ctx.device newBufferWithLength:bayer_bytes options:MTLResourceStorageModePrivate];
+        if (!unpacked_buf) return false;
+
         id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        if (!cmd || !enc) return false;
+        if (!cmd) return false;
+        if (!encode_metal_unpack_commands(ctx, cmd, tls.comp_buf, payload_len, width, height, raw_fmt, unpacked_buf, tls)) {
+            return false;
+        }
 
-        id<MTLComputePipelineState> pso = is_float32 ? ctx.pso_f32 : ctx.pso_u8;
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:tls.src_buf offset:0 atIndex:0];
-        [enc setBuffer:tls.dst_buf offset:0 atIndex:1];
-        [enc setBytes:&p length:sizeof(p) atIndex:2];
-        [enc setTexture:lut_tex atIndex:0];
-        [enc setSamplerState:ctx.lut_sampler atIndex:0];
+        bool ok = encode_and_run_metal_debayer(
+            ctx, cmd, unpacked_buf, width, act_w, act_h,
+            black_level, white_level, wb_kelvin, default_color_mode,
+            dst_base, dst_row_bytes, dst_w, dst_h,
+            is_float32, bottom_up, wb_premultiplied, settings, force_linear_709, clip_iso, tls);
+        if (!ok) return false;
 
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        MTLSize grid = MTLSizeMake(dst_w, dst_h, 1);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-        [enc endEncoding];
+        // 4. Publish completed GPU Bayer buffer into 8-slot LRU cache (safe against concurrent readers!)
+        if (bayer_cache_key != 0ULL) {
+            std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
+            int victim = 0;
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < 8; ++i) {
+                if (ctx.bayer_slots[i].key == bayer_cache_key) {
+                    victim = i;
+                    break;
+                }
+                if (ctx.bayer_slots[i].buf == nil) {
+                    victim = i;
+                    break;
+                }
+                if (ctx.bayer_slots[i].last_use < oldest) {
+                    oldest = ctx.bayer_slots[i].last_use;
+                    victim = i;
+                }
+            }
+            ctx.bayer_slots[victim].buf      = unpacked_buf;
+            ctx.bayer_slots[victim].cap      = bayer_bytes;
+            ctx.bayer_slots[victim].key      = bayer_cache_key;
+            ctx.bayer_slots[victim].last_use = ++ctx.bayer_use_clock;
+            ctx.bayer_slots[victim].width    = width;
+            ctx.bayer_slots[victim].height   = height;
+        }
+        return true;
+    }
+}
+
+bool metal_unpack_bayer_u16(
+    const uint8_t *payload,
+    size_t payload_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t raw_fmt,
+    uint16_t *out_bayer)
+{
+    if (!payload || !out_bayer || payload_len == 0U || width < 4 || height < 4) return false;
+    const MetalContext &ctx = metal_ctx();
+    if (!ctx.ok) return false;
+
+    @autoreleasepool {
+        static thread_local ThreadGpuBuffers tls;
+        if (!tls.comp_buf || tls.comp_cap < payload_len) {
+            size_t alloc_sz = std::max<size_t>(payload_len, 12212224U);
+            tls.comp_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+            if (!tls.comp_buf) { tls.comp_cap = 0; return false; }
+            tls.comp_cap = alloc_sz;
+        }
+        size_t bayer_bytes = static_cast<size_t>(width) * height * sizeof(uint16_t);
+        if (!tls.src_buf || tls.src_cap < bayer_bytes) {
+            size_t alloc_sz = std::max<size_t>(bayer_bytes, 4288U * 2848U * sizeof(uint16_t));
+            tls.src_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+            if (!tls.src_buf) { tls.src_cap = 0; return false; }
+            tls.src_cap = alloc_sz;
+        }
+        std::memcpy([tls.comp_buf contents], payload, payload_len);
+
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        if (!cmd) return false;
+        if (!encode_metal_unpack_commands(ctx, cmd, tls.comp_buf, static_cast<uint32_t>(payload_len), width, height, raw_fmt, tls.src_buf, tls)) {
+            return false;
+        }
         [cmd commit];
         [cmd waitUntilCompleted];
         if ([cmd status] != MTLCommandBufferStatusCompleted) return false;
 
-        const uint8_t *gpu_out = static_cast<const uint8_t *>([tls.dst_buf contents]);
-        if (dst_row_bytes == static_cast<int32_t>(packed_row_bytes)) {
-            std::memcpy(dst_base, gpu_out, dst_bytes);
-        } else {
-            for (uint32_t r = 0; r < dst_h; ++r) {
-                std::memcpy(dst_base + static_cast<int64_t>(r) * dst_row_bytes,
-                            gpu_out + static_cast<size_t>(r) * packed_row_bytes,
-                            packed_row_bytes);
-            }
-        }
+        std::memcpy(out_bayer, [tls.src_buf contents], bayer_bytes);
         return true;
     }
 }
@@ -1189,7 +2348,9 @@ bool show_source_settings_dialog(
 
             const char *fmt_name = (clip.raw_fmt == 4U) ? "12-bit RDC4 SRAW-LT"
                                  : (clip.raw_fmt == 5U) ? "12-bit RDC5 SRAW-LT v2"
-                                 : (clip.raw_fmt == 6U) ? "12-bit RDC6 SRAW-HQ" : "16-bit RAW16";
+                                 : (clip.raw_fmt == 6U) ? "12-bit RDC6 SRAW-HQ"
+                                 : (clip.raw_fmt == 7U) ? "12-bit RDC7 SRAW-LT"
+                                                        : "16-bit RAW16";
             NSString *cname = [NSString stringWithUTF8String:(clip_display_name && clip_display_name[0]) ? clip_display_name : "Sony SRAW Clip"];
             NSString *shutterStr = (clip.shutter_angle_mdeg >= 1000U)
                 ? [NSString stringWithFormat:@"%.1f°", clip.shutter_angle_mdeg / 1000.0]

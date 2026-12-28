@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="1.3.1"
+VERSION="1.4.0"
 BUNDLE_ID="org.a7s3plus.resolve.SRAWStudio"
 PKG_ID="org.a7s3plus.resolve.SRAWStudio.pkg"
 MIN_MACOS="${MIN_MACOS:-13.0}"
@@ -181,9 +181,9 @@ code { background: #f2f2f4; padding: 1px 4px; border-radius: 3px; }
 </style></head>
 <body>
 <h1>a7s3-plus 12-bit SRAW Studio ${VERSION} for DaVinci Resolve</h1>
-<p>Installs native Universal (<code>arm64</code> + <code>x86_64</code>, ad-hoc signed) Sony 12-bit <code>.SRAW</code> support for DaVinci Resolve &amp; DaVinci Resolve Studio:</p>
+<p>Installs native Universal (<code>arm64</code> + <code>x86_64</code>, ad-hoc signed) Sony 12-bit <code>.SRAW</code> (SRAW LT v3 <code>RDC7</code>, <code>RDC5</code>, <code>RDC4</code>, and SRAW HQ <code>RDC6</code>) support for DaVinci Resolve &amp; DaVinci Resolve Studio:</p>
 <ul>
-  <li><b>SRAWStudio.ofx.bundle</b> (<code>/Library/OFX/Plugins</code>): Direct Apple Metal GPU 32-bit float OpenFX <b>Sony 12-bit SRAW Reader</b> with <b>DaVinci Wide Gamut / DaVinci Intermediate</b>, <b>Sony S-Log3 / S-Gamut3.Cine</b>, <b>ACEScct / AP1</b>, <b>Rec.709</b>, Exposure EV, Kelvin/Tint WB, Highlight Recovery, and <code>.cube</code> 3D LUT support.</li>
+  <li><b>SRAWStudio.ofx.bundle</b> (<code>/Library/OFX/Plugins</code>): Direct Apple Metal GPU 32-bit float OpenFX <b>Sony 12-bit SRAW Reader</b> (GPU Bayer unpack + 8-frame GPU LRU cache) with <b>DaVinci Wide Gamut / DaVinci Intermediate</b>, <b>Sony S-Log3 / S-Gamut3.Cine</b>, <b>ACEScct / AP1</b>, <b>Sony S-Cinetone</b>, ISO, Exposure EV, Kelvin/Tint WB, Highlight Recovery, and <code>.cube</code> 3D LUT support.</li>
   <li><b>Sony SRAW Importer</b> (<code>Workspace &rarr; Workflow Integrations</code>): Batch Media Pool &amp; Timeline importer (lossless 16-bit CinemaDNG 1.4 for Resolve's Camera RAW tab, zero-bloat synced 48 kHz Audio timelines, and Gyroflow <code>.gcsv</code> export).</li>
 </ul>
 </body>
@@ -254,7 +254,7 @@ else
         "$FINAL_PKG"
 fi
 
-rm -f "$OUT_DIR"/SRAWStudio-Resolve-1.2.0-macOS-Universal-adhoc.pkg* 2>/dev/null || true
+rm -f "$OUT_DIR"/SRAWStudio-Resolve-1.[23].*-macOS-Universal-adhoc.pkg* 2>/dev/null || true
 xattr -cr "$FINAL_PKG" 2>/dev/null || true
 PKG_SHA="$(shasum -a 256 "$FINAL_PKG" | awk '{print $1}')"
 printf '%s  %s\n' "$PKG_SHA" "$PKG_BASENAME" > "${FINAL_PKG}.sha256"

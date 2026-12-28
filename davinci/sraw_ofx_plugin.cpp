@@ -34,7 +34,7 @@
 #define kPluginDescription "Decode and grade Sony 12-bit .SRAW (SRAW LT / SRAW HQ) directly on Apple Metal GPU in DaVinci Wide Gamut, S-Log3, ACEScct, or Rec.709 with .cube 3D LUT support."
 #define kPluginIdentifier  "org.a7s3plus.resolve.SRAWReader"
 #define kPluginVersionMaj  1
-#define kPluginVersionMin  3
+#define kPluginVersionMin  4
 
 namespace {
 
@@ -144,6 +144,7 @@ static std::string format_clip_summary(const sraw::ClipInfo &ci) {
     const char *fmt_name = (ci.raw_fmt == 4U) ? "RDC4-LT 12-bit"
                          : (ci.raw_fmt == 5U) ? "RDC5-LTv2 12-bit"
                          : (ci.raw_fmt == 6U) ? "RDC6-HQ 12-bit"
+                         : (ci.raw_fmt == 7U) ? "RDC7-LTv3 12-bit"
                          : "RAW16";
     double fps = (ci.fps_den > 0) ? (static_cast<double>(ci.fps_num) / static_cast<double>(ci.fps_den)) : 24.0;
     uint32_t iso  = ci.iso;
@@ -172,15 +173,31 @@ public:
     explicit SrawOfxProcessor(OFX::ImageEffect &effect)
         : OFX::ImageProcessor(effect) {}
 
+    void configureCompressedMetal(
+        std::shared_ptr<sraw_ofx::OpenedSrawClip> clip,
+        uint32_t frame_idx,
+        const sraw_ofx::OfxRenderParams &params,
+        const std::string &lut_path)
+    {
+        m_FilterOnly     = false;
+        m_CompressedGpu  = true;
+        m_Clip           = std::move(clip);
+        m_FrameIdx       = frame_idx;
+        m_Params         = params;
+        m_LutStorage     = lut_path;
+        m_Params.lut_path = m_LutStorage.empty() ? nullptr : m_LutStorage.c_str();
+    }
+
     void configureDebayer(
         std::shared_ptr<const DecodedBayerFrame> frame,
         const sraw_ofx::OfxRenderParams &params,
         const std::string &lut_path)
     {
-        m_FilterOnly = false;
-        m_Frame      = std::move(frame);
-        m_Params     = params;
-        m_LutStorage = lut_path;
+        m_FilterOnly    = false;
+        m_CompressedGpu = false;
+        m_Frame         = std::move(frame);
+        m_Params        = params;
+        m_LutStorage    = lut_path;
         m_Params.lut_path = m_LutStorage.empty() ? nullptr : m_LutStorage.c_str();
     }
 
@@ -211,6 +228,23 @@ public:
             }
             // If no source image in Generator mode with no file selected, fill clean black
             return;
+        }
+
+        if (m_CompressedGpu && m_Clip && !m_Clip->info.frames.empty()) {
+            uint32_t fi = std::min<uint32_t>(m_FrameIdx, static_cast<uint32_t>(m_Clip->info.frames.size() - 1U));
+            const sraw::FrameEntry &fe = m_Clip->info.frames[fi];
+            if (sraw_ofx::render_compressed_to_ofx_metal(
+                    _pMetalCmdQ,
+                    m_Clip->fd,
+                    fe.file_offset + m_Clip->info.frame_hdr_size,
+                    fe.payload_len,
+                    m_Clip->info.raw_fmt,
+                    m_Clip->info.width,
+                    m_Clip->info.height,
+                    _dstImg->getPixelData(),
+                    m_Params)) {
+                return;
+            }
         }
 
         if (m_Frame && !m_Frame->bayer.empty()) {
@@ -249,6 +283,19 @@ public:
             return;
         }
 
+        if (m_CompressedGpu && m_Clip) {
+            auto fb = get_or_decode_bayer_frame(m_Clip, m_Params.cache_key >> 24, m_FrameIdx);
+            if (fb && !fb->bayer.empty()) {
+                sraw_ofx::render_bayer_to_ofx_cpu_window(
+                    fb->bayer.data(),
+                    dst_ptr,
+                    bounds.x1, bounds.y1,
+                    procWindow.x1, procWindow.y1, procWindow.x2, procWindow.y2,
+                    m_Params);
+            }
+            return;
+        }
+
         if (m_Frame && !m_Frame->bayer.empty()) {
             sraw_ofx::render_bayer_to_ofx_cpu_window(
                 m_Frame->bayer.data(),
@@ -260,11 +307,14 @@ public:
     }
 
 private:
-    bool                                     m_FilterOnly = false;
-    OFX::Image                              *m_SrcImg     = nullptr;
-    std::shared_ptr<const DecodedBayerFrame> m_Frame;
-    sraw_ofx::OfxRenderParams                m_Params;
-    std::string                              m_LutStorage;
+    bool                                      m_FilterOnly    = false;
+    bool                                      m_CompressedGpu = false;
+    OFX::Image                               *m_SrcImg        = nullptr;
+    std::shared_ptr<sraw_ofx::OpenedSrawClip> m_Clip;
+    uint32_t                                  m_FrameIdx      = 0;
+    std::shared_ptr<const DecodedBayerFrame>  m_Frame;
+    sraw_ofx::OfxRenderParams                 m_Params;
+    std::string                               m_LutStorage;
 };
 
 // ---------- OpenFX ImageEffect Instance ----------
@@ -413,7 +463,29 @@ public:
                 req_f = std::clamp<int64_t>(req_f, 0, total_f - 1);
             }
 
-            auto decoded = get_or_decode_bayer_frame(clip, clip_id, static_cast<uint32_t>(req_f));
+            uint32_t fidx = static_cast<uint32_t>(req_f);
+#ifdef __APPLE__
+            if (args.isEnabledMetalRender && args.pMetalCmdQ != nullptr) {
+                uint32_t f_wb = clip->info.wb_kelvin, f_iso = clip->info.iso, f_shn = 0, f_shd = 0;
+                bool wb_pre = ((clip->info.color_hint & 1U) != 0U);
+                if (clip->read_frame_meta(fidx, f_wb, wb_pre, &f_iso, &f_shn, &f_shd)) {
+                    rp.src_stride       = clip->info.width;
+                    rp.act_w            = clip->info.active_w;
+                    rp.act_h            = clip->info.active_h;
+                    rp.black_level      = clip->info.black_level;
+                    rp.white_level      = clip->info.white_level;
+                    rp.clip_wb_kelvin   = f_wb;
+                    rp.clip_iso         = f_iso ? f_iso : (clip->info.iso ? clip->info.iso : 800U);
+                    rp.wb_premultiplied = wb_pre;
+                    rp.cache_key        = (clip_id << 24) | (static_cast<uint64_t>(fidx) + 1ULL);
+
+                    proc.configureCompressedMetal(clip, fidx, rp, lut_path);
+                    proc.process();
+                    return;
+                }
+            }
+#endif
+            auto decoded = get_or_decode_bayer_frame(clip, clip_id, fidx);
             if (decoded) {
                 rp.src_stride       = clip->info.width;
                 rp.act_w            = clip->info.active_w;

@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.4.0"
 IMPORTER_BUNDLE_ID = "org.a7s3plus.premiere.SRAWImporter"
 SRC_FX_BUNDLE_ID = "org.a7s3plus.premiere.SRAWSourceSettings"
 CTRL_FX_BUNDLE_ID = "org.a7s3plus.premiere.SRAWControls"
@@ -65,7 +65,7 @@ resource 'IMPT' (1000) {
 
 
 def make_effect_pipl_r(display_name: str, category: str, match_name: str) -> str:
-    # PF_VERSION(1, 3, 1, PF_Stage_RELEASE=3, 0) = (1<<19)|(3<<15)|(1<<11)|(3<<9) = 626176
+    # PF_VERSION(1, 4, 0, PF_Stage_RELEASE=3, 0) = (1<<19)|(4<<15)|(0<<11)|(3<<9) = 656896
     return f"""#include "AEConfig.h"
 #include "AE_EffectVers.h"
 #include "AE_General.r"
@@ -79,7 +79,7 @@ resource 'PiPL' (16000) {{
         CodeMacIntel64 {{ "EffectMain" }},
         AE_PiPL_Version {{ 2, 0 }},
         AE_Effect_Spec_Version {{ PF_PLUG_IN_VERSION, PF_PLUG_IN_SUBVERS }},
-        AE_Effect_Version {{ 626176 }},
+        AE_Effect_Version {{ 656896 }},
         AE_Effect_Info_Flags {{ 0 }},
         AE_Effect_Global_OutFlags {{ 0x06000440 }},
         AE_Effect_Global_OutFlags_2 {{ 0x00000100 }},

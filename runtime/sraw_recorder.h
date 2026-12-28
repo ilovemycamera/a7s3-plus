@@ -478,11 +478,11 @@ static void ensure_apis_resolved(void) {
 }
 
 // Recorder global state
-static volatile uint32_t g_rec_mode               = 0U; // 0=Off (MP4), 1=SRAW LT (RDC5+MP4), 2=SRAW HQ (RDC6+MP4), 3=Auto (CFX->HQ, SD->LT)
+static volatile uint32_t g_rec_mode               = 0U; // 0=Off (MP4), 1=SRAW LT (RDC7+MP4), 2=SRAW HQ (RDC6+MP4), 3=Auto (CFX->HQ, SD->LT)
 static volatile uint32_t g_rec_state              = 0U; // 0=IDLE, 1=STARTING, 2=RECORDING, 3=FINALIZING
-static volatile uint32_t g_active_raw_fmt         = 6U; // 4=RDC4, 5=RDC5 (SRAW LT v2), 6=RDC6 (SRAW HQ)
+static volatile uint32_t g_active_raw_fmt         = 6U; // 4=RDC4, 5=RDC5, 6=RDC6 (SRAW HQ), 7=RDC7 (SRAW LT v3)
 static volatile uint32_t g_simultaneous_mp4       = 0U; // 1=Simultaneous XAVC .MP4 + .SRAW (native Sony camera playback!)
-static volatile uint32_t g_force_raw_fmt_override = 0U; // Optional diagnostic override (4 or 5)
+static volatile uint32_t g_force_raw_fmt_override = 0U; // Optional diagnostic override (4, 5, 6, or 7)
 static volatile uint32_t g_stop_requested         = 0U;
 
 // libmpr.so .got.plt Fsys hook state for 100% synchronized simultaneous XAVC .MP4 + 12-bit .SRAW recording
@@ -798,7 +798,7 @@ static void cleanup_aborted_sim_preopen(void) {
 }
 
 static inline int is_lt_raw_fmt(uint32_t fmt) {
-    return (fmt == 4U || fmt == 5U) ? 1 : 0;
+    return (fmt == 4U || fmt == 5U || fmt == 7U) ? 1 : 0;
 }
 static volatile uint32_t g_frames_written = 0U;
 static volatile uint32_t g_ring_drops     = 0U;
@@ -871,6 +871,55 @@ static inline void notify_live_wb_kelvin(uint32_t kelvin) {
     } else if (kelvin >= 20U && kelvin <= 150U) {
         g_live_wb_kelvin_hint = kelvin * 100U;
     }
+}
+
+// Query exact configured Base Recording FPS from appFw.so BSS on A7S III FW 5.01
+// (handles XAVC HS 4K, XAVC S 4K, XAVC S HD, XAVC S-I 4K/HD/DCI 4K 24.00p, and S&Q Rec Frame Rate)
+static int query_live_camera_fps(uint32_t *out_num, uint32_t *out_den, int *out_is_sq) {
+    if (out_is_sq) *out_is_sq = 0;
+    uint64_t ab = g_host.appfw_base;
+    if (!ab) return 0;
+
+    uint32_t cur_exp = *(const volatile uint32_t *)(ab + 0x7f99b78ULL);
+    int is_sq = (cur_exp <= 28U && ((0x103e0000U >> cur_exp) & 1U) != 0U) ? 1 : 0;
+    if (out_is_sq) *out_is_sq = is_sq;
+
+    uint32_t fps_idx = 0xffffffffU;
+    if (is_sq) {
+        fps_idx = *(const volatile uint32_t *)(ab + 0x7f82608ULL);
+    } else {
+        uint32_t file_fmt = *(const volatile uint32_t *)(ab + 0x7f81c18ULL);
+        if (file_fmt < 5U || file_fmt > 11U) {
+            file_fmt = *(const volatile uint32_t *)(ab + 0x7f81c10ULL);
+        }
+        uint64_t fps_off = 0ULL;
+        switch (file_fmt) {
+            case 5U:  fps_off = 0x7f81c60ULL; break; // XAVC HS 4K
+            case 6U:  fps_off = 0x7f81c88ULL; break; // XAVC S 4K
+            case 7U:  fps_off = 0x7f81cb0ULL; break; // XAVC S HD
+            case 8U:  fps_off = 0x7f81cd8ULL; break; // XAVC S-I 4K
+            case 9U:  fps_off = 0x7f81d00ULL; break; // XAVC S-I HD
+            case 10U: fps_off = 0x7f81d28ULL; break; // XAVC S-I DCI 4K
+            case 11U: fps_off = 0x7f81d50ULL; break;
+            default:  break;
+        }
+        if (fps_off != 0ULL) {
+            fps_idx = *(const volatile uint32_t *)(ab + fps_off);
+        }
+    }
+
+    static const uint32_t kFpsNum[8] = {
+        60000U, 50U, 30000U, 25U, 24000U, 120000U, 100U, 24U
+    };
+    static const uint32_t kFpsDen[8] = {
+        1001U,  1U,  1001U,  1U,  1001U,  1001U,   1U,   1U
+    };
+    if (fps_idx <= 7U) {
+        *out_num = kFpsNum[fps_idx];
+        *out_den = kFpsDen[fps_idx];
+        return 1;
+    }
+    return 0;
 }
 
 static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
@@ -1832,23 +1881,32 @@ struct RecSession {
 
     // Geometry, codec & timing
     uint32_t mode_key;
-    uint32_t raw_fmt;          // 4U = RDC4 (60 B/tile), 5U = RDC5 SRAW-LT v2 (64 B/tile), 6U = RDC6 SRAW-HQ (128 B/tile)
+    uint32_t raw_fmt;          // 4U = RDC4 (60 B/tile), 5U = RDC5 (64 B/tile), 6U = RDC6 SRAW-HQ (128 B/tile), 7U = RDC7 SRAW-LT v3 (VBR ~28 B/tile)
     uint32_t width;
     uint32_t height;
     uint32_t active_w;
     uint32_t active_h;
     uint32_t rdc6_frame_bytes; // hardware CP DMA size (e.g. 12,212,224 B for 4288x2848)
-    uint32_t frame_bytes;      // written SRAW payload size (5,724,480 B for LT, 12,212,224 B for HQ)
+    uint32_t frame_bytes;      // nominal / average SRAW payload size
+    uint32_t max_frame_bytes;  // worst-case per-frame ring reservation
+    uint64_t total_payload_bytes_sum;
     uint32_t fps_num;
     uint32_t fps_den;
+    int      have_hw_fps;
+    int      is_sq_mode;
     volatile uint64_t first_video_ns;
     volatile uint64_t last_video_ns;
 
     uint64_t dma_total_ns;
 
-    // Multi-Core ARM64 NEON Direct Compressed-Domain SRAW LT (RDC4) transcoder writing directly to cached ring_mem
+    // Multi-Core ARM64 NEON Direct Compressed-Domain SRAW LT (RDC7 / RDC5 / RDC4) transcoder
     const uint8_t    *lt_src_rdc6;
     uint64_t          lt_ring_payload_pos;
+    uint8_t          *lt_row_buf;
+    uint64_t          lt_row_buf_bytes;
+    uint32_t          lt_row_stride;
+    uint32_t          lt_row_lens[1536];
+    alignas(16) uint8_t rdc7_hdr_buf[6176];
     uint32_t          lt_cols_tile;
     uint32_t          lt_rows_half;
     uint32_t          lt_strips_total;
@@ -1912,6 +1970,9 @@ static inline void ring_write_at(RecSession *ctx, uint64_t pos, const void *src,
 static const int32_t kRdc5GStep7Tbl[16] = {
     0, 1, 2, 4, 7, 12, 20, 32, 50, 76, 112, 162, 230, 320, 440, 586
 };
+static const int32_t kRdc7CStep1Tbl[16] = {
+    0, 2, 4, 7, 12, 20, 32, 48, 70, 100, 140, 200, 280, 400, 560, 800
+};
 static const int32_t kRdc5CStep3Tbl[16] = {
     0, 1, 2, 4, 7, 12, 20, 33, 54, 88, 140, 220, 340, 520, 800, 1366
 };
@@ -1919,6 +1980,7 @@ static const int32_t kRdc5CStep3Tbl[16] = {
 struct Rdc5FastLuts {
     alignas(16) uint8_t imin_gather[32][32];
     uint8_t  g_step_idx[4096];
+    uint8_t  c1_step_idx[4096];
     uint8_t  c_step_idx[4096];
     int16_t  g_recip13[16];
     int16_t  c_recip13[16];
@@ -1947,15 +2009,19 @@ static void init_rdc5_fast_luts(void) {
         g_f5.max_va_sat[s] = (uint8_t)(mv > 127 ? 127 : mv);
     }
     for (int span = 0; span < 4096; ++span) {
-        uint8_t gs = 15U, cs = 15U;
+        uint8_t gs = 15U, c1 = 15U, cs = 15U;
         for (uint8_t i = 0U; i < 16U; ++i) {
             if (7 * kRdc5GStep7Tbl[i] >= span) { gs = i; break; }
         }
         for (uint8_t i = 0U; i < 16U; ++i) {
+            if (kRdc7CStep1Tbl[i] + (kRdc7CStep1Tbl[i] >> 1) >= span) { c1 = i; break; }
+        }
+        for (uint8_t i = 0U; i < 16U; ++i) {
             if (3 * kRdc5CStep3Tbl[i] >= span) { cs = i; break; }
         }
-        g_f5.g_step_idx[span] = gs;
-        g_f5.c_step_idx[span] = cs;
+        g_f5.g_step_idx[span]  = gs;
+        g_f5.c1_step_idx[span] = c1;
+        g_f5.c_step_idx[span]  = cs;
     }
     for (int i = 0; i < 16; ++i) {
         int gs = kRdc5GStep7Tbl[i];
@@ -2272,6 +2338,456 @@ static void fast_transcode_row_neon(const uint8_t *src_row, uint8_t *dst_row, ui
     }
 }
 
+// ---------- RDC7 (SRAW LT v3, raw_fmt = 7, VBR ~28 B / 64x2 tile) 4-Core ARM64 NEON Sub-Range + C-G Encoder ----------
+static inline int32_t  sraw_abs32(int32_t v) { return (v < 0) ? -v : v; }
+static inline uint32_t sraw_min_u32(uint32_t a, uint32_t b) { return (a < b) ? a : b; }
+static inline int16_t  sraw_min_i16(int16_t a, int16_t b) { return (a < b) ? a : b; }
+static inline int16_t  sraw_max_i16(int16_t a, int16_t b) { return (a > b) ? a : b; }
+static inline int32_t  sraw_clamp_i32(int32_t v, int32_t lo, int32_t hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
+
+static inline void rdc7_write_u24_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+}
+
+static inline uint32_t rdc7_pack32x1_v(uint8x16_t q0, uint8x16_t q1, uint8x16_t bm, uint8x16_t one) {
+    uint8x16_t m0  = vandq_u8(vtstq_u8(q0, one), bm);
+    uint8x16_t m1  = vandq_u8(vtstq_u8(q1, one), bm);
+    uint8x16_t p01 = vpaddq_u8(m0, m1);
+    uint8x16_t p2  = vpaddq_u8(p01, p01);
+    uint8x16_t p3  = vpaddq_u8(p2, p2);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(p3), 0);
+}
+
+static inline uint32_t rdc7_pack32x1(uint8x16_t q0, uint8x16_t q1) {
+    static const uint8_t kBM[16] = { 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128 };
+    return rdc7_pack32x1_v(q0, q1, vld1q_u8(kBM), vdupq_n_u8(1));
+}
+
+static inline uint64_t rdc7_pack32x2(uint8x16_t q0, uint8x16_t q1) {
+    uint64_t p0 = swar_pack8x2(vgetq_lane_u64(vreinterpretq_u64_u8(q0), 0) & 0x0303030303030303ULL);
+    uint64_t p1 = swar_pack8x2(vgetq_lane_u64(vreinterpretq_u64_u8(q0), 1) & 0x0303030303030303ULL);
+    uint64_t p2 = swar_pack8x2(vgetq_lane_u64(vreinterpretq_u64_u8(q1), 0) & 0x0303030303030303ULL);
+    uint64_t p3 = swar_pack8x2(vgetq_lane_u64(vreinterpretq_u64_u8(q1), 1) & 0x0303030303030303ULL);
+    return p0 | (p1 << 16) | (p2 << 32) | (p3 << 48);
+}
+
+static inline void rdc7_pack32x3(uint8x16_t q0, uint8x16_t q1, uint8_t out12[12]) {
+    uint32_t p0 = swar_pack8x3(vgetq_lane_u64(vreinterpretq_u64_u8(q0), 0) & 0x0707070707070707ULL) & 0xFFFFFFU;
+    uint32_t p1 = swar_pack8x3(vgetq_lane_u64(vreinterpretq_u64_u8(q0), 1) & 0x0707070707070707ULL) & 0xFFFFFFU;
+    uint32_t p2 = swar_pack8x3(vgetq_lane_u64(vreinterpretq_u64_u8(q1), 0) & 0x0707070707070707ULL) & 0xFFFFFFU;
+    uint32_t p3 = swar_pack8x3(vgetq_lane_u64(vreinterpretq_u64_u8(q1), 1) & 0x0707070707070707ULL) & 0xFFFFFFU;
+    *(sraw_u64_ua *)(out12 + 0) = (uint64_t)p0 | ((uint64_t)p1 << 24) | ((uint64_t)(p2 & 0xFFFFU) << 48);
+    *(sraw_u32_ua *)(out12 + 8) = (p2 >> 16) | (p3 << 8);
+}
+
+__attribute__((noinline))
+static uint32_t encode_rdc7_slow_half_neon(
+    uint32_t b_step, uint32_t b_b14, uint32_t b_imin, uint16_t b_sc,
+    uint32_t a_step, uint32_t a_b14, uint32_t a_imin, uint16_t a_sc,
+    uint8x16_t vb0, uint8x16_t vb1, uint8x16_t b01, uint8x16_t xa1,
+    int swap_ab, int deep_sh, uint32_t b_sub_sh, uint32_t b_span_x2,
+    uint8_t *out)
+{
+    static const uint8_t kA0Idx[16]    = { 0, 1, 2, 3, 4, 5, 6, 7,   7,  8,  9, 10, 11, 12, 13, 14 };
+    static const uint8_t kA1Idx[16]    = { 0, 1, 2, 3, 4, 5, 6, 7,   7,  8,  9, 10, 11, 14, 15, 255 };
+    static const uint8_t kVaLo0[16]    = { 1, 2, 3, 4, 5, 6, 255,255, 8, 9, 10, 11, 12, 13, 255,255 };
+    static const uint8_t kVaLo1_1r[16] = { 1, 2, 3, 4, 5, 6, 255,255, 8, 9, 10, 11, 14, 15, 255,255 };
+    static const int8_t  kVaLsh[16]    = {  6,  5,  4,  3,  2,  1,  0, -1,   6,  5,  4,  3,  2,  1,  0, -1 };
+    static const int8_t  kVaRsh[16]    = { -2, -3, -4, -5, -6, -7,  0,  0,  -2, -3, -4, -5, -6, -7,  0,  0 };
+
+    const uint16x8_t v_32768 = vdupq_n_u16(32768U);
+    const uint16x8_t v_4095  = vdupq_n_u16(4095U);
+    const uint16x8_t v_7     = vdupq_n_u16(7U);
+    const uint16x8_t v_3     = vdupq_n_u16(3U);
+
+    uint32_t b_mode;
+    if (b_span_x2 <= (deep_sh ? 600U : 260U))         b_mode = 0U;
+    else if (b_span_x2 <= (deep_sh ? 3100U : 2100U))  b_mode = 1U;
+    else if (b_span_x2 <= (deep_sh ? 6200U : 4200U))  b_mode = 2U;
+    else if (b_span_x2 <= (deep_sh ? 11000U : 8200U)) b_mode = 3U;
+    else                                              b_mode = 5U;
+
+    // 1. Unpack true Green gt0..gt3 ONCE in NEON registers
+    uint8x16x2_t vb_raw_tbl = { { vb0, vb1 } };
+    uint8x16_t vmax_vb_s    = vdupq_n_u8(g_f5.max_vb_sat[b_step]);
+    uint8x16_t gt_d0 = vminq_u8(vqtbl2q_u8(vb_raw_tbl, vld1q_u8(g_f5.imin_gather[b_imin] + 0)),  vmax_vb_s);
+    uint8x16_t gt_d1 = vminq_u8(vqtbl2q_u8(vb_raw_tbl, vld1q_u8(g_f5.imin_gather[b_imin] + 16)), vmax_vb_s);
+    uint16x8_t v_bmin_t = vdupq_n_u16((uint16_t)(b_b14 << 1));
+    uint16x8_t gt0 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_low_u8(gt_d0)),  b_sc)), v_32768), 3), v_4095);
+    uint16x8_t gt1 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_high_u8(gt_d0)), b_sc)), v_32768), 3), v_4095);
+    uint16x8_t gt2 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_low_u8(gt_d1)),  b_sc)), v_32768), 3), v_4095);
+    uint16x8_t gt3 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_high_u8(gt_d1)), b_sc)), v_32768), 3), v_4095);
+
+    uint32_t pos = 1U;
+    uint16x8_t gr0, gr1, gr2, gr3;
+    int have_gr_rec = 0;
+    uint16_t flat_b12 = 0U;
+
+    if (b_mode == 0U) {
+        b_sub_sh = 0U;
+        uint32_t sum_vb = (uint32_t)vaddlvq_u8(vb0) + (uint32_t)vaddlvq_u8(vb1);
+        uint32_t b_mean_b14 = sraw_min_u32(16383U, b_b14 + ((((sum_vb + 16U) >> 5) * b_sc + 1U) >> 1));
+        *(sraw_u16_ua *)(out + pos) = (uint16_t)b_mean_b14;
+        flat_b12 = (uint16_t)sraw_min_u32(4095U, (b_mean_b14 + 2U) >> 2);
+        pos += 2U;
+    } else if (b_mode <= 3U) {
+        uint8x16_t sb0 = vb0, sb1 = vb1;
+        if (b_sub_sh != 0U) {
+            int8x16_t vsh_b = vdupq_n_s8((int8_t)b_sub_sh);
+            sb0 = vshlq_u8(vb0, vsh_b);
+            sb1 = vshlq_u8(vb1, vsh_b);
+        }
+        uint32_t bh = (b_imin & 31U) | ((b_b14 & 0x3FFFU) << 5) | ((b_step & 0xFU) << 19) | ((b_sub_sh & 1U) << 23);
+        rdc7_write_u24_le(out + pos, bh);
+        pos += 3U;
+        if (b_mode == 1U) {
+            *(sraw_u32_ua *)(out + pos) = rdc7_pack32x1(vshrq_n_u8(sb0, 7), vshrq_n_u8(sb1, 7));
+            pos += 4U;
+        } else if (b_mode == 2U) {
+            *(sraw_u64_ua *)(out + pos) = rdc7_pack32x2(vshrq_n_u8(sb0, 6), vshrq_n_u8(sb1, 6));
+            pos += 8U;
+        } else {
+            rdc7_pack32x3(vshrq_n_u8(sb0, 5), vshrq_n_u8(sb1, 5), out + pos);
+            pos += 12U;
+        }
+    } else {
+        b_sub_sh = 0U;
+        b_mode   = 5U;
+        uint16_t gm0 = vminvq_u16(gt0), gx0 = vmaxvq_u16(gt0);
+        uint16_t gm1 = vminvq_u16(gt1), gx1 = vmaxvq_u16(gt1);
+        uint16_t gm2 = vminvq_u16(gt2), gx2 = vmaxvq_u16(gt2);
+        uint16_t gm3 = vminvq_u16(gt3), gx3 = vmaxvq_u16(gt3);
+        uint32_t si0 = g_f5.g_step_idx[gx0 - gm0], si1 = g_f5.g_step_idx[gx1 - gm1];
+        uint32_t si2 = g_f5.g_step_idx[gx2 - gm2], si3 = g_f5.g_step_idx[gx3 - gm3];
+        *(sraw_u64_ua *)(out + pos) = ((uint64_t)((gm0 & 0xFFFU) | (si0 << 12))) |
+                                      ((uint64_t)((gm1 & 0xFFFU) | (si1 << 12)) << 16) |
+                                      ((uint64_t)((gm2 & 0xFFFU) | (si2 << 12)) << 32) |
+                                      ((uint64_t)((gm3 & 0xFFFU) | (si3 << 12)) << 48);
+        auto quant_g = [&](uint16x8_t gv, uint16_t gm, uint32_t si, uint16x8_t &out_rec) -> uint8x8_t {
+            uint16_t st = (uint16_t)kRdc5GStep7Tbl[si];
+            int16x8_t x4 = vreinterpretq_s16_u16(vshlq_n_u16(vaddq_u16(vsubq_u16(gv, vdupq_n_u16(gm)), vdupq_n_u16(g_f5.g_half[si])), 2));
+            uint16x8_t qv = vminq_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(x4, g_f5.g_recip13[si])), v_7);
+            out_rec = vminq_u16(vaddq_u16(vdupq_n_u16(gm), vmulq_n_u16(qv, st)), v_4095);
+            return vmovn_u16(qv);
+        };
+        uint8x8_t qg0 = quant_g(gt0, gm0, si0, gr0);
+        uint8x8_t qg1 = quant_g(gt1, gm1, si1, gr1);
+        uint8x8_t qg2 = quant_g(gt2, gm2, si2, gr2);
+        uint8x8_t qg3 = quant_g(gt3, gm3, si3, gr3);
+        rdc7_pack32x3(vcombine_u8(qg0, qg1), vcombine_u8(qg2, qg3), out + pos + 8U);
+        pos += 20U;
+        have_gr_rec = 1;
+    }
+
+    // 2. Unpack full 7-bit Red/Blue va0..va1 via 1-register TBL & compute C - G
+    const uint8x16_t v_7f = vdupq_n_u8(0x7FU);
+    int8x16_t vl = vld1q_s8(kVaLsh), vr = vld1q_s8(kVaRsh);
+    uint8x16_t va0 = vandq_u8(vorrq_u8(vshlq_u8(vqtbl1q_u8(b01, vld1q_u8(kA0Idx)), vl),
+                                       vshlq_u8(vqtbl1q_u8(b01, vld1q_u8(kVaLo0)), vr)), v_7f);
+    uint8x16_t va1 = vandq_u8(vorrq_u8(vshlq_u8(vqtbl1q_u8(xa1, vld1q_u8(kA1Idx)), vl),
+                                       vshlq_u8(vqtbl1q_u8(xa1, vld1q_u8(kVaLo1_1r)), vr)), v_7f);
+
+    uint8x16x2_t va_tbl = { { va0, va1 } };
+    uint8x16_t vmax_va  = vdupq_n_u8(g_f5.max_va_sat[a_step]);
+    uint8x16_t ad0 = vminq_u8(vqtbl2q_u8(va_tbl, vld1q_u8(g_f5.imin_gather[a_imin] + 0)),  vmax_va);
+    uint8x16_t ad1 = vminq_u8(vqtbl2q_u8(va_tbl, vld1q_u8(g_f5.imin_gather[a_imin] + 16)), vmax_va);
+    uint16x8_t v_amin = vdupq_n_u16((uint16_t)(a_b14 << 1));
+    uint16x8_t a0 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_amin, vmulq_n_u16(vmovl_u8(vget_low_u8(ad0)),  a_sc)), v_32768), 3), v_4095);
+    uint16x8_t a1 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_amin, vmulq_n_u16(vmovl_u8(vget_high_u8(ad0)), a_sc)), v_32768), 3), v_4095);
+    uint16x8_t a2 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_amin, vmulq_n_u16(vmovl_u8(vget_low_u8(ad1)),  a_sc)), v_32768), 3), v_4095);
+    uint16x8_t a3 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_amin, vmulq_n_u16(vmovl_u8(vget_high_u8(ad1)), a_sc)), v_32768), 3), v_4095);
+
+    uint16x8_t gat0, gat1, gat2, gat3;
+    if (!swap_ab) {
+        gat0 = vhaddq_u16(vextq_u16(vdupq_n_u16(vgetq_lane_u16(gt0, 0)), gt0, 7), gt0);
+        gat1 = vhaddq_u16(vextq_u16(gt0, gt1, 7), gt1);
+        gat2 = vhaddq_u16(vextq_u16(gt1, gt2, 7), gt2);
+        gat3 = vhaddq_u16(vextq_u16(gt2, gt3, 7), gt3);
+    } else {
+        gat0 = vhaddq_u16(gt0, vextq_u16(gt0, gt1, 1));
+        gat1 = vhaddq_u16(gt1, vextq_u16(gt1, gt2, 1));
+        gat2 = vhaddq_u16(gt2, vextq_u16(gt2, gt3, 1));
+        gat3 = vhaddq_u16(gt3, vextq_u16(gt3, vdupq_n_u16(vgetq_lane_u16(gt3, 7)), 1));
+    }
+
+    const int16x8_t v_2047  = vdupq_n_s16(2047);
+    const int16x8_t v_m2048 = vdupq_n_s16(-2048);
+    int16x8_t dc0 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a0), vreinterpretq_s16_u16(gat0)), v_2047), v_m2048);
+    int16x8_t dc1 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a1), vreinterpretq_s16_u16(gat1)), v_2047), v_m2048);
+    int16x8_t dc2 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a2), vreinterpretq_s16_u16(gat2)), v_2047), v_m2048);
+    int16x8_t dc3 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a3), vreinterpretq_s16_u16(gat3)), v_2047), v_m2048);
+
+    {
+        const int16x8_t cthr = vdupq_n_s16(deep_sh ? 140 : 72);
+        auto core8 = [&](int16x8_t prev, int16x8_t cur, int16x8_t nxt) -> int16x8_t {
+            int16x8_t L = vextq_s16(prev, cur, 7), R = vextq_s16(cur, nxt, 1);
+            uint16x8_t ok = vandq_u16(vcleq_s16(vabdq_s16(cur, L), cthr), vcleq_s16(vabdq_s16(cur, R), cthr));
+            return vbslq_s16(ok, vrhaddq_s16(cur, vrhaddq_s16(L, R)), cur);
+        };
+        int16x8_t c0 = core8(vdupq_n_s16(vgetq_lane_s16(dc0, 0)), dc0, dc1);
+        int16x8_t c1 = core8(dc0, dc1, dc2);
+        int16x8_t c2 = core8(dc1, dc2, dc3);
+        int16x8_t c3 = core8(dc2, dc3, vdupq_n_s16(vgetq_lane_s16(dc3, 7)));
+        dc0 = c0; dc1 = c1; dc2 = c2; dc3 = c3;
+    }
+
+    uint32_t cg_flat = deep_sh ? 160U : 72U;
+    uint32_t cg_ramp = deep_sh ? 230U : 116U;
+    uint32_t cg_1bit = deep_sh ? 320U : 180U;
+    int16_t cm0 = vminvq_s16(vminq_s16(dc0, dc1)), cx0 = vmaxvq_s16(vmaxq_s16(dc0, dc1));
+    int16_t cm1 = vminvq_s16(vminq_s16(dc2, dc3)), cx1 = vmaxvq_s16(vmaxq_s16(dc2, dc3));
+    uint32_t tot_span = (uint32_t)(sraw_max_i16(cx0, cx1) - sraw_min_i16(cm0, cm1));
+    uint32_t max_sub  = (uint32_t)sraw_max_i16((int16_t)(cx0 - cm0), (int16_t)(cx1 - cm1));
+
+    if (tot_span > cg_flat && max_sub > cg_ramp) {
+        if (!have_gr_rec) {
+            if (b_mode == 0U) {
+                gr0 = gr1 = gr2 = gr3 = vdupq_n_u16(flat_b12);
+            } else {
+                int8x16_t vsh_b  = vdupq_n_s8((int8_t)b_sub_sh);
+                int8x16_t unsh_b = vdupq_n_s8(-(int8_t)b_sub_sh);
+                uint8x16_t sb0 = vshlq_u8(vb0, vsh_b), sb1 = vshlq_u8(vb1, vsh_b);
+                uint8x16_t rvb0, rvb1;
+                if (b_mode == 1U)      { uint8x16_t h = vdupq_n_u8(64U), m = vdupq_n_u8(0x80U); rvb0 = vorrq_u8(vandq_u8(sb0, m), h); rvb1 = vorrq_u8(vandq_u8(sb1, m), h); }
+                else if (b_mode == 2U) { uint8x16_t h = vdupq_n_u8(32U), m = vdupq_n_u8(0xC0U); rvb0 = vorrq_u8(vandq_u8(sb0, m), h); rvb1 = vorrq_u8(vandq_u8(sb1, m), h); }
+                else                   { uint8x16_t h = vdupq_n_u8(16U), m = vdupq_n_u8(0xE0U); rvb0 = vorrq_u8(vandq_u8(sb0, m), h); rvb1 = vorrq_u8(vandq_u8(sb1, m), h); }
+                rvb0 = vshlq_u8(rvb0, unsh_b);
+                rvb1 = vsetq_lane_u8(0U, vshlq_u8(rvb1, unsh_b), 15);
+                uint8x16x2_t rvb_tbl = { { rvb0, rvb1 } };
+                uint8x16_t rg0 = vminq_u8(vqtbl2q_u8(rvb_tbl, vld1q_u8(g_f5.imin_gather[b_imin] + 0)),  vmax_vb_s);
+                uint8x16_t rg1 = vminq_u8(vqtbl2q_u8(rvb_tbl, vld1q_u8(g_f5.imin_gather[b_imin] + 16)), vmax_vb_s);
+                gr0 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_low_u8(rg0)),  b_sc)), v_32768), 3), v_4095);
+                gr1 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_high_u8(rg0)), b_sc)), v_32768), 3), v_4095);
+                gr2 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_low_u8(rg1)),  b_sc)), v_32768), 3), v_4095);
+                gr3 = vminq_u16(vrshrq_n_u16(vminq_u16(vqaddq_u16(v_bmin_t, vmulq_n_u16(vmovl_u8(vget_high_u8(rg1)), b_sc)), v_32768), 3), v_4095);
+            }
+        }
+        uint16x8_t gar0, gar1, gar2, gar3;
+        if (!swap_ab) {
+            gar0 = vhaddq_u16(vextq_u16(vdupq_n_u16(vgetq_lane_u16(gr0, 0)), gr0, 7), gr0);
+            gar1 = vhaddq_u16(vextq_u16(gr0, gr1, 7), gr1);
+            gar2 = vhaddq_u16(vextq_u16(gr1, gr2, 7), gr2);
+            gar3 = vhaddq_u16(vextq_u16(gr2, gr3, 7), gr3);
+        } else {
+            gar0 = vhaddq_u16(gr0, vextq_u16(gr0, gr1, 1));
+            gar1 = vhaddq_u16(gr1, vextq_u16(gr1, gr2, 1));
+            gar2 = vhaddq_u16(gr2, vextq_u16(gr2, gr3, 1));
+            gar3 = vhaddq_u16(gr3, vextq_u16(gr3, vdupq_n_u16(vgetq_lane_u16(gr3, 7)), 1));
+        }
+        dc0 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a0), vreinterpretq_s16_u16(gar0)), v_2047), v_m2048);
+        dc1 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a1), vreinterpretq_s16_u16(gar1)), v_2047), v_m2048);
+        dc2 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a2), vreinterpretq_s16_u16(gar2)), v_2047), v_m2048);
+        dc3 = vmaxq_s16(vminq_s16(vsubq_s16(vreinterpretq_s16_u16(a3), vreinterpretq_s16_u16(gar3)), v_2047), v_m2048);
+        const int16x8_t cthr2 = vdupq_n_s16(deep_sh ? 150 : 84);
+        auto core8b = [&](int16x8_t prev, int16x8_t cur, int16x8_t nxt) -> int16x8_t {
+            int16x8_t L = vextq_s16(prev, cur, 7), R = vextq_s16(cur, nxt, 1);
+            uint16x8_t ok = vandq_u16(vcleq_s16(vabdq_s16(cur, L), cthr2), vcleq_s16(vabdq_s16(cur, R), cthr2));
+            return vbslq_s16(ok, vrhaddq_s16(cur, vrhaddq_s16(L, R)), cur);
+        };
+        int16x8_t c0b = core8b(vdupq_n_s16(vgetq_lane_s16(dc0, 0)), dc0, dc1);
+        int16x8_t c1b = core8b(dc0, dc1, dc2);
+        int16x8_t c2b = core8b(dc1, dc2, dc3);
+        int16x8_t c3b = core8b(dc2, dc3, vdupq_n_s16(vgetq_lane_s16(dc3, 7)));
+        dc0 = c0b; dc1 = c1b; dc2 = c2b; dc3 = c3b;
+        cm0 = vminvq_s16(vminq_s16(dc0, dc1)); cx0 = vmaxvq_s16(vmaxq_s16(dc0, dc1));
+        cm1 = vminvq_s16(vminq_s16(dc2, dc3)); cx1 = vmaxvq_s16(vmaxq_s16(dc2, dc3));
+        tot_span = (uint32_t)(sraw_max_i16(cx0, cx1) - sraw_min_i16(cm0, cm1));
+        max_sub  = (uint32_t)sraw_max_i16((int16_t)(cx0 - cm0), (int16_t)(cx1 - cm1));
+    }
+
+    uint32_t c_mode = 0U;
+    if (tot_span <= cg_flat) {
+        c_mode = 0U;
+        int32_t sum_dc = vaddlvq_s16(dc0) + vaddlvq_s16(dc1) + vaddlvq_s16(dc2) + vaddlvq_s16(dc3);
+        int16_t mean_dc = (int16_t)((sum_dc >= 0) ? ((sum_dc + 16) >> 5) : ((sum_dc - 16) >> 5));
+        *(sraw_u16_ua *)(out + pos) = (uint16_t)mean_dc;
+        pos += 2U;
+    } else if (max_sub <= cg_ramp) {
+        c_mode = 1U;
+        int32_t sL = vaddlvq_s16(dc0) + vaddlvq_s16(dc1);
+        int32_t sR = vaddlvq_s16(dc2) + vaddlvq_s16(dc3);
+        int32_t mL = sraw_clamp_i32((sL >= 0) ? ((sL + 8) >> 4) : ((sL - 8) >> 4), -2048, 2047);
+        int32_t mR = sraw_clamp_i32((sR >= 0) ? ((sR + 8) >> 4) : ((sR - 8) >> 4), -2048, 2047);
+        rdc7_write_u24_le(out + pos, ((uint32_t)mL & 0xFFFU) | (((uint32_t)mR & 0xFFFU) << 12));
+        pos += 3U;
+    } else if (tot_span <= cg_1bit) {
+        c_mode = 2U;
+        int16_t cm = sraw_min_i16(cm0, cm1);
+        uint32_t csi = g_f5.c1_step_idx[tot_span < 4096U ? tot_span : 4095U];
+        *(sraw_u16_ua *)(out + pos) = (uint16_t)(((uint16_t)cm & 0xFFFU) | (csi << 12));
+        int16x8_t thr = vdupq_n_s16((int16_t)(cm + (kRdc7CStep1Tbl[csi] >> 1)));
+        uint8x16_t q01 = vcombine_u8(vmovn_u16(vcgtq_s16(dc0, thr)), vmovn_u16(vcgtq_s16(dc1, thr)));
+        uint8x16_t q23 = vcombine_u8(vmovn_u16(vcgtq_s16(dc2, thr)), vmovn_u16(vcgtq_s16(dc3, thr)));
+        *(sraw_u32_ua *)(out + pos + 2U) = rdc7_pack32x1(q01, q23);
+        pos += 6U;
+    } else {
+        c_mode = 3U;
+        uint32_t sp0 = (uint32_t)(cx0 - cm0), sp1 = (uint32_t)(cx1 - cm1);
+        uint32_t csi0 = g_f5.c_step_idx[sp0 < 4096U ? sp0 : 4095U];
+        uint32_t csi1 = g_f5.c_step_idx[sp1 < 4096U ? sp1 : 4095U];
+        *(sraw_u32_ua *)(out + pos) = ((uint32_t)(((uint16_t)cm0 & 0xFFFU) | (csi0 << 12))) |
+                                      ((uint32_t)(((uint16_t)cm1 & 0xFFFU) | (csi1 << 12)) << 16);
+        const uint16x8_t v_8191 = vdupq_n_u16(8191U);
+        auto quant_c16 = [&](int16x8_t d0, int16x8_t d1, int16_t cm, uint32_t csi) -> uint32_t {
+            int16x8_t  v_cm = vdupq_n_s16(cm);
+            uint16x8_t v_ch = vdupq_n_u16(g_f5.c_half[csi]);
+            int16_t    r13  = g_f5.c_recip13[csi];
+            int16x8_t  x0   = vreinterpretq_s16_u16(vshlq_n_u16(vminq_u16(vaddq_u16(vreinterpretq_u16_s16(vsubq_s16(d0, v_cm)), v_ch), v_8191), 2));
+            int16x8_t  x1   = vreinterpretq_s16_u16(vshlq_n_u16(vminq_u16(vaddq_u16(vreinterpretq_u16_s16(vsubq_s16(d1, v_cm)), v_ch), v_8191), 2));
+            uint8x8_t  q0   = vmovn_u16(vminq_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(x0, r13)), v_3));
+            uint8x8_t  q1   = vmovn_u16(vminq_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(x1, r13)), v_3));
+            uint32_t   lo   = swar_pack8x2(vget_lane_u64(vreinterpret_u64_u8(q0), 0));
+            uint32_t   hi   = swar_pack8x2(vget_lane_u64(vreinterpret_u64_u8(q1), 0));
+            return lo | (hi << 16);
+        };
+        *(sraw_u32_ua *)(out + pos + 4U) = quant_c16(dc0, dc1, cm0, csi0);
+        *(sraw_u32_ua *)(out + pos + 8U) = quant_c16(dc2, dc3, cm1, csi1);
+        pos += 12U;
+    }
+
+    out[0] = (uint8_t)((b_mode & 7U) | (((b_sub_sh >> 1) & 1U) << 3) | ((c_mode & 3U) << 4));
+    return pos;
+}
+
+__attribute__((always_inline))
+static inline uint32_t encode_rdc7_fast_half_neon(
+    uint64_t w0,
+    uint8x16_t xa0, uint8x16_t xb0, uint8x16_t xa1, uint8x16_t xb1,
+    uint8x16_t v_vb_hi,
+    uint8x16_t v_a0_idx, uint8x16_t v_a1_idx, int8x16_t v_a_sh, uint8x16_t v_a_mid,
+    uint8x16_t v_bm, uint8x16_t v_one,
+    int swap_ab,
+    uint8_t *out)
+{
+    uint32_t b_step = (uint32_t)((w0 >> 59) & 0xFU);
+    uint32_t b_b14  = (uint32_t)((w0 >> 45) & 0x3FFFU);
+    uint32_t b_imin = (uint32_t)((w0 >> 40) & 31U);
+    uint16_t b_sc   = (uint16_t)((2U + (b_step & 1U)) << (b_step >> 1));
+
+    uint32_t a_step = (uint32_t)((w0 >> 28) & 0xFU);
+    uint32_t a_b14  = (uint32_t)((w0 >> 14) & 0x3FFFU);
+    uint32_t a_imin = (uint32_t)((w0 >> 9)  & 31U);
+    uint16_t a_sc   = (uint16_t)((2U + (a_step & 1U)) << (a_step >> 1));
+
+    uint8x16x2_t ba1 = { { xb1, xa1 } };
+    uint8x16_t vb0 = vextq_u8(xb0, xb1, 3);
+    uint8x16_t vb1 = vqtbl2q_u8(ba1, v_vb_hi);
+    uint8x16_t b01 = vextq_u8(xa0, xa1, 2);
+
+    uint32_t max_vb    = vmaxvq_u8(vmaxq_u8(vb0, vb1));
+    uint32_t b_span_x2 = max_vb * (uint32_t)b_sc;
+    uint32_t b_sub_sh  = (max_vb < 32U) ? 3U : ((max_vb < 64U) ? 2U : ((max_vb < 128U) ? 1U : 0U));
+
+    int deep_sh = ((((b_b14 << 1) + b_span_x2) < 6800U) ? 1 : 0);
+
+    if (__builtin_expect(b_span_x2 <= (deep_sh ? 6200U : 4200U) && a_step <= (deep_sh ? 10U : 9U) && a_step <= b_step + 4U, 1)) {
+        uint8x16_t fa0 = vorrq_u8(vshrq_n_u8(vshlq_u8(vqtbl1q_u8(b01, v_a0_idx), v_a_sh), 1), v_a_mid);
+        uint8x16_t fa1 = vorrq_u8(vshrq_n_u8(vshlq_u8(vqtbl1q_u8(xa1, v_a1_idx), v_a_sh), 1), v_a_mid);
+        fa1 = vsetq_lane_u8(0U, fa1, 15);
+
+        uint32_t sa0 = vaddvq_u16(vpaddlq_u8(fa0)), sa1 = vaddvq_u16(vpaddlq_u8(fa1));
+        uint32_t sb0 = vaddvq_u16(vpaddlq_u8(vb0)), sb1 = vaddvq_u16(vpaddlq_u8(vb1));
+        int32_t lr_dc_x16 = ((int32_t)sa0 - (int32_t)sa1) * (int32_t)a_sc -
+                            ((int32_t)sb0 - (int32_t)sb1) * (int32_t)b_sc;
+        int32_t lim_lr = (b_span_x2 > (deep_sh ? 3100U : 2100U)) ? (deep_sh ? 12000 : 6400) : (deep_sh ? 16000 : 8800);
+        if (__builtin_expect(sraw_abs32(lr_dc_x16) <= lim_lr, 1)) {
+            uint32_t sum_a  = sa0 + sa1;
+            uint32_t sum_vb = sb0 + sb1;
+            uint32_t b_mean_b14 = sraw_min_u32(16383U, b_b14 + ((((sum_vb + 16U) >> 5) * b_sc + 1U) >> 1));
+            int32_t am_b12 = (int32_t)sraw_min_u32(4095U, (((a_b14 << 1) + (((sum_a + 16U) >> 5) * a_sc)) + 4U) >> 3);
+            int is_b0 = (b_span_x2 <= (deep_sh ? 600U : 260U)) ? 1 : 0;
+            int32_t gm_b12 = is_b0
+                ? (int32_t)sraw_min_u32(4095U, (b_mean_b14 + 2U) >> 2)
+                : (int32_t)sraw_min_u32(4095U, (((b_b14 << 1) + (((sum_vb + 16U) >> 5) * b_sc)) + 4U) >> 3);
+            uint16_t mean_dc_u16 = (uint16_t)(int16_t)sraw_clamp_i32(am_b12 - gm_b12, -2048, 2047);
+
+            uint32_t bh = (b_imin & 31U) | ((b_b14 & 0x3FFFU) << 5) | ((b_step & 0xFU) << 19) | ((b_sub_sh & 1U) << 23);
+            if (__builtin_expect(b_span_x2 > (deep_sh ? 3100U : 2100U), 0)) {
+                uint8_t mb2 = (uint8_t)(2U | (((b_sub_sh >> 1) & 1U) << 3));
+                int8x16_t vsh2 = vdupq_n_s8((int8_t)b_sub_sh);
+                out[0] = mb2;
+                rdc7_write_u24_le(out + 1U, bh);
+                *(sraw_u64_ua *)(out + 4U)  = rdc7_pack32x2(vshrq_n_u8(vshlq_u8(vb0, vsh2), 6), vshrq_n_u8(vshlq_u8(vb1, vsh2), 6));
+                *(sraw_u16_ua *)(out + 12U) = mean_dc_u16;
+                return 14U;
+            }
+
+            int8x16_t vsh_b = vdupq_n_s8((int8_t)b_sub_sh);
+            uint8x16_t sh_vb0 = vshrq_n_u8(vshlq_u8(vb0, vsh_b), 7);
+            uint8x16_t sh_vb1 = vshrq_n_u8(vshlq_u8(vb1, vsh_b), 7);
+            uint32_t pk1 = rdc7_pack32x1_v(sh_vb0, sh_vb1, v_bm, v_one);
+            uint8_t  mb1 = (uint8_t)(1U | (((b_sub_sh >> 1) & 1U) << 3));
+
+            uint64_t w_lo_b0 = ((uint64_t)b_mean_b14 << 8) | ((uint64_t)mean_dc_u16 << 24);
+            uint64_t w_lo_b1 = (uint64_t)mb1 | ((uint64_t)bh << 8) | ((uint64_t)pk1 << 32);
+            *(sraw_u64_ua *)(out + 0U) = is_b0 ? w_lo_b0 : w_lo_b1;
+            *(sraw_u16_ua *)(out + 8U) = mean_dc_u16;
+            return is_b0 ? 5U : 10U;
+        }
+    }
+
+    return encode_rdc7_slow_half_neon(b_step, b_b14, b_imin, b_sc, a_step, a_b14, a_imin, a_sc,
+                                      vb0, vb1, b01, xa1, swap_ab, deep_sh, b_sub_sh, b_span_x2, out);
+}
+
+__attribute__((noinline))
+static uint32_t fast_transcode_rdc7_row_neon(const uint8_t *src_row, uint8_t *dst_row, uint32_t cols_tile) {
+    static const uint8_t kVbHiIdx[16] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 28, 29, 255 };
+    static const uint8_t kA0Idx[16]   = { 0, 1, 2, 3, 4, 5, 6, 7,   7,  8,  9, 10, 11, 12, 13, 14 };
+    static const uint8_t kA1Idx[16]   = { 0, 1, 2, 3, 4, 5, 6, 7,   7,  8,  9, 10, 11, 14, 15, 255 };
+    static const int8_t  kAShift[16]  = { 7, 6, 5, 4, 3, 2, 1, 0,   7,  6,  5,  4,  3,  2,  1,  0 };
+    static const uint8_t kAMid[16]    = { 32,16,8, 4, 2, 1, 0, 0,  32, 16,  8,  4,  2,  1,  0,  0 };
+    static const uint8_t kBM[16]      = { 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128 };
+    const uint8x16_t v_vb_hi   = vld1q_u8(kVbHiIdx);
+    const uint8x16_t v_a0_idx  = vld1q_u8(kA0Idx);
+    const uint8x16_t v_a1_idx  = vld1q_u8(kA1Idx);
+    const int8x16_t  v_a_sh    = vld1q_s8(kAShift);
+    const uint8x16_t v_a_mid   = vld1q_u8(kAMid);
+    const uint8x16_t v_bm      = vld1q_u8(kBM);
+    const uint8x16_t v_one     = vdupq_n_u8(1);
+
+    uint32_t pos = 0U;
+    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+        const uint8_t *tile = src_row + (uint64_t)ct * 128ULL;
+        uint32x4_t t0 = vld1q_u32((const uint32_t *)(tile + 0));
+        uint32x4_t t1 = vld1q_u32((const uint32_t *)(tile + 16));
+        uint32x4_t t2 = vld1q_u32((const uint32_t *)(tile + 32));
+        uint32x4_t t3 = vld1q_u32((const uint32_t *)(tile + 48));
+        uint32x4_t t4 = vld1q_u32((const uint32_t *)(tile + 64));
+        uint32x4_t t5 = vld1q_u32((const uint32_t *)(tile + 80));
+        uint32x4_t t6 = vld1q_u32((const uint32_t *)(tile + 96));
+        uint32x4_t t7 = vld1q_u32((const uint32_t *)(tile + 112));
+
+        uint64_t w_ev = vgetq_lane_u64(vreinterpretq_u64_u32(t0), 0);
+        uint64_t w_od = vgetq_lane_u64(vreinterpretq_u64_u32(t0), 1);
+
+        uint64x2_t ev01 = vuzp1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t1));
+        uint64x2_t od01 = vuzp2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t1));
+        uint64x2_t ev23 = vuzp1q_u64(vreinterpretq_u64_u32(t2), vreinterpretq_u64_u32(t3));
+        uint64x2_t od23 = vuzp2q_u64(vreinterpretq_u64_u32(t2), vreinterpretq_u64_u32(t3));
+        uint64x2_t ev45 = vuzp1q_u64(vreinterpretq_u64_u32(t4), vreinterpretq_u64_u32(t5));
+        uint64x2_t od45 = vuzp2q_u64(vreinterpretq_u64_u32(t4), vreinterpretq_u64_u32(t5));
+        uint64x2_t ev67 = vuzp1q_u64(vreinterpretq_u64_u32(t6), vreinterpretq_u64_u32(t7));
+        uint64x2_t od67 = vuzp2q_u64(vreinterpretq_u64_u32(t6), vreinterpretq_u64_u32(t7));
+
+        uint8x16_t ea0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(ev01), vreinterpretq_u32_u64(ev23))));
+        uint8x16_t eb0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(ev01), vreinterpretq_u32_u64(ev23))));
+        uint8x16_t oa0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(od01), vreinterpretq_u32_u64(od23))));
+        uint8x16_t ob0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(od01), vreinterpretq_u32_u64(od23))));
+        uint8x16_t ea1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(ev45), vreinterpretq_u32_u64(ev67))));
+        uint8x16_t eb1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(ev45), vreinterpretq_u32_u64(ev67))));
+        uint8x16_t oa1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(od45), vreinterpretq_u32_u64(od67))));
+        uint8x16_t ob1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(od45), vreinterpretq_u32_u64(od67))));
+
+        pos += encode_rdc7_fast_half_neon(w_ev, ea0, eb0, ea1, eb1, v_vb_hi, v_a0_idx, v_a1_idx, v_a_sh, v_a_mid, v_bm, v_one, 0, dst_row + pos);
+        pos += encode_rdc7_fast_half_neon(w_od, oa0, ob0, oa1, ob1, v_vb_hi, v_a0_idx, v_a1_idx, v_a_sh, v_a_mid, v_bm, v_one, 1, dst_row + pos);
+    }
+    while (pos & 3U) dst_row[pos++] = 0U;
+    return pos;
+}
+
 static void transcode_rdc6_strip_to_ring_neon(
     RecSession *ctx,
     uint32_t cols_tile,
@@ -2279,6 +2795,18 @@ static void transcode_rdc6_strip_to_ring_neon(
     uint32_t rh_end)
 {
     if (rh_begin >= rh_end) return;
+    if (ctx->raw_fmt == 7U) {
+        const uint32_t src_row_bytes = cols_tile * 128U;
+        const uint8_t *base_va       = ctx->lt_src_rdc6;
+        uint8_t       *out_base      = ctx->lt_row_buf;
+        const uint32_t row_stride    = ctx->lt_row_stride;
+        for (uint32_t rh = rh_begin; rh < rh_end; ++rh) {
+            const uint8_t *src_row = base_va + (uint64_t)rh * src_row_bytes;
+            uint8_t       *dst_row = out_base + (uint64_t)rh * row_stride;
+            ctx->lt_row_lens[rh] = fast_transcode_rdc7_row_neon(src_row, dst_row, cols_tile);
+        }
+        return;
+    }
     alignas(16) uint8_t row_wrap[8192];
     const int use_rdc5 = (ctx->raw_fmt == 5U) ? 1 : 0;
     const uint32_t src_row_bytes = cols_tile * 128U;
@@ -2848,12 +3376,13 @@ static void *sraw_session_thread(void *) {
     }
     g_active_drive = drive;
 
-    // Select codec format: 1 = SRAW LT (RDC5 v2, 64 B/tile), 2 = SRAW HQ (RDC6, 128 B/tile), 3 = Auto (CFexpress->HQ, SD->LT)
+    // Select codec format: 1 = SRAW LT (RDC7 v3, VBR ~28 B/tile), 2 = SRAW HQ (RDC6, 128 B/tile), 3 = Auto (CFexpress->HQ, SD->LT)
     uint32_t want_raw_fmt = 6U;
-    if (mode_snap == 1U) want_raw_fmt = 5U;
+    if (mode_snap == 1U) want_raw_fmt = 7U;
     else if (mode_snap == 2U) want_raw_fmt = 6U;
-    else want_raw_fmt = is_sd ? 5U : 6U;
-    if (g_force_raw_fmt_override == 4U || g_force_raw_fmt_override == 5U || g_force_raw_fmt_override == 6U) {
+    else want_raw_fmt = is_sd ? 7U : 6U;
+    if (g_force_raw_fmt_override == 4U || g_force_raw_fmt_override == 5U ||
+        g_force_raw_fmt_override == 6U || g_force_raw_fmt_override == 7U) {
         want_raw_fmt = g_force_raw_fmt_override;
     }
     g_active_raw_fmt = want_raw_fmt;
@@ -2890,12 +3419,17 @@ static void *sraw_session_thread(void *) {
         return 0;
     }
 
-    uint32_t lt_tile_bytes  = (want_raw_fmt == 5U) ? 64U : 60U;
-    uint32_t lt_frame_bytes = (rinfo.width / 64U) * (rinfo.height / 2U) * lt_tile_bytes;
-    if (is_lt_raw_fmt(want_raw_fmt) && (lt_frame_bytes == 0U || (rinfo.width / 64U) > 128U)) {
+    uint32_t cols_tile_init = rinfo.width / 64U;
+    uint32_t rows_half_init = rinfo.height / 2U;
+    uint32_t lt_tile_bytes  = (want_raw_fmt == 7U) ? 30U : ((want_raw_fmt == 5U) ? 64U : 60U);
+    uint32_t lt_frame_bytes = cols_tile_init * rows_half_init * lt_tile_bytes;
+    if (is_lt_raw_fmt(want_raw_fmt) &&
+        (lt_frame_bytes == 0U || cols_tile_init > 128U || (want_raw_fmt == 7U && rows_half_init > 1536U))) {
         want_raw_fmt = 6U;
         g_active_raw_fmt = 6U;
     }
+
+    int dual_ap_dmm = (dmm_sz >= (kDmmSlot1Offset + kDmmSlotCap));
 
     // Allocate RecSession + 68/56/44 MiB ring + 1 MiB index (+ 8 MiB audio ring ONLY in standalone mode!)
     long sess_mr = g_host.sc6(222, 0, (long)((sizeof(RecSession) + 4095ULL) & ~4095ULL), 3, 0x22 /* MAP_PRIVATE|MAP_ANON */, -1, 0);
@@ -2922,10 +3456,28 @@ static void *sraw_session_thread(void *) {
     ctx->active_h         = rinfo.active_h;
     ctx->rdc6_frame_bytes = rinfo.frame_bytes;
     ctx->frame_bytes      = is_lt_raw_fmt(want_raw_fmt) ? lt_frame_bytes : rinfo.frame_bytes;
+    ctx->max_frame_bytes  = ctx->frame_bytes;
     ctx->fps_num          = 25U;
     ctx->fps_den          = 1U;
+    ctx->have_hw_fps      = query_live_camera_fps(&ctx->fps_num, &ctx->fps_den, &ctx->is_sq_mode);
     g_active_w            = rinfo.active_w;
     g_active_h            = rinfo.active_h;
+
+    long lt_row_mr = -1;
+    if (ctx->raw_fmt == 7U) {
+        uint32_t rdc7_hdr_bytes = (16U + (rows_half_init + 1U) * 4U + 15U) & ~15U;
+        ctx->lt_row_stride      = ((cols_tile_init * 68U) + 63U) & ~63U;
+        ctx->lt_row_buf_bytes   = ((uint64_t)rows_half_init * (uint64_t)ctx->lt_row_stride + 4095ULL) & ~4095ULL;
+        ctx->max_frame_bytes    = rdc7_hdr_bytes + rows_half_init * ctx->lt_row_stride + 16U;
+        if (!dual_ap_dmm && (uint64_t)kDmmLtOutOffset + ctx->lt_row_buf_bytes <= (uint64_t)dmm_sz) {
+            ctx->lt_row_buf = dmm_va + kDmmLtOutOffset;
+        } else {
+            lt_row_mr = g_host.sc6(222, 0, (long)ctx->lt_row_buf_bytes, 3, 0x22, -1, 0);
+            if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) {
+                ctx->lt_row_buf = (uint8_t *)lt_row_mr;
+            }
+        }
+    }
 
     // OOM-safe RAM sizing for A7S III MP Linux (MemFree ~78 MiB, MemAvailable ~114 MiB):
     // In simultaneous MP4+SRAW mode, libmpr.so records 48 kHz LPCM stereo audio directly into companion Cxxxx.MP4,
@@ -2948,8 +3500,10 @@ static void *sraw_session_thread(void *) {
     long aud_mr  = sim_mp4 ? -1 : g_host.sc6(222, 0, (long)aud_cap, 3, 0x22, -1, 0);
 
     if (ring_mr <= 0 || (uint64_t)ring_mr >= 0xfffffffffffff000ULL ||
-        idx_mr <= 0 || (uint64_t)idx_mr >= 0xfffffffffffff000ULL) {
+        idx_mr <= 0 || (uint64_t)idx_mr >= 0xfffffffffffff000ULL ||
+        (ctx->raw_fmt == 7U && !ctx->lt_row_buf)) {
         log_rec_err("OUT_OF_RAM", -12, ring_sz);
+        if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) g_host.sc4(215, lt_row_mr, (long)ctx->lt_row_buf_bytes, 0, 0);
         if (ring_mr > 0 && (uint64_t)ring_mr < 0xfffffffffffff000ULL) g_host.sc4(215, ring_mr, (long)ring_sz, 0, 0);
         if (idx_mr > 0 && (uint64_t)idx_mr < 0xfffffffffffff000ULL) g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
         if (aidx_mr > 0 && (uint64_t)aidx_mr < 0xfffffffffffff000ULL) g_host.sc4(215, aidx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
@@ -2979,6 +3533,7 @@ static void *sraw_session_thread(void *) {
     // Pre-fault anonymous ring/index/audio pages during ARMING so VSYNC capture experiences 0 minor page-fault stalls!
     prefault_anon_pages(ctx->ring_mem, ctx->ring_bytes);
     prefault_anon_pages(ctx->idx_entries, (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes);
+    if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) prefault_anon_pages(ctx->lt_row_buf, ctx->lt_row_buf_bytes);
     if (ctx->aud_idx_entries) prefault_anon_pages(ctx->aud_idx_entries, (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes);
     if (ctx->aud_buf) prefault_anon_pages(ctx->aud_buf, ctx->aud_cap);
 
@@ -3011,6 +3566,7 @@ static void *sraw_session_thread(void *) {
 
     if (g_stop_requested || (sim_mp4 && g_mpr_mp4_active == 0U)) {
         log_rec_err("MP4_STOPPED_EARLY", 0, (uint64_t)g_stop_requested);
+        if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) g_host.sc4(215, lt_row_mr, (long)ctx->lt_row_buf_bytes, 0, 0);
         if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
         if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
         g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
@@ -3037,6 +3593,7 @@ static void *sraw_session_thread(void *) {
     }
     if (pcp_rc != 0) {
         log_rec_err("CLIP_DIR", pcp_rc, (uint64_t)(uint8_t)drive);
+        if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) g_host.sc4(215, lt_row_mr, (long)ctx->lt_row_buf_bytes, 0, 0);
         if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
         if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
         g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
@@ -3068,6 +3625,7 @@ static void *sraw_session_thread(void *) {
         log_rec_err("FSYS_OPEN", opn_rc, ring_sz >> 20, ctx->sraw_path);
         if (ctx->pg_entered && g_fsys.pg_exit) g_fsys.pg_exit(drive);
         if (ctx->mrec_entered && g_fsys.exit_movie_rec) g_fsys.exit_movie_rec(drive);
+        if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) g_host.sc4(215, lt_row_mr, (long)ctx->lt_row_buf_bytes, 0, 0);
         if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
         if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
         g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
@@ -3084,15 +3642,16 @@ static void *sraw_session_thread(void *) {
     }
 
     // Push initial 4096-byte placeholder SRAW v3 header at stream offset 0
+    uint32_t init_vfc_us = (ctx->fps_num > 0U) ? (uint32_t)((1000000ULL * ctx->fps_den) / ctx->fps_num) : 40000U;
     LiveCamMeta live_meta = query_live_camera_meta(ctx->fps_num, ctx->fps_den);
     build_sraw_v3_header(ctx->hdr4k, ctx->mode_key, ctx->raw_fmt, ctx->width, ctx->height, ctx->active_w, ctx->active_h,
-                         ctx->frame_bytes, 0ULL, ctx->fps_num, ctx->fps_den, 40000U,
+                         ctx->frame_bytes, 0ULL, ctx->fps_num, ctx->fps_den, init_vfc_us,
                          ctx->start_tc_bcd, ctx->bext_time_ref, 0, ctx->slot_1based, ctx->is_sd,
                          ctx->clip_name, ctx->wav_name, ctx->datetime_str, 0ULL, ctx->clip_uid, 0U,
                          0ULL, 0ULL, 0U, &live_meta);
     ring_append(ctx, ctx->hdr4k, kSrawHdrBytes);
 
-    // Spawn 4 MiB card writer thread, 48 kHz ADT audio thread, and (for SRAW LT) 2 NEON helper threads
+    // Spawn 4 MiB card writer thread, 48 kHz ADT audio thread, and (for SRAW LT) 3 NEON helper threads
     g_writer_finished = 0;
     uint64_t writer_tid = 0, audio_tid = 0;
     int have_audio_thread = 0;
@@ -3105,7 +3664,6 @@ static void *sraw_session_thread(void *) {
 
     // Dual-slot zero-tear VSYNC capture setup
     int dual_slot = (rinfo.dma_slot1 != 0ULL && rinfo.dma_slot1 != rinfo.dma_slot0);
-    int dual_ap_dmm = (dmm_sz >= (kDmmSlot1Offset + kDmmSlotCap));
     int direct_dma = rinfo.use_direct_pcidma;
     uint64_t slot_dma[2] = { rinfo.dma_slot0, dual_slot ? rinfo.dma_slot1 : rinfo.dma_slot0 };
     uint64_t prev_head[2] = { 0ULL, 0ULL };
@@ -3149,6 +3707,10 @@ static void *sraw_session_thread(void *) {
     uint64_t last_hud_ns = g_rec_start_ns;
     int dmm_buf_toggle = 0;
     uint32_t lt_seq = 0U;
+    uint64_t target_period_ns = (ctx->have_hw_fps && !ctx->is_sq_mode && ctx->fps_num > 0U)
+                                    ? ((1000000000ULL * (uint64_t)ctx->fps_den) / (uint64_t)ctx->fps_num)
+                                    : 0ULL;
+    uint64_t next_target_ns = 0ULL;
 
     while (!g_stop_requested && ctx->writer_err == 0) {
         // Stop automatically if user leaves Movie mode (cur_sys != 3) or libmpr.so closes MP4
@@ -3184,6 +3746,13 @@ static void *sraw_session_thread(void *) {
             continue;
         }
 
+        // Phase-locked VSYNC cadence gate: decimates 50/59.94 Hz live-view VSYNCs down to exact Base Recording FPS
+        uint64_t trig_ns = now_ns();
+        if (target_period_ns >= 15000000ULL && next_target_ns != 0ULL &&
+            trig_ns + (target_period_ns * 3ULL) / 10ULL < next_target_ns) {
+            continue;
+        }
+
         // CP just started writing slot[triggered] -> read_slot = (1 - triggered) just completed!
         int read_slot = dual_slot ? (1 - triggered) : 0;
         uint64_t pre_read_hash = prev_head[read_slot];
@@ -3200,11 +3769,19 @@ static void *sraw_session_thread(void *) {
             }
         }
 
+        if (target_period_ns >= 15000000ULL) {
+            if (next_target_ns == 0ULL || trig_ns > next_target_ns + target_period_ns * 2ULL) {
+                next_target_ns = trig_ns + target_period_ns;
+            } else {
+                next_target_ns += target_period_ns;
+            }
+        }
+
         // Stream any newly arrived 48 kHz stereo PCM audio into the sequential .SRAW ring before checking video space
         flush_pending_audio_to_sraw_ring(ctx);
 
         // Check ring buffer space before full-frame DMA (+ 32 B hardware-timed ImuSample32 slot)
-        uint64_t rec_bytes = (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->frame_bytes + 32ULL;
+        uint64_t rec_bytes = (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->max_frame_bytes + 32ULL;
         uint64_t used_ring = ctx->write_pos - ctx->disk_pos;
         if (used_ring + rec_bytes + (8ULL * 1024ULL * 1024ULL) > ctx->ring_bytes) {
             ++g_ring_drops;
@@ -3223,9 +3800,10 @@ static void *sraw_session_thread(void *) {
         uint64_t f_ts_ns = now_ns();
         uint64_t frame_file_off = ctx->write_pos;
         uint64_t post_hash = 0ULL;
+        uint32_t cur_frame_bytes = ctx->frame_bytes;
 
         if (is_lt_raw_fmt(ctx->raw_fmt)) {
-            // Single-shot full-frame contiguous PCIe DMA (~11 ms, zero tear) + 4-core LDP Q burst NEON encode (~20 ms)
+            // Single-shot full-frame contiguous PCIe DMA (~11 ms, zero tear) + 4-core LDP Q burst NEON encode (~16-20 ms)
             uint64_t td0 = now_ns();
             if (fast_cp_read(dma_fd, direct_dma, slot_dma[read_slot], dst_pa, ctx->rdc6_frame_bytes) != 0) {
                 continue;
@@ -3261,6 +3839,32 @@ static void *sraw_session_thread(void *) {
                 else __asm__ volatile("yield" ::: "memory");
             }
 
+            uint32_t rdc7_hdr_bytes = 0U;
+            uint32_t rdc7_unpadded_bytes = 0U;
+            if (ctx->raw_fmt == 7U) {
+                const uint32_t rows_h = ctx->lt_rows_half;
+                rdc7_hdr_bytes = (16U + (rows_h + 1U) * 4U + 15U) & ~15U;
+                sraw_zero(ctx->rdc7_hdr_buf, rdc7_hdr_bytes);
+                ctx->rdc7_hdr_buf[0] = 'R';
+                ctx->rdc7_hdr_buf[1] = 'D';
+                ctx->rdc7_hdr_buf[2] = 'C';
+                ctx->rdc7_hdr_buf[3] = '7';
+                ctx->rdc7_hdr_buf[4] = 1U;
+                ctx->rdc7_hdr_buf[5] = 0U;
+                put_u16_le(ctx->rdc7_hdr_buf + 6,  (uint16_t)rows_h);
+                put_u16_le(ctx->rdc7_hdr_buf + 8,  (uint16_t)ctx->lt_cols_tile);
+                put_u16_le(ctx->rdc7_hdr_buf + 10, 0U);
+                uint32_t cur_off = rdc7_hdr_bytes;
+                for (uint32_t rh = 0U; rh < rows_h; ++rh) {
+                    put_u32_le(ctx->rdc7_hdr_buf + 16U + rh * 4U, cur_off);
+                    cur_off += ctx->lt_row_lens[rh];
+                }
+                put_u32_le(ctx->rdc7_hdr_buf + 16U + rows_h * 4U, cur_off);
+                rdc7_unpadded_bytes = cur_off;
+                cur_frame_bytes     = (cur_off + 15U) & ~15U;
+                put_u32_le(ctx->rdc7_hdr_buf + 12, cur_frame_bytes);
+            }
+
             if (ctx->idx_count == 0U) ctx->first_video_ns = f_ts_ns;
             ctx->last_video_ns = f_ts_ns;
 
@@ -3268,7 +3872,7 @@ static void *sraw_session_thread(void *) {
             sraw_zero(fhdr, sizeof(fhdr));
             put_u32_le(fhdr + 0,  kSrawFrameMagic);
             put_u32_le(fhdr + 4,  ctx->idx_count);
-            put_u32_le(fhdr + 8,  ctx->frame_bytes);
+            put_u32_le(fhdr + 8,  cur_frame_bytes);
             put_u16_le(fhdr + 12, 32U); // 32 B hardware-timed IMU/motion telemetry slot
             fhdr[14] = 1U;
             fhdr[15] = 1U;
@@ -3287,10 +3891,36 @@ static void *sraw_session_thread(void *) {
             imu_pkt.timestamp_ns = f_ts_ns;
             imu_pkt.ay = -9.80665f; // Upright camera gravity reference (m/s^2)
 
-            ring_write_at(ctx, frame_file_off, fhdr, kSrawFrameHdrBytes);
-            ring_write_at(ctx, frame_file_off + (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->frame_bytes, &imu_pkt, 32ULL);
-            __sync_synchronize();
-            ctx->write_pos = frame_file_off + (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->frame_bytes + 32ULL;
+            if (ctx->raw_fmt == 7U) {
+                uint64_t wcur = frame_file_off;
+                ring_write_at(ctx, wcur, fhdr, kSrawFrameHdrBytes);
+                wcur += kSrawFrameHdrBytes;
+                ring_write_at(ctx, wcur, ctx->rdc7_hdr_buf, rdc7_hdr_bytes);
+                wcur += rdc7_hdr_bytes;
+                for (uint32_t rh = 0U; rh < ctx->lt_rows_half; ++rh) {
+                    uint32_t rlen = ctx->lt_row_lens[rh];
+                    if (rlen > 0U) {
+                        ring_write_at(ctx, wcur, ctx->lt_row_buf + (uint64_t)rh * ctx->lt_row_stride, rlen);
+                        wcur += rlen;
+                    }
+                }
+                if (cur_frame_bytes > rdc7_unpadded_bytes) {
+                    uint8_t zpad[16];
+                    sraw_zero(zpad, sizeof(zpad));
+                    uint32_t plen = cur_frame_bytes - rdc7_unpadded_bytes;
+                    ring_write_at(ctx, wcur, zpad, plen);
+                    wcur += plen;
+                }
+                ring_write_at(ctx, wcur, &imu_pkt, 32ULL);
+                wcur += 32ULL;
+                __sync_synchronize();
+                ctx->write_pos = wcur;
+            } else {
+                ring_write_at(ctx, frame_file_off, fhdr, kSrawFrameHdrBytes);
+                ring_write_at(ctx, frame_file_off + (uint64_t)kSrawFrameHdrBytes + (uint64_t)cur_frame_bytes, &imu_pkt, 32ULL);
+                __sync_synchronize();
+                ctx->write_pos = frame_file_off + (uint64_t)kSrawFrameHdrBytes + (uint64_t)cur_frame_bytes + 32ULL;
+            }
 
             ctx->dma_total_ns    += frame_dma_ns;
             ctx->lt_enc_total_ns += (now_ns() - t_enc0);
@@ -3342,10 +3972,11 @@ static void *sraw_session_thread(void *) {
         if (ctx->idx_count < kSrawMaxIndexFrames) {
             uint8_t *ie = ctx->idx_entries + (uint64_t)ctx->idx_count * kSrawIndxEntryBytes;
             put_u64_le(ie + 0,  frame_file_off);
-            put_u32_le(ie + 8,  ctx->frame_bytes);
+            put_u32_le(ie + 8,  cur_frame_bytes);
             put_u16_le(ie + 12, 32U);
             ie[14] = 1U;
             ie[15] = 1U;
+            ctx->total_payload_bytes_sum += (uint64_t)cur_frame_bytes;
             ++ctx->idx_count;
             g_frames_written = ctx->idx_count;
         } else {
@@ -3370,10 +4001,13 @@ static void *sraw_session_thread(void *) {
         }
     }
 
-    // Refine exact FPS from hardware frame timestamps
-    if (ctx->idx_count >= 4U && ctx->last_video_ns > ctx->first_video_ns) {
+    // Keep exact configured camera Base Recording FPS when known; fall back to timestamp snapping only if unavailable
+    if (!ctx->have_hw_fps && ctx->idx_count >= 4U && ctx->last_video_ns > ctx->first_video_ns) {
         uint64_t avg_ns = (ctx->last_video_ns - ctx->first_video_ns) / (uint64_t)(ctx->idx_count - 1U);
         snap_standard_fps(avg_ns, &ctx->fps_num, &ctx->fps_den);
+    }
+    if (ctx->raw_fmt == 7U && ctx->idx_count > 0U && ctx->total_payload_bytes_sum > 0ULL) {
+        ctx->frame_bytes = (uint32_t)(ctx->total_payload_bytes_sum / (uint64_t)ctx->idx_count);
     }
 
     // Wait for audio thread to finish Phase 3 ADT shutdown and flush final trailing AUD3 packet into ring_mem
@@ -3654,6 +4288,7 @@ static void *sraw_session_thread(void *) {
     }
 
     // Release all session allocations
+    if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) g_host.sc4(215, lt_row_mr, (long)ctx->lt_row_buf_bytes, 0, 0);
     if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
     if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
     g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
@@ -3746,6 +4381,12 @@ struct PlayerClipEntry {
     char name[20];
 };
 
+struct PlayerRdc7Half {
+    int32_t g_lo[32], g_mid[32], g_hi[32];
+    int32_t dc_b12[32];
+    uint8_t b_mode, c_mode;
+};
+
 struct PlayerSession {
     alignas(8) uint16_t fb[640 * 480];
     alignas(8) uint8_t  y_buf[640 * 428];
@@ -3755,6 +4396,12 @@ struct PlayerSession {
     uint8_t             tone_slog3_u8[4096];
     uint8_t             imin_gather[32][32];
     uint8_t             hdr4k[4096];
+    PlayerRdc7Half      rdc7_h0[128];
+    PlayerRdc7Half      rdc7_h1[128];
+    uint16_t            rdc7_r[4096];
+    uint16_t            rdc7_gr[4096];
+    uint16_t            rdc7_gb[4096];
+    uint16_t            rdc7_b[4096];
 
     PlayerClipEntry     clips[128];
     uint32_t            clip_count;
@@ -4201,6 +4848,260 @@ static inline void player_decode_rdc6_half64_lin12(
     }
 }
 
+static uint32_t player_decode_rdc7_half(const PlayerSession *ps, const uint8_t *in, uint32_t avail, PlayerRdc7Half &u) {
+    static const int32_t kScale14X2[16] = {
+        2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384
+    };
+    if (avail < 5U) {
+        sraw_zero(&u, sizeof(u));
+        return avail;
+    }
+    uint8_t mb = in[0];
+    uint32_t b_mode  = mb & 7U;
+    uint32_t b_sh_hi = (mb >> 3) & 1U;
+    uint32_t c_mode  = (mb >> 4) & 3U;
+    uint32_t pos = 1U;
+    u.b_mode = (uint8_t)b_mode;
+    u.c_mode = (uint8_t)c_mode;
+
+    if (b_mode == 0U) {
+        if (pos + 2U > avail) { sraw_zero(&u, sizeof(u)); return avail; }
+        uint16_t bm = (uint16_t)in[pos] | ((uint16_t)in[pos + 1U] << 8);
+        pos += 2U;
+        int32_t b_x2 = (int32_t)bm << 1;
+        if (b_x2 > 32768) b_x2 = 32768;
+        for (int k = 0; k < 32; ++k) u.g_lo[k] = u.g_mid[k] = u.g_hi[k] = b_x2;
+    } else if (b_mode <= 4U) {
+        uint32_t need = 3U + ((b_mode == 1U) ? 4U : ((b_mode == 2U) ? 8U : ((b_mode == 3U) ? 12U : 16U)));
+        if (pos + need > avail) { sraw_zero(&u, sizeof(u)); return avail; }
+        uint32_t bh = (uint32_t)in[pos] | ((uint32_t)in[pos + 1U] << 8) | ((uint32_t)in[pos + 2U] << 16);
+        pos += 3U;
+        uint32_t b_imin   = bh & 31U;
+        int32_t  b_x2     = (int32_t)(((bh >> 5) & 0x3FFFU) << 1);
+        uint32_t b_step   = (bh >> 19) & 0xFU;
+        uint32_t b_sub_sh = ((bh >> 23) & 1U) | (b_sh_hi << 1);
+        int32_t  b_sc     = kScale14X2[b_step];
+
+        uint8_t vb_lo[32], vb_mid[32], vb_hi[32];
+        sraw_zero(vb_lo, 32); sraw_zero(vb_mid, 32); sraw_zero(vb_hi, 32);
+        if (b_mode == 1U) {
+            uint32_t pk = get_u32_le(in + pos); pos += 4U;
+            for (int i = 0; i < 31; ++i) {
+                uint32_t q = (pk >> i) & 1U;
+                vb_lo[i]  = (uint8_t)((q * 128U) >> b_sub_sh);
+                vb_mid[i] = (uint8_t)((q * 128U + 64U) >> b_sub_sh);
+                vb_hi[i]  = (uint8_t)((q * 128U + 127U) >> b_sub_sh);
+            }
+        } else if (b_mode == 2U) {
+            uint64_t pk = get_u64_le(in + pos); pos += 8U;
+            for (int i = 0; i < 31; ++i) {
+                uint32_t q = (uint32_t)((pk >> (i * 2)) & 3ULL);
+                vb_lo[i]  = (uint8_t)((q * 64U) >> b_sub_sh);
+                vb_mid[i] = (uint8_t)((q * 64U + 32U) >> b_sub_sh);
+                vb_hi[i]  = (uint8_t)((q * 64U + 63U) >> b_sub_sh);
+            }
+        } else if (b_mode == 3U) {
+            for (int g = 0; g < 4; ++g) {
+                uint32_t pk = (uint32_t)in[pos] | ((uint32_t)in[pos + 1U] << 8) | ((uint32_t)in[pos + 2U] << 16);
+                pos += 3U;
+                for (int j = 0; j < 8; ++j) {
+                    int idx = g * 8 + j;
+                    if (idx < 31) {
+                        uint32_t q = (pk >> (j * 3)) & 7U;
+                        vb_lo[idx]  = (uint8_t)((q * 32U) >> b_sub_sh);
+                        vb_mid[idx] = (uint8_t)((q * 32U + 16U) >> b_sub_sh);
+                        vb_hi[idx]  = (uint8_t)((q * 32U + 31U) >> b_sub_sh);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                uint8_t b = in[pos++];
+                uint32_t q0 = b & 0xFU, q1 = b >> 4;
+                vb_lo[i * 2]  = (uint8_t)((q0 * 16U) >> b_sub_sh);
+                vb_mid[i * 2] = (uint8_t)((q0 * 16U + 8U) >> b_sub_sh);
+                vb_hi[i * 2]  = (uint8_t)((q0 * 16U + 15U) >> b_sub_sh);
+                if (i * 2 + 1 < 31) {
+                    vb_lo[i * 2 + 1]  = (uint8_t)((q1 * 16U) >> b_sub_sh);
+                    vb_mid[i * 2 + 1] = (uint8_t)((q1 * 16U + 8U) >> b_sub_sh);
+                    vb_hi[i * 2 + 1]  = (uint8_t)((q1 * 16U + 15U) >> b_sub_sh);
+                }
+            }
+        }
+        const uint8_t *gb = ps->imin_gather[b_imin];
+        for (int k = 0; k < 32; ++k) {
+            uint8_t bi = gb[k];
+            if (bi == 31U) {
+                int32_t v = b_x2 < 0 ? 0 : (b_x2 > 32768 ? 32768 : b_x2);
+                u.g_lo[k] = u.g_mid[k] = u.g_hi[k] = v;
+            } else {
+                int32_t vlo = b_x2 + (int32_t)vb_lo[bi] * b_sc;
+                int32_t vmd = b_x2 + (int32_t)vb_mid[bi] * b_sc;
+                int32_t vhi = b_x2 + (int32_t)vb_hi[bi] * b_sc;
+                u.g_lo[k]  = vlo < 0 ? 0 : (vlo > 32768 ? 32768 : vlo);
+                u.g_mid[k] = vmd < 0 ? 0 : (vmd > 32768 ? 32768 : vmd);
+                u.g_hi[k]  = vhi < 0 ? 0 : (vhi > 32768 ? 32768 : vhi);
+            }
+        }
+    } else {
+        if (pos + 20U > avail) { sraw_zero(&u, sizeof(u)); return avail; }
+        uint64_t ghdr = get_u64_le(in + pos);
+        const uint8_t *gp = in + pos + 8U;
+        pos += 20U;
+        for (int s = 0; s < 4; ++s) {
+            uint32_t sh = (uint32_t)((ghdr >> (s * 16)) & 0xFFFFU);
+            int32_t gmin = (int32_t)(sh & 0xFFFU);
+            int32_t gst  = kRdc5GStep7Tbl[(sh >> 12) & 0xFU];
+            uint32_t pk = (uint32_t)gp[s * 3] | ((uint32_t)gp[s * 3 + 1] << 8) | ((uint32_t)gp[s * 3 + 2] << 16);
+            for (int j = 0; j < 8; ++j) {
+                int32_t b12 = gmin + (int32_t)((pk >> (j * 3)) & 7U) * gst;
+                if (b12 > 4095) b12 = 4095;
+                u.g_lo[s * 8 + j] = u.g_mid[s * 8 + j] = u.g_hi[s * 8 + j] = b12 << 3;
+            }
+        }
+    }
+
+    if (c_mode == 0U) {
+        if (pos + 2U > avail) return avail;
+        int16_t mdc = (int16_t)((uint16_t)in[pos] | ((uint16_t)in[pos + 1U] << 8));
+        pos += 2U;
+        for (int k = 0; k < 32; ++k) u.dc_b12[k] = (int32_t)mdc;
+    } else if (c_mode == 1U) {
+        if (pos + 3U > avail) return avail;
+        uint32_t pk24 = (uint32_t)in[pos] | ((uint32_t)in[pos + 1U] << 8) | ((uint32_t)in[pos + 2U] << 16);
+        pos += 3U;
+        int32_t mL = (int32_t)(pk24 & 0xFFFU); if (mL & 0x800) mL -= 4096;
+        int32_t mR = (int32_t)((pk24 >> 12) & 0xFFFU); if (mR & 0x800) mR -= 4096;
+        for (int k = 0; k < 32; ++k) {
+            int32_t num = (2 * k - 15) * (mR - mL);
+            int32_t dc = mL + ((num >= 0) ? ((num + 16) / 32) : ((num - 16) / 32));
+            if (dc < -2048) dc = -2048; else if (dc > 2047) dc = 2047;
+            u.dc_b12[k] = dc;
+        }
+    } else if (c_mode == 2U) {
+        if (pos + 6U > avail) return avail;
+        uint16_t chdr = (uint16_t)in[pos] | ((uint16_t)in[pos + 1U] << 8);
+        uint32_t pk32 = get_u32_le(in + pos + 2U);
+        pos += 6U;
+        int32_t cmin = (int32_t)(chdr & 0xFFFU); if (cmin & 0x800) cmin -= 4096;
+        int32_t cst  = kRdc7CStep1Tbl[(chdr >> 12) & 0xFU];
+        for (int k = 0; k < 32; ++k) u.dc_b12[k] = cmin + (int32_t)((pk32 >> k) & 1U) * cst;
+    } else {
+        if (pos + 12U > avail) return avail;
+        uint32_t chdr = get_u32_le(in + pos);
+        uint32_t cp0  = get_u32_le(in + pos + 4U);
+        uint32_t cp1  = get_u32_le(in + pos + 8U);
+        pos += 12U;
+        for (int s = 0; s < 2; ++s) {
+            uint32_t sh = (chdr >> (s * 16)) & 0xFFFFU;
+            int32_t cmin = (int32_t)(sh & 0xFFFU); if (cmin & 0x800) cmin -= 4096;
+            int32_t cst  = kRdc5CStep3Tbl[(sh >> 12) & 0xFU];
+            uint32_t pk  = (s == 0) ? cp0 : cp1;
+            for (int j = 0; j < 16; ++j) u.dc_b12[s * 16 + j] = cmin + (int32_t)((pk >> (j * 2)) & 3U) * cst;
+        }
+    }
+    return pos;
+}
+
+static void player_decode_rdc7_row_lin12(PlayerSession *ps, uint32_t sy_half) {
+    uint32_t cols_tile = ps->width / 64U;
+    if (cols_tile == 0U || cols_tile > 128U) return;
+    const uint8_t *fb = ps->frame_buf;
+    if (fb[0] != 'R' || fb[1] != 'D' || fb[2] != 'C' || fb[3] != '7' || fb[4] != 1U) return;
+    uint32_t rows_half = (uint32_t)fb[6] | ((uint32_t)fb[7] << 8);
+    uint32_t total_len = get_u32_le(fb + 12);
+    if (sy_half >= rows_half || total_len > ps->frame_buf_cap) return;
+    uint32_t off0 = get_u32_le(fb + 16U + sy_half * 4U);
+    uint32_t off1 = get_u32_le(fb + 16U + (sy_half + 1U) * 4U);
+    if (off0 >= off1 || off1 > total_len) return;
+
+    const uint8_t *row_in = fb + off0;
+    uint32_t row_len = off1 - off0;
+    uint32_t p = 0U;
+    for (uint32_t ct = 0U; ct < cols_tile; ++ct) {
+        p += player_decode_rdc7_half(ps, row_in + p, (p < row_len) ? (row_len - p) : 0U, ps->rdc7_h0[ct]);
+        p += player_decode_rdc7_half(ps, row_in + p, (p < row_len) ? (row_len - p) : 0U, ps->rdc7_h1[ct]);
+        int32_t gr0[32], gb0[32];
+        for (int k = 0; k < 32; ++k) { gr0[k] = ps->rdc7_h0[ct].g_mid[k]; gb0[k] = ps->rdc7_h1[ct].g_mid[k]; }
+        for (int k = 0; k < 32; ++k) {
+            int32_t hb0 = (ps->rdc7_h0[ct].g_hi[k] - ps->rdc7_h0[ct].g_lo[k]) >> 1;
+            if (ps->rdc7_h0[ct].b_mode >= 1U && ps->rdc7_h0[ct].b_mode <= 2U && hb0 >= 8) {
+                int32_t vp = (gb0[k] + gb0[k < 31 ? (k + 1) : 31] + 1) >> 1;
+                int32_t hp = (gr0[k > 0 ? (k - 1) : 0] + 2 * gr0[k] + gr0[k < 31 ? (k + 1) : 31] + 2) >> 2;
+                int32_t diff = vp - gr0[k]; if (diff < 0) diff = -diff;
+                int32_t tgt = (diff <= hb0 + 120) ? ((vp + hp + 1) >> 1) : hp;
+                if (tgt < ps->rdc7_h0[ct].g_lo[k]) tgt = ps->rdc7_h0[ct].g_lo[k];
+                if (tgt > ps->rdc7_h0[ct].g_hi[k]) tgt = ps->rdc7_h0[ct].g_hi[k];
+                ps->rdc7_h0[ct].g_mid[k] = tgt;
+            }
+            int32_t hb1 = (ps->rdc7_h1[ct].g_hi[k] - ps->rdc7_h1[ct].g_lo[k]) >> 1;
+            if (ps->rdc7_h1[ct].b_mode >= 1U && ps->rdc7_h1[ct].b_mode <= 2U && hb1 >= 8) {
+                int32_t vp = (gr0[k > 0 ? (k - 1) : 0] + gr0[k] + 1) >> 1;
+                int32_t hp = (gb0[k > 0 ? (k - 1) : 0] + 2 * gb0[k] + gb0[k < 31 ? (k + 1) : 31] + 2) >> 2;
+                int32_t diff = vp - gb0[k]; if (diff < 0) diff = -diff;
+                int32_t tgt = (diff <= hb1 + 120) ? ((vp + hp + 1) >> 1) : hp;
+                if (tgt < ps->rdc7_h1[ct].g_lo[k]) tgt = ps->rdc7_h1[ct].g_lo[k];
+                if (tgt > ps->rdc7_h1[ct].g_hi[k]) tgt = ps->rdc7_h1[ct].g_hi[k];
+                ps->rdc7_h1[ct].g_mid[k] = tgt;
+            }
+        }
+    }
+
+    auto emit_half = [&](PlayerRdc7Half *hv, int swap_ab, uint16_t *out_a, uint16_t *out_b) {
+        for (uint32_t ct = 0U; ct < cols_tile; ++ct) {
+            PlayerRdc7Half &u = hv[ct];
+            if (u.b_mode == 0U) {
+                int32_t g_cur = u.g_mid[0];
+                int32_t g_L = (ct > 0U) ? hv[ct - 1U].g_mid[31] : g_cur;
+                int32_t g_R = (ct + 1U < cols_tile) ? hv[ct + 1U].g_mid[0] : g_cur;
+                int32_t dL = g_L - g_cur; if (dL < 0) dL = -dL;
+                int32_t dR = g_R - g_cur; if (dR < 0) dR = -dR;
+                int smL = (ct > 0U && dL <= 320) ? 1 : 0;
+                int smR = (ct + 1U < cols_tile && dR <= 320) ? 1 : 0;
+                if (smL || smR) {
+                    int32_t eL = smL ? ((g_L + g_cur + 1) >> 1) : g_cur;
+                    int32_t eR = smR ? ((g_R + g_cur + 1) >> 1) : g_cur;
+                    for (int k = 0; k < 16; ++k) {
+                        int32_t v = eL + (((g_cur - eL) * (2 * k + 1) + 16) >> 5);
+                        u.g_mid[k] = v < 0 ? 0 : (v > 32768 ? 32768 : v);
+                    }
+                    for (int k = 16; k < 32; ++k) {
+                        int32_t v = g_cur + (((eR - g_cur) * (2 * (k - 16) + 1) + 16) >> 5);
+                        u.g_mid[k] = v < 0 ? 0 : (v > 32768 ? 32768 : v);
+                    }
+                }
+            }
+        }
+        for (uint32_t ct = 0U; ct < cols_tile; ++ct) {
+            const PlayerRdc7Half &u = hv[ct];
+            int32_t dc_cur = u.dc_b12[0];
+            int32_t dL = (ct > 0U) ? (hv[ct - 1U].dc_b12[31] - dc_cur) : 9999; if (dL < 0) dL = -dL;
+            int32_t dR = (ct + 1U < cols_tile) ? (hv[ct + 1U].dc_b12[0] - dc_cur) : 9999; if (dR < 0) dR = -dR;
+            int smL = (u.c_mode == 0U && ct > 0U && dL <= 48) ? 1 : 0;
+            int smR = (u.c_mode == 0U && ct + 1U < cols_tile && dR <= 48) ? 1 : 0;
+            int32_t eL = smL ? ((hv[ct - 1U].dc_b12[31] + dc_cur) >> 1) : dc_cur;
+            int32_t eR = smR ? ((hv[ct + 1U].dc_b12[0]  + dc_cur) >> 1) : dc_cur;
+            for (int k = 0; k < 32; ++k) {
+                int32_t gx2 = u.g_mid[k];
+                int32_t ga_x2 = (!swap_ab)
+                    ? (((k > 0 ? u.g_mid[k - 1] : (ct > 0U ? hv[ct - 1U].g_mid[31] : gx2)) + gx2 + 1) >> 1)
+                    : ((gx2 + (k < 31 ? u.g_mid[k + 1] : (ct + 1U < cols_tile ? hv[ct + 1U].g_mid[0] : gx2)) + 1) >> 1);
+                int32_t dc = u.dc_b12[k];
+                if (u.c_mode == 0U && (smL || smR)) {
+                    dc = (k < 16) ? (eL + (((dc_cur - eL) * (2 * k + 1)) >> 5))
+                                  : (dc_cur + (((eR - dc_cur) * (2 * (k - 16) + 1)) >> 5));
+                }
+                int32_t ax2 = ga_x2 + dc * 8;
+                if (ax2 < 0) ax2 = 0; else if (ax2 > 32768) ax2 = 32768;
+                out_a[ct * 32U + (uint32_t)k] = ps->inv_lin12[ax2 >> 3];
+                out_b[ct * 32U + (uint32_t)k] = ps->inv_lin12[gx2 >> 3];
+            }
+        }
+    };
+    emit_half(ps->rdc7_h0, 0, ps->rdc7_r, ps->rdc7_gr);
+    emit_half(ps->rdc7_h1, 1, ps->rdc7_b, ps->rdc7_gb);
+}
+
 static void player_format_tc(uint32_t tc_packed, uint32_t fps_num, uint32_t fps_den, uint32_t frame_idx, char out[16]) {
     uint32_t nom_fps = (fps_num + (fps_den >> 1)) / (fps_den ? fps_den : 1U);
     if (nom_fps == 0U) nom_fps = 25U;
@@ -4274,10 +5175,15 @@ static void player_render_frame_and_hud(
     static const uint8_t kDither2x2[4] = { 0U, 8U, 12U, 4U };
 
     uint16_t r32[32], gr32[32], gb32[32], b32[32];
+    uint32_t cur_rdc7_sy = 0xffffffffU;
 
     for (int dy = 0; dy < vid_h; ++dy) {
         uint32_t sy_half = ((uint32_t)dy * act_pairs_y) / (uint32_t)vid_h;
         if (sy_half >= (ps->height >> 1)) sy_half = (ps->height >> 1) - 1U;
+        if (ps->raw_fmt == 7U && sy_half != cur_rdc7_sy) {
+            cur_rdc7_sy = sy_half;
+            player_decode_rdc7_row_lin12(ps, sy_half);
+        }
 
         uint32_t cur_ct = 0xffffffffU;
         uint16_t *drow = ps->fb + (vid_y0 + dy) * 640;
@@ -4289,46 +5195,53 @@ static void player_render_frame_and_hud(
             uint32_t ct = sx_pair >> 5;
             uint32_t k  = sx_pair & 31U;
 
-            if (ct != cur_ct) {
-                cur_ct = ct;
-                if (ps->raw_fmt == 4U) {
-                    const uint8_t *t60 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 60ULL;
-                    player_decode_rdc4_half30_lin12(ps, t60 + 0,  r32,  gr32);
-                    player_decode_rdc4_half30_lin12(ps, t60 + 30, b32,  gb32);
-                } else if (ps->raw_fmt == 5U) {
-                    const uint8_t *t64 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 64ULL;
-                    player_decode_rdc5_half32_lin12(ps, t64 + 0,  0, r32, gr32);
-                    player_decode_rdc5_half32_lin12(ps, t64 + 32, 1, b32, gb32);
-                } else if (ps->raw_fmt == 6U) {
-                    const uint8_t *t128 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 128ULL;
-                    uint8_t h0[64], h1[64];
-                    for (int blk = 0; blk < 8; ++blk) {
-                        sraw_copy(h0 + blk * 8, t128 + blk * 16 + 0, 8);
-                        sraw_copy(h1 + blk * 8, t128 + blk * 16 + 8, 8);
-                    }
-                    player_decode_rdc6_half64_lin12(ps, h0, r32, gr32);
-                    player_decode_rdc6_half64_lin12(ps, h1, b32, gb32);
-                } else {
-                    const uint8_t *sp = ps->frame_buf + ((uint64_t)sy_half * (ps->width >> 1) + (ct << 5)) * 8ULL;
-                    uint32_t blk = (ps->black_level < 16384U) ? ps->black_level : 512U;
-                    uint32_t rng = ((ps->white_level > blk + 1024U) ? ps->white_level : 65535U) - blk;
-                    for (int j = 0; j < 32; ++j) {
-                        uint32_t p0 = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8);
-                        uint32_t p1 = (uint32_t)sp[2] | ((uint32_t)sp[3] << 8);
-                        uint32_t p2 = (uint32_t)sp[4] | ((uint32_t)sp[5] << 8);
-                        uint32_t p3 = (uint32_t)sp[6] | ((uint32_t)sp[7] << 8);
-                        r32[j]  = (uint16_t)((p0 > blk) ? (((p0 - blk) * 4095U) / rng) : 0U);
-                        gr32[j] = (uint16_t)((p1 > blk) ? (((p1 - blk) * 4095U) / rng) : 0U);
-                        gb32[j] = (uint16_t)((p2 > blk) ? (((p2 - blk) * 4095U) / rng) : 0U);
-                        b32[j]  = (uint16_t)((p3 > blk) ? (((p3 - blk) * 4095U) / rng) : 0U);
-                        sp += 8;
+            int32_t rl, gl, bl;
+            if (ps->raw_fmt == 7U) {
+                rl = ((int32_t)ps->rdc7_r[sx_pair] * rg_q10) >> 10;
+                gl = (((int32_t)ps->rdc7_gr[sx_pair] + (int32_t)ps->rdc7_gb[sx_pair]) * gg_q10) >> 11;
+                bl = ((int32_t)ps->rdc7_b[sx_pair] * bg_q10) >> 10;
+            } else {
+                if (ct != cur_ct) {
+                    cur_ct = ct;
+                    if (ps->raw_fmt == 4U) {
+                        const uint8_t *t60 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 60ULL;
+                        player_decode_rdc4_half30_lin12(ps, t60 + 0,  r32,  gr32);
+                        player_decode_rdc4_half30_lin12(ps, t60 + 30, b32,  gb32);
+                    } else if (ps->raw_fmt == 5U) {
+                        const uint8_t *t64 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 64ULL;
+                        player_decode_rdc5_half32_lin12(ps, t64 + 0,  0, r32, gr32);
+                        player_decode_rdc5_half32_lin12(ps, t64 + 32, 1, b32, gb32);
+                    } else if (ps->raw_fmt == 6U) {
+                        const uint8_t *t128 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 128ULL;
+                        uint8_t h0[64], h1[64];
+                        for (int blk = 0; blk < 8; ++blk) {
+                            sraw_copy(h0 + blk * 8, t128 + blk * 16 + 0, 8);
+                            sraw_copy(h1 + blk * 8, t128 + blk * 16 + 8, 8);
+                        }
+                        player_decode_rdc6_half64_lin12(ps, h0, r32, gr32);
+                        player_decode_rdc6_half64_lin12(ps, h1, b32, gb32);
+                    } else {
+                        const uint8_t *sp = ps->frame_buf + ((uint64_t)sy_half * (ps->width >> 1) + (ct << 5)) * 8ULL;
+                        uint32_t blk = (ps->black_level < 16384U) ? ps->black_level : 512U;
+                        uint32_t rng = ((ps->white_level > blk + 1024U) ? ps->white_level : 65535U) - blk;
+                        for (int j = 0; j < 32; ++j) {
+                            uint32_t p0 = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8);
+                            uint32_t p1 = (uint32_t)sp[2] | ((uint32_t)sp[3] << 8);
+                            uint32_t p2 = (uint32_t)sp[4] | ((uint32_t)sp[5] << 8);
+                            uint32_t p3 = (uint32_t)sp[6] | ((uint32_t)sp[7] << 8);
+                            r32[j]  = (uint16_t)((p0 > blk) ? (((p0 - blk) * 4095U) / rng) : 0U);
+                            gr32[j] = (uint16_t)((p1 > blk) ? (((p1 - blk) * 4095U) / rng) : 0U);
+                            gb32[j] = (uint16_t)((p2 > blk) ? (((p2 - blk) * 4095U) / rng) : 0U);
+                            b32[j]  = (uint16_t)((p3 > blk) ? (((p3 - blk) * 4095U) / rng) : 0U);
+                            sp += 8;
+                        }
                     }
                 }
-            }
 
-            int32_t rl = ((int32_t)r32[k] * rg_q10) >> 10;
-            int32_t gl = (((int32_t)gr32[k] + (int32_t)gb32[k]) * gg_q10) >> 11;
-            int32_t bl = ((int32_t)b32[k] * bg_q10) >> 10;
+                rl = ((int32_t)r32[k] * rg_q10) >> 10;
+                gl = (((int32_t)gr32[k] + (int32_t)gb32[k]) * gg_q10) >> 11;
+                bl = ((int32_t)b32[k] * bg_q10) >> 10;
+            }
 
             int32_t rc = (m00 * rl + m01 * gl + m02 * bl) >> 10;
             int32_t gc = (m10 * rl + m11 * gl + m12 * bl) >> 10;
