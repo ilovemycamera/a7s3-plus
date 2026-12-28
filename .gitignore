@@ -25,4 +25,7 @@ runtime/doom_a7s3.so
 premiere/build/
 premiere/dist/
 premiere/sdk/
+davinci/build/
+davinci/dist/
+davinci/sdk/
 .DS_Store

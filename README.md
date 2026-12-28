@@ -1,6 +1,6 @@
 # a7s3-plus
 
-**Full-Sensor 3:2 Open Gate Video, 12-bit Compressed Bayer `.SRAW` Recording + In-Camera `.SRAW` Player + Premiere Pro Importer (`Source Settings…` Live Metal Preview, RGB Waveform & 3D LUT), Gyroflow `.gcsv` Export, NEON Hardware Exposure Assist, Cinema Menu Unlocks & 1993 DOOM for Sony A7S III (`ILCE-7SM3`, Firmware `5.01`)**
+**Full-Sensor 3:2 Open Gate Video, 12-bit Compressed Bayer `.SRAW` Recording + In-Camera `.SRAW` Player + Premiere Pro & DaVinci Resolve Metal RAW Plugins (3D LUT, DaVinci Wide Gamut, S-Log3, Live Scopes), Gyroflow `.gcsv` Export, NEON Hardware Exposure Assist, Cinema Menu Unlocks & 1993 DOOM for Sony A7S III (`ILCE-7SM3`, Firmware `5.01`)**
 
 ![Full-Sensor 3:2 Open Gate Signal Chain](docs/media/hero-sensor-3x2.svg)
 
@@ -51,7 +51,11 @@
    - **Interactive `Source Settings…` v1.2.0 RAW Grading Studio & Apple Metal GPU Compute:** right-click any `.SRAW` clip in Premiere Pro → **`Source Settings…`** for a live **60 FPS Apple Metal RAW frame preview**, **RGB phosphor broadcast waveform scope**, **interactive clip frame scrubber**, **`.cube` 3D LUT loader & intensity slider (`0–100%`, hardware `MTLTextureType3D` `RGBA16Float` trilinear sampling on Metal GPU + CPU GCD fallback)**, **Color Space (`Auto`, `Sony S-Log3 / S-Gamut3.Cine`, `Rec.709 Soft-Shoulder`, `Linear Rec.709`)**, **Exposure (`±6.0 EV` in linear 12-bit RAW)**, **White Balance (`As Shot` or custom `2000–12000 K` + `Tint`)**, and **Channel-Correlated Highlight Recovery (`0–100%`)**.
    - Decodes 12-bit **`RDC4` (`SRAW LT`)**, **`RDC6` (`SRAW HQ`)**, and 16-bit `RAW16` `.SRAW` clips directly on the timeline in **32-bit floating-point** (`BGRA_4444_32f` / `BGRA_4444_32f_Linear` preserving `>1.0f` superwhite highlight headroom) with automatic optical-black cropping (`4288 × 2848 -> 4240 × 2832` Open Gate `3:2`), **Malvar-He-Cutler 5×5** demosaicing, fast `1/2` & `1/4` proxy playback modes, SMPTE ST 12-3 BCD Timecode, Reel metadata, and seamless playback of both unlimited embedded `AUD3` audio and companion Broadcast `.WAV` files.
    - **Lossless CinemaDNG 1.4 (with EXIF ISO/Shutter), BWF `.WAV` & Gyroflow `.gcsv` CLI/GUI Exporter (`sraw_tool`):** converts `.SRAW` clips into uncompressed 16-bit RGGB **CinemaDNG 1.4** frame sequences + synced Broadcast `.WAV` for **DaVinci Resolve**, **Adobe Camera Raw**, and **After Effects**, and exports **Gyroflow v1.3 `.gcsv`** motion logs (`--export-gcsv`).
-7. **Bonus Easter Egg: Playable 1993 DOOM (`E1M1`) on Bionz XR**
+7. **Native macOS Universal DaVinci Resolve `.SRAW` Suite (`davinci/SRAWStudio.ofx.bundle` + `Sony SRAW Importer`)**
+   - Universal (`arm64 + x86_64`) **Apple Metal GPU OpenFX 1.4** plugin (`/Library/OFX/Plugins/SRAWStudio.ofx.bundle`) + native **DaVinci Resolve Workflow Integration** (`Workspace → Workflow Integrations → Sony SRAW Importer`), shipped as a certificate-free ad-hoc macOS Universal `.pkg` installer (`davinci/installer/`) and buildable directly from DaVinci Resolve's pre-installed `Developer/OpenFX` SDK with zero external downloads (`davinci/build_pkg.sh`).
+   - **Direct VRAM Metal Compute OpenFX `Sony 12-bit SRAW Reader` (`Generator` & `Color/Edit Filter`):** decodes 12-bit **`RDC4` (`SRAW LT`)**, **`RDC6` (`SRAW HQ`)**, and **`RAW16`** `.SRAW` files directly into DaVinci Resolve's `RGBA32Float` `MTLBuffer` on Resolve's live `MTLCommandQueue` with 5×5 Malvar-He-Cutler demosaicing, **DaVinci Wide Gamut / DaVinci Intermediate**, **Sony S-Log3 / S-Gamut3.Cine**, **ACEScct / AP1**, **Rec.709 Soft-Shoulder**, and **Linear** color sciences, `±6.0 EV` RAW Exposure, As-Shot / Custom `Kelvin & Tint` WB, Highlight Recovery, and hardware `MTLTextureType3D` **`.cube` 3D LUT** blending.
+   - **1-Click Media Pool & Synced Audio Workflow Importer (`Sony SRAW Importer.py`):** batch-imports `.SRAW` clips or whole SD/CFexpress folders directly into the active DaVinci Resolve Media Pool & Timeline — either as **Lossless 16-bit CinemaDNG 1.4 + synced 48 kHz BWF `.WAV`** (unlocking Resolve's native Color Page `Camera RAW` tab) or as **Zero-Bloat Live Metal FCPXML Timelines + synced 48 kHz `.WAV`**, plus automatic **Gyroflow v1.3 `.gcsv`** export.
+8. **Bonus Easter Egg: Playable 1993 DOOM (`E1M1`) on Bionz XR**
    - Hidden inside **`MENU → Setup → Display Option → 1993 DOOM (E1M1)`**.
    - Renders directly into Sony's `FBRM` hardware OSD framebuffer with physical camera buttons/wheels mapped to movement, strafing, weapon switching, and fire.
 
@@ -189,6 +193,40 @@ bash premiere/build_pkg.sh
 
 > **Tip:** In Premiere Pro, right-click any `.SRAW` clip → **`Source Settings…`** for a live **60 FPS Metal RAW preview**, **RGB phosphor broadcast waveform**, **clip frame scrubber**, **`.cube` 3D LUT loader (`0–100%` blend)**, **Rec.709 / Sony S-Log3 / Linear** color space, **±6 EV RAW Exposure**, **Kelvin / Tint White Balance**, **Highlight Recovery**, and **Apple Metal GPU** acceleration (you can also drop an empty `<clip>.SRAW.slog3` sidecar file next to a clip for automatic S-Log3 default).
 
+### DaVinci Resolve 12-bit `.SRAW` Suite (`SRAWStudio.ofx.bundle` + `Sony SRAW Importer`)
+
+**Option A — Prebuilt Ad-Hoc Universal macOS Installer (`arm64` + `x86_64`, DaVinci Resolve Free & Studio):**
+
+Installs `/Library/OFX/Plugins/SRAWStudio.ofx.bundle` (`Sony 12-bit SRAW Reader` Metal OpenFX Generator & Filter) and `/Library/Application Support/Blackmagic Design/DaVinci Resolve/Workflow Integration Plugins/Sony SRAW Importer.py`:
+
+```bash
+# Strips macOS download quarantine and runs the system .pkg installer
+./davinci/installer/install_macos.command
+
+# Or install the ad-hoc .pkg directly via macOS installer CLI
+xattr -dr com.apple.quarantine davinci/installer/SRAWStudio-Resolve-1.2.0-macOS-Universal-adhoc.pkg 2>/dev/null || true
+sudo installer -pkg davinci/installer/SRAWStudio-Resolve-1.2.0-macOS-Universal-adhoc.pkg -target /
+```
+
+**Option B — Build Yourself from Source (Zero External Downloads Needed — Uses DaVinci Resolve's Built-In `Developer/OpenFX` SDK):**
+
+Every macOS DaVinci Resolve installation already includes `/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/OpenFX`:
+
+```bash
+# Build Universal (arm64 + x86_64) SRAWStudio.ofx.bundle + sraw_resolve_tool & run ASan/Metal/OpenFX self-tests
+python3 davinci/build_davinci_plugin.py
+
+# Build and install directly from source into /Library/OFX/Plugins and Workflow Integration Plugins
+sudo python3 davinci/build_davinci_plugin.py --install
+
+# Rebuild the Universal ad-hoc .pkg installer in davinci/installer/
+bash davinci/build_pkg.sh
+```
+
+> **In DaVinci Resolve:**
+> - **Live Metal OpenFX Decoding (Zero Disk Bloat):** drag **`Effects → OpenFX → Generators (or Filters) → a7s3-plus RAW → Sony 12-bit SRAW Reader`** onto any timeline or Color Page node, click **Browse** on `SRAW Clip (.SRAW)`, and grade directly in **DaVinci Wide Gamut / DaVinci Intermediate**, **Sony S-Log3 / S-Gamut3.Cine**, **ACEScct / AP1**, or **Rec.709** with **±6 EV RAW Exposure**, **Kelvin/Tint WB**, **Highlight Recovery**, and **`.cube` 3D LUTs** on Apple Metal GPU.
+> - **Batch Media Pool + Synced Audio Import:** open **`Workspace → Workflow Integrations → Sony SRAW Importer`** to batch-import `.SRAW` clips or whole SD/CFexpress folders as lossless 16-bit **CinemaDNG 1.4 + synced 48 kHz BWF `.WAV`** (for Resolve's native `Camera RAW` tab) or lightweight synced-audio **FCPXML timelines**, with optional **Gyroflow v1.3 `.gcsv`** generation.
+
 ---
 
 ## Developer & Research Bench
@@ -227,6 +265,7 @@ Static Backup NVRAM property definitions (`116` verified `BKID_APP_*` records) a
 | **In-Camera 12-bit Compressed Bayer `.SRAW` v3 + Live Metadata + Unlimited 48 kHz Audio** | **Working (`SRAW LT` SD & `SRAW HQ` CFexpress)** | Captures `4288 × 2848` (`active 4240 × 2832` Open Gate `3:2`) or `4288 × 2408` (`active 4240 × 2392` `16:9`) 12-bit Bayer from `CP CAMLV` dual ping-pong DDR rings (`0x0119c1e8`) + live ISO/Cine EI, Shutter/Angle, WB Kelvin, S-Log3 & hardware-timed IMU packets + unlimited embedded `AUD3` 48 kHz Stereo PCM audio (and companion BWF `.WAV`) + live Cinema Line `SRAW REC` top tally HUD. **`SRAW LT` (`RDC4`, `60 B/tile`, `~137 MB/s @ 23.976p` / `~143 MB/s @ 25p`, `~62.9 dB` S-Log3 PSNR)** records continuous zero-drop Open Gate 12-bit RAW onto regular UHS-II SD cards; **`SRAW HQ` (`RDC6`, `128 B/tile`, `~293 MB/s`)** records `1:1` hardware RDC6 onto CFexpress Type A; **`Auto`** picks HQ/LT by card type. |
 | **In-Camera 12-bit `.SRAW` Video Player (`SRAW Playback`)** | **Working** | Pressing **`PLAYBACK`** in Movie mode when `12-bit SRAW Video != Off` opens a full-screen real-time `.SRAW` player (`RDC4`, `RDC6`, `RAW16`) on LCD/EVF with Play/Pause (`OK`/`REC`), frame/wheel scrubbing, clip switching (`Up`/`Down`), and 4 monitoring modes on `Delete` (`Rec.709`, `S-Log3`, `ARRI False Color`, `Rec.709 + Luma Waveform`). |
 | **Adobe Premiere Pro `.SRAW` Importer v1.2.0 (`SRAWImporter.bundle`), CinemaDNG & Gyroflow Exporter** | **Working (Verified on Premiere 27.0, Ad-Hoc Universal `.pkg`)** | Universal macOS MediaCore bundle (`arm64 + x86_64`) with interactive **`Source Settings…` v1.2.0** (live 60 FPS Metal preview, RGB broadcast waveform scope, frame scrubber, `.cube` 3D LUT loader, `S-Log3 / S-Gamut3.Cine`, `Rec.709`, `Linear`, `±6 EV` RAW Exposure, `Kelvin / Tint` WB, Highlight Recovery), **Apple Metal GPU Compute** Malvar-He-Cutler 5×5 + `MTLTextureType3D` 3D LUT (`BGRA_4444_32f`), `1/2` & `1/4` proxy decode, SMPTE TC, embedded `AUD3` + `.WAV` audio, **Gyroflow v1.3 `.gcsv`** export (`--export-gcsv`), and lossless **CinemaDNG 1.4** export (`--export-dng`) with EXIF ISO/Shutter for DaVinci Resolve / ACR. |
+| **DaVinci Resolve `.SRAW` Suite v1.2.0 (`SRAWStudio.ofx.bundle` + `Sony SRAW Importer`)** | **Working (Ad-Hoc Universal `.pkg`, Zero-Download Source Build)** | Universal macOS **Apple Metal GPU OpenFX 1.4** plugin (`Sony 12-bit SRAW Reader` Generator & Filter, direct `MTLCommandQueue` `RGBA32Float` decoding into **DaVinci Wide Gamut / Intermediate**, **Sony S-Log3 / S-Gamut3.Cine**, **ACEScct / AP1**, **Rec.709**, or **Linear** + `±6 EV` Exposure, Kelvin/Tint WB, Highlight Recovery & `.cube` 3D LUT) + **`Workspace → Workflow Integrations → Sony SRAW Importer`** batch Media Pool importer (CinemaDNG 1.4 Camera RAW, synced 48 kHz BWF `.WAV` timelines, and Gyroflow `.gcsv`). |
 | **1993 DOOM (`MENU → Setup → Display Option`)** | **Working** | Playable on LCD/EVF with physical controls. |
 | **Persistence Across Power Off & Battery Pull (`--persist`)** | **Working (Optional)** | Cold-boot verified (`INIT_V26_CINEMA_LINE`) using an atomic single-FIFO reconfigure (`sequence_set_movie_format` + `sequence_restart_ee` + `sequence_change_hdmi_resolution`) followed by a synchronized post-EE `3:2` viewport refresh — opens directly into clean unsquished `3:2` Live View with zero cold-boot or Playback → Movie glitches. Preserves `0.5s` WBI2 fast boot; protected by Auto-Disarm (`boot_tries >= 2`), SD-card `NO_MOD` kill-switch, and clean USB coexistence. Default mode remains 100% volatile RAM. |
 | **High Frame Rates (`100p / 120p`) & S&Q** | **Partial / Untested** | Sensor timing tables (`DrvParam_10`) are tuned for full-sensor readout (`24p / 25p / 30p / 50p / 60p`); switching to `100p/120p` or S&Q may fall back to 16:9 or require toggling Open Gate Off first. |
