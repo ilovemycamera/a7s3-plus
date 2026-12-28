@@ -805,6 +805,8 @@ static inline std::string sanitize_companion_name(const char *raw_name) {
     return s;
 }
 
+static inline uint32_t estimate_camlv_clip_awb_kelvin(int fd, const ClipInfo &ci);
+
 static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInfo &info) {
     info = ClipInfo{};
     struct stat st {};
@@ -1104,6 +1106,12 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
                 if (parse_mp4_pcm_audio(cand, info.mp4_aud)) break;
             }
         }
+    }
+
+    // 4. For Sony CAMLV clips shot in camera AWB (wb_kelvin == 5500 default without explicit-WB bit 3),
+    //    compute a 100% clip-constant Planckian Auto-WB once at clip open (zero frame-to-frame WB drift).
+    if ((info.color_hint & 1U) != 0U && (info.color_hint & 8U) == 0U && info.wb_kelvin == 5500U) {
+        info.wb_kelvin = estimate_camlv_clip_awb_kelvin(fd, info);
     }
 
     info.valid = true;
@@ -1499,7 +1507,11 @@ static inline void transcode_rdc6_to_rdc4_lt(
     }
 }
 
-// ---------- RDC4 Row-Propagated Clean Chroma Decoder & RDC5 (SRAW LT v2, 64 B/tile) Sub-Block + Chroma-Diff Codec ----------
+// ---------- RDC4 2D Dual-Bucket Bilateral Chroma Decoder & RDC5 (SRAW LT v2, 64 B/tile) Sub-Block + Chroma-Diff Codec ----------
+
+static constexpr uint8_t kRdc4Lut4Clean[16] = {
+    0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 242
+};
 
 struct Rdc4HalfUnpacked {
     int32_t g_x2[32];
@@ -1509,8 +1521,6 @@ struct Rdc4HalfUnpacked {
     int32_t a_mid_x2[32];
     uint8_t ga[32];
     int32_t a_scale;
-    int32_t tile_chroma_diff;
-    int32_t tile_weight;
 };
 
 static inline void unpack_rdc4_half30_clean(
@@ -1519,10 +1529,6 @@ static inline void unpack_rdc4_half30_clean(
     const RdcTables &tbl,
     Rdc4HalfUnpacked &u)
 {
-    static constexpr uint8_t kLut4_Clean[16] = {
-        0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 244
-    };
-
     uint32_t b_hdr = static_cast<uint32_t>(in30[0]) |
                      (static_cast<uint32_t>(in30[1]) << 8) |
                      (static_cast<uint32_t>(in30[2]) << 16);
@@ -1543,8 +1549,8 @@ static inline void unpack_rdc4_half30_clean(
     uint8_t vb32[32];
     for (int i = 0; i < 16; ++i) {
         uint8_t b = in30[6 + i];
-        vb32[i * 2 + 0] = kLut4_Clean[b & 0xFU];
-        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kLut4_Clean[b >> 4];
+        vb32[i * 2 + 0] = kRdc4Lut4Clean[b & 0xFU];
+        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kRdc4Lut4Clean[b >> 4];
     }
     vb32[31] = 0U;
 
@@ -1587,83 +1593,251 @@ static inline void unpack_rdc4_half30_clean(
             ? ((k > 0)  ? ((u.g_x2[k - 1] + u.g_x2[k]) >> 1) : u.g_x2[0])
             : ((k < 31) ? ((u.g_x2[k] + u.g_x2[k + 1]) >> 1) : u.g_x2[31]);
     }
-
-    int64_t dsum = 0, wsum = 0;
-    for (int k = 0; k < 32; ++k) {
-        int32_t d = u.a_mid_x2[k] - u.g_at_a_x2[k];
-        int32_t w = (u.ga[k] == 31U) ? 8 : ((a_scale <= 12) ? 4 : 1);
-        dsum += static_cast<int64_t>(d) * w;
-        wsum += w;
-    }
-    u.tile_chroma_diff = (wsum > 0) ? static_cast<int32_t>(dsum / wsum) : 0;
-    u.tile_weight = std::max<int32_t>(1, 4096 / (4 + a_scale * a_scale));
 }
 
-static inline void decode_rdc4_row_clean(
-    const uint8_t *row_src,
-    uint32_t cols_tile,
-    uint16_t *dst_row,
+struct Rdc4TileDualBucket {
+    int16_t  lo_g_x2;
+    int16_t  lo_diff_x2;
+    int16_t  hi_g_x2;
+    int16_t  hi_diff_x2;
+    uint16_t a_scale;
+    uint16_t lo_w;
+    uint16_t hi_w;
+};
+
+static inline Rdc4TileDualBucket summarize_rdc4_half30(
+    const uint8_t in30[30],
     bool swap_ab,
-    const RdcTables &tbl,
-    uint32_t half_offset)
+    const RdcTables &tbl)
 {
-    std::vector<Rdc4HalfUnpacked> tiles(cols_tile);
-    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
-        unpack_rdc4_half30_clean(row_src + ct * 60U + half_offset, swap_ab, tbl, tiles[ct]);
-    }
+    uint32_t b_hdr = static_cast<uint32_t>(in30[0]) |
+                     (static_cast<uint32_t>(in30[1]) << 8) |
+                     (static_cast<uint32_t>(in30[2]) << 16);
+    uint32_t b_imin   = b_hdr & 31U;
+    int32_t  b_b14_x2 = static_cast<int32_t>(((b_hdr >> 5) & 0x3FFFU) << 1);
+    int32_t  b_scale  = kScale14X2[(b_hdr >> 19) & 0xFU];
 
-    std::vector<float> prop_diff(cols_tile, 0.0f);
-    std::vector<float> prop_w(cols_tile, 0.0f);
-    float cur_d = 0.0f, cur_w = 0.0f;
-    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
-        cur_w *= 0.82f;
-        cur_d *= 0.82f;
-        float tw = static_cast<float>(tiles[ct].tile_weight);
-        cur_d += tw * static_cast<float>(tiles[ct].tile_chroma_diff);
-        cur_w += tw;
-        prop_diff[ct] += cur_d;
-        prop_w[ct]    += cur_w;
-    }
-    cur_d = 0.0f; cur_w = 0.0f;
-    for (int ct = static_cast<int>(cols_tile) - 1; ct >= 0; --ct) {
-        cur_w *= 0.82f;
-        cur_d *= 0.82f;
-        prop_diff[static_cast<size_t>(ct)] += cur_d;
-        prop_w[static_cast<size_t>(ct)]    += cur_w;
-        float tw = static_cast<float>(tiles[static_cast<size_t>(ct)].tile_weight);
-        cur_d += tw * static_cast<float>(tiles[static_cast<size_t>(ct)].tile_chroma_diff);
-        cur_w += tw;
-    }
+    uint32_t a_hdr = static_cast<uint32_t>(in30[3]) |
+                     (static_cast<uint32_t>(in30[4]) << 8) |
+                     (static_cast<uint32_t>(in30[5]) << 16);
+    uint32_t a_imin   = (a_hdr >> 1) & 31U;
+    int32_t  a_b14_x2 = static_cast<int32_t>(((a_hdr >> 6) & 0x3FFFU) << 1);
+    int32_t  a_scale  = kScale14X2[(a_hdr >> 20) & 0xFU];
 
-    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
-        const auto &u = tiles[ct];
-        uint16_t *dst64 = dst_row + ct * 64U;
-        float row_clean_diff = (prop_w[ct] > 0.0f) ? (prop_diff[ct] / prop_w[ct]) : static_cast<float>(u.tile_chroma_diff);
-        float left_d  = (ct > 0 && prop_w[ct - 1] > 0.0f) ? (prop_diff[ct - 1] / prop_w[ct - 1]) : row_clean_diff;
-        float right_d = (ct + 1 < cols_tile && prop_w[ct + 1] > 0.0f) ? (prop_diff[ct + 1] / prop_w[ct + 1]) : row_clean_diff;
+    uint8_t vb32[32];
+    for (int i = 0; i < 16; ++i) {
+        uint8_t b = in30[6 + i];
+        vb32[i * 2 + 0] = kRdc4Lut4Clean[b & 0xFU];
+        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kRdc4Lut4Clean[b >> 4];
+    }
+    vb32[31] = 0U;
 
-        for (int k = 0; k < 32; ++k) {
-            int32_t ax2 = u.a_mid_x2[k];
-            if (u.ga[k] == 31U) {
-                ax2 = u.a_lo_x2[k];
-            } else if (u.a_scale > 6) {
-                float t = (static_cast<float>(k) + 0.5f) / 32.0f;
-                float neighbor_diff = (t < 0.5f)
-                    ? (left_d * (0.5f - t) + row_clean_diff * (0.5f + t))
-                    : (row_clean_diff * (1.5f - t) + right_d * (t - 0.5f));
-                int32_t pred_a = u.g_at_a_x2[k] + static_cast<int32_t>(std::lround(neighbor_diff));
-                ax2 = std::clamp<int32_t>(pred_a, u.a_lo_x2[k], u.a_hi_x2[k]);
-            }
-            int32_t bx2 = u.g_x2[k];
-            if (!swap_ab) {
-                dst64[k * 2 + 0] = tbl.inv_compand_u16[ax2];
-                dst64[k * 2 + 1] = tbl.inv_compand_u16[bx2];
-            } else {
-                dst64[k * 2 + 0] = tbl.inv_compand_u16[bx2];
-                dst64[k * 2 + 1] = tbl.inv_compand_u16[ax2];
-            }
+    uint8_t qa_mid[32];
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = in30[22 + i];
+        for (int s = 0; s < 4; ++s) {
+            int idx = i * 4 + s;
+            uint8_t code = (b >> (s * 2)) & 3U;
+            if ((i & 1) == 0 && s == 0) qa_mid[idx] = (code >= 2U) ? 96U : 32U;
+            else                        qa_mid[idx] = static_cast<uint8_t>(code * 32U + 16U);
         }
     }
+    qa_mid[31] = 0U;
+
+    const uint8_t *ga = tbl.imin_gather[a_imin];
+    const uint8_t *gb = tbl.imin_gather[b_imin];
+    int32_t gx2[32], g_at_a[32];
+    int32_t gmin = 32768, gmax = 0;
+    for (int k = 0; k < 32; ++k) {
+        gx2[k] = std::clamp<int32_t>(b_b14_x2 + static_cast<int32_t>(vb32[gb[k]]) * b_scale, 0, 32768);
+    }
+    for (int k = 0; k < 32; ++k) {
+        int32_t ga_v = (!swap_ab)
+            ? ((k > 0)  ? ((gx2[k - 1] + gx2[k]) >> 1) : gx2[0])
+            : ((k < 31) ? ((gx2[k] + gx2[k + 1]) >> 1) : gx2[31]);
+        g_at_a[k] = ga_v;
+        if (ga_v < gmin) gmin = ga_v;
+        if (ga_v > gmax) gmax = ga_v;
+    }
+    int32_t gsplit = (gmin + gmax) >> 1;
+    uint32_t base_q = (a_scale <= 8) ? 96U : (a_scale <= 16) ? 64U : (a_scale <= 32) ? 32U : (a_scale <= 64) ? 10U : (a_scale <= 128) ? 3U : 1U;
+
+    int64_t lg = 0, ld = 0, lw = 0;
+    int64_t hg = 0, hd = 0, hw = 0;
+    for (int k = 0; k < 32; ++k) {
+        uint8_t ai = ga[k];
+        int32_t a_mid = (ai == 31U)
+            ? std::clamp<int32_t>(a_b14_x2, 0, 32768)
+            : std::clamp<int32_t>(a_b14_x2 + static_cast<int32_t>(qa_mid[ai]) * a_scale, 0, 32768);
+        int32_t w = (ai == 31U) ? 96 : static_cast<int32_t>(((((ai & 7U) == 0U) ? 1U : 3U) * base_q) / 3U + 1U);
+        int32_t diff = a_mid - g_at_a[k];
+        if (g_at_a[k] <= gsplit) {
+            lg += static_cast<int64_t>(g_at_a[k]) * w; ld += static_cast<int64_t>(diff) * w; lw += w;
+        } else {
+            hg += static_cast<int64_t>(g_at_a[k]) * w; hd += static_cast<int64_t>(diff) * w; hw += w;
+        }
+    }
+    if (hw == 0) { hg = lg; hd = ld; hw = lw; }
+    if (lw == 0) { lg = hg; ld = hd; lw = hw; }
+
+    Rdc4TileDualBucket s{};
+    s.lo_g_x2    = static_cast<int16_t>(std::clamp<int64_t>(lg / std::max<int64_t>(1, lw), 0, 32767));
+    s.lo_diff_x2 = static_cast<int16_t>(std::clamp<int64_t>(ld / std::max<int64_t>(1, lw), -16384, 16384));
+    s.hi_g_x2    = static_cast<int16_t>(std::clamp<int64_t>(hg / std::max<int64_t>(1, hw), 0, 32767));
+    s.hi_diff_x2 = static_cast<int16_t>(std::clamp<int64_t>(hd / std::max<int64_t>(1, hw), -16384, 16384));
+    s.a_scale    = static_cast<uint16_t>(a_scale);
+    s.lo_w       = static_cast<uint16_t>(std::min<int64_t>(65535, std::max<int64_t>(1, lw / 8)));
+    s.hi_w       = static_cast<uint16_t>(std::min<int64_t>(65535, std::max<int64_t>(1, hw / 8)));
+    return s;
+}
+
+static inline void decode_rdc4_half30_2d_bilateral(
+    uint32_t rh,
+    uint32_t ct,
+    uint32_t rows_half,
+    uint32_t cols_tile,
+    const uint8_t in30[30],
+    bool swap_ab,
+    const Rdc4TileDualBucket *sgrid,
+    const RdcTables &tbl,
+    uint16_t *dst64)
+{
+    Rdc4HalfUnpacked u;
+    unpack_rdc4_half30_clean(in30, swap_ab, tbl, u);
+
+    int32_t local_diff[32];
+    for (int k = 0; k < 32; ++k) {
+        local_diff[k] = u.a_mid_x2[k] - u.g_at_a_x2[k];
+    }
+
+    for (int k = 0; k < 32; ++k) {
+        int32_t bx2 = u.g_x2[k];
+        int32_t ax2 = u.a_mid_x2[k];
+        uint8_t ai  = u.ga[k];
+
+        if (ai == 31U) {
+            ax2 = u.a_lo_x2[k]; // Exact 14-bit minimum anchor
+        } else {
+            // Sony x2 domain is piecewise logarithmic (4096 units = 1.0 EV stop across midtones/highlights)
+            int32_t half_bin = (u.a_hi_x2[k] - u.a_lo_x2[k]) >> 1;
+            bool is_1bit = ((ai & 7U) == 0U);
+
+            if (u.a_scale <= 12) {
+                if (is_1bit && u.a_scale >= 6) {
+                    int kL = (k > 0) ? (k - 1) : (k + 1);
+                    int kR = (k < 31) ? (k + 1) : (k - 1);
+                    int32_t avg_d = (local_diff[kL] + local_diff[kR]) >> 1;
+                    ax2 = std::clamp<int32_t>(u.g_at_a_x2[k] + avg_d, u.a_lo_x2[k], u.a_hi_x2[k]);
+                }
+            } else if (half_bin >= 200) {
+                int32_t gp = u.g_at_a_x2[k];
+                float w_tot = 0.0f;
+                float d_tot = 0.0f;
+
+                if (u.a_scale <= 48) {
+                    float intra_q = (u.a_scale <= 16) ? 40.0f : (u.a_scale <= 24) ? 22.0f : (u.a_scale <= 32) ? 10.0f : 4.0f;
+                    int m0 = std::max(0, k - 4), m1 = std::min(31, k + 4);
+                    for (int m = m0; m <= m1; ++m) {
+                        if (m == k) continue;
+                        uint8_t mai = u.ga[m];
+                        if (mai != 31U && (mai & 7U) == 0U) continue;
+                        int32_t dg = std::abs(u.g_at_a_x2[m] - gp);
+                        if (dg < 2200) {
+                            float wm = ((mai == 31U) ? 80.0f : intra_q) * (1.0f - static_cast<float>(dg) * (1.0f / 2200.0f));
+                            int32_t md = (mai == 31U) ? (u.a_lo_x2[m] - u.g_at_a_x2[m]) : local_diff[m];
+                            d_tot += wm * static_cast<float>(md);
+                            w_tot += wm;
+                        }
+                    }
+                }
+
+                int r0 = std::max(0, static_cast<int>(rh) - 8);
+                int r1 = std::min(static_cast<int>(rows_half) - 1, static_cast<int>(rh) + 8);
+                int c0 = std::max(0, static_cast<int>(ct) - 2);
+                int c1 = std::min(static_cast<int>(cols_tile) - 1, static_cast<int>(ct) + 2);
+                for (int nr = r0; nr <= r1; ++nr) {
+                    float wy = 1.0f / (1.0f + 0.30f * static_cast<float>(std::abs(nr - static_cast<int>(rh))));
+                    for (int nc = c0; nc <= c1; ++nc) {
+                        float wx = 1.0f / (1.0f + 0.75f * static_cast<float>(std::abs(nc - static_cast<int>(ct))));
+                        const Rdc4TileDualBucket &ns = sgrid[static_cast<size_t>(nr) * cols_tile + static_cast<size_t>(nc)];
+                        int32_t dg0 = std::abs(static_cast<int32_t>(ns.lo_g_x2) - gp);
+                        if (dg0 < 3200) {
+                            float wl = 1.0f - static_cast<float>(dg0) * (1.0f / 3200.0f);
+                            float w = static_cast<float>(ns.lo_w) * wy * wx * wl * wl;
+                            d_tot += w * static_cast<float>(ns.lo_diff_x2);
+                            w_tot += w;
+                        }
+                        int32_t dg1 = std::abs(static_cast<int32_t>(ns.hi_g_x2) - gp);
+                        if (dg1 < 3200) {
+                            float wl = 1.0f - static_cast<float>(dg1) * (1.0f / 3200.0f);
+                            float w = static_cast<float>(ns.hi_w) * wy * wx * wl * wl;
+                            d_tot += w * static_cast<float>(ns.hi_diff_x2);
+                            w_tot += w;
+                        }
+                    }
+                }
+
+                float pred_diff = (w_tot > 0.5f) ? (d_tot / w_tot) : 0.0f;
+                float blend = std::clamp((static_cast<float>(half_bin) - 180.0f) * (1.0f / 520.0f), 0.0f, 1.0f);
+                int32_t target_a = gp + static_cast<int32_t>(std::lround(pred_diff));
+                int32_t blended_a = static_cast<int32_t>(std::lround((1.0f - blend) * static_cast<float>(ax2) + blend * static_cast<float>(target_a)));
+                ax2 = std::clamp<int32_t>(blended_a, u.a_lo_x2[k], u.a_hi_x2[k]);
+            }
+        }
+
+        if (!swap_ab) {
+            dst64[k * 2 + 0] = tbl.inv_compand_u16[ax2];
+            dst64[k * 2 + 1] = tbl.inv_compand_u16[bx2];
+        } else {
+            dst64[k * 2 + 0] = tbl.inv_compand_u16[bx2];
+            dst64[k * 2 + 1] = tbl.inv_compand_u16[ax2];
+        }
+    }
+}
+
+static inline void decode_rdc4_frame_2d_bilateral(
+    const uint8_t *payload,
+    uint32_t width,
+    uint32_t height,
+    uint16_t *out_bayer)
+{
+    uint32_t rows_half = height / 2U;
+    uint32_t cols_tile = width / 64U;
+    const RdcTables &tbl = rdc_tables();
+
+    std::vector<Rdc4TileDualBucket> sum0(static_cast<size_t>(rows_half) * cols_tile);
+    std::vector<Rdc4TileDualBucket> sum1(static_cast<size_t>(rows_half) * cols_tile);
+    Rdc4TileDualBucket *p_sum0 = sum0.data();
+    Rdc4TileDualBucket *p_sum1 = sum1.data();
+
+    auto summarize_row = [&](uint32_t rh) {
+        const uint8_t *rs = payload + static_cast<size_t>(rh) * cols_tile * 60U;
+        for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+            p_sum0[static_cast<size_t>(rh) * cols_tile + ct] = summarize_rdc4_half30(rs + ct * 60U + 0U,  false, tbl);
+            p_sum1[static_cast<size_t>(rh) * cols_tile + ct] = summarize_rdc4_half30(rs + ct * 60U + 30U, true,  tbl);
+        }
+    };
+    auto decode_row = [&](uint32_t rh) {
+        const uint8_t *rs = payload + static_cast<size_t>(rh) * cols_tile * 60U;
+        uint16_t *d0 = out_bayer + static_cast<size_t>(rh * 2U + 0U) * width;
+        uint16_t *d1 = out_bayer + static_cast<size_t>(rh * 2U + 1U) * width;
+        for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+            decode_rdc4_half30_2d_bilateral(rh, ct, rows_half, cols_tile, rs + ct * 60U + 0U,  false, p_sum0, tbl, d0 + ct * 64U);
+            decode_rdc4_half30_2d_bilateral(rh, ct, rows_half, cols_tile, rs + ct * 60U + 30U, true,  p_sum1, tbl, d1 + ct * 64U);
+        }
+    };
+
+#ifdef __APPLE__
+    dispatch_apply(rows_half, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t rh) {
+        summarize_row(static_cast<uint32_t>(rh));
+    });
+    dispatch_apply(rows_half, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t rh) {
+        decode_row(static_cast<uint32_t>(rh));
+    });
+#else
+    for (uint32_t rh = 0; rh < rows_half; ++rh) summarize_row(rh);
+    for (uint32_t rh = 0; rh < rows_half; ++rh) decode_row(rh);
+#endif
 }
 
 // RDC5 (SRAW LT v2, raw_fmt = 5, 64 B / 64x2 tile = 32 B / half-row):
@@ -1874,25 +2048,9 @@ static inline bool decode_bayer_u16(
 {
     if (raw_fmt == 4U) {
         if ((width % 64U) != 0U || (height & 1U) != 0U) return false;
-        uint32_t rows_half = height / 2U;
-        uint32_t cols_tile = width / 64U;
-        size_t expected = static_cast<size_t>(rows_half) * cols_tile * 60U;
+        size_t expected = static_cast<size_t>(height / 2U) * (width / 64U) * 60U;
         if (payload_len < expected) return false;
-        const RdcTables &tbl = rdc_tables();
-
-        auto decode_lt_row_pair = [&](uint32_t rh) {
-            const uint8_t *row_src = payload + static_cast<size_t>(rh) * cols_tile * 60U;
-            decode_rdc4_row_clean(row_src, cols_tile, out_bayer + (rh * 2U + 0U) * width, false, tbl, 0U);
-            decode_rdc4_row_clean(row_src, cols_tile, out_bayer + (rh * 2U + 1U) * width, true,  tbl, 30U);
-        };
-
-#ifdef __APPLE__
-        dispatch_apply(rows_half, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t rh) {
-            decode_lt_row_pair(static_cast<uint32_t>(rh));
-        });
-#else
-        for (uint32_t rh = 0; rh < rows_half; ++rh) decode_lt_row_pair(rh);
-#endif
+        decode_rdc4_frame_2d_bilateral(payload, width, height, out_bayer);
         return true;
     }
     if (raw_fmt == 5U) {
@@ -1989,6 +2147,120 @@ static inline void compute_wb_gains(float kelvin, float &r_gain, float &g_gain, 
     b_gain = 1.58f * std::exp(-0.62f * ratio);
 }
 
+static inline void compute_camlv_wb_gains(float kelvin, float tint, float &r_gain, float &g_gain, float &b_gain) {
+    // Sony IMX510 CAMLV hardware buffer uses a fixed ~5350K sensor pre-gain (measured D65 6500K neutral: R/G=0.909, B/G=1.047).
+    float t = std::clamp(kelvin, 2000.0f, 12000.0f);
+    float ratio = std::log(t / 6500.0f);
+    float tint_g = std::exp2(-std::clamp(tint, -100.0f, 100.0f) / 300.0f);
+    r_gain = (1.100f * std::exp(0.52f * ratio)) / tint_g;
+    g_gain = 1.000f;
+    b_gain = (0.955f * std::exp(-0.62f * ratio)) / tint_g;
+}
+
+static inline uint32_t estimate_camlv_clip_awb_kelvin(int fd, const ClipInfo &ci) {
+    if (fd < 0 || ci.frames.empty() || ci.active_w < 64U || ci.active_h < 16U) return 6500U;
+    const RdcTables &tbl = rdc_tables();
+    size_t cand_idx[3] = { 0U, ci.frames.size() / 2U, ci.frames.size() - 1U };
+    double neu_r = 0.0, neu_g = 0.0, neu_b = 0.0;
+    long neu_cnt = 0;
+
+    for (int si = 0; si < 3; ++si) {
+        size_t fi = cand_idx[si];
+        if (si > 0 && fi == cand_idx[si - 1]) continue;
+        const FrameEntry &fe = ci.frames[fi];
+        std::vector<uint8_t> pay(fe.payload_len);
+        if (!pread_exact(fd, pay.data(), pay.size(), fe.file_offset + ci.frame_hdr_size)) continue;
+
+        uint32_t rows_half_act = ci.active_h / 2U;
+        if (ci.raw_fmt == 4U || ci.raw_fmt == 5U || ci.raw_fmt == 6U) {
+            uint32_t cols_tile = ci.width / 64U;
+            uint32_t cols_tile_act = ci.active_w / 64U;
+            uint32_t tile_bytes = (ci.raw_fmt == 4U) ? 60U : ((ci.raw_fmt == 5U) ? 64U : 128U);
+            uint16_t row0[64], row1[64];
+            for (uint32_t rh = 4U; rh + 4U < rows_half_act; rh += 8U) {
+                const uint8_t *rs = pay.data() + static_cast<size_t>(rh) * cols_tile * tile_bytes;
+                for (uint32_t ct = 0U; ct < cols_tile_act; ct += 2U) {
+                    const uint8_t *tp = rs + ct * tile_bytes;
+                    if (ci.raw_fmt == 4U) {
+                        decode_rdc4_lt_half30(tp + 0U,  row0, false, tbl);
+                        decode_rdc4_lt_half30(tp + 30U, row1, true,  tbl);
+                    } else if (ci.raw_fmt == 5U) {
+                        decode_rdc5_lt_half32(tp + 0U,  row0, false, tbl);
+                        decode_rdc5_lt_half32(tp + 32U, row1, true,  tbl);
+                    } else {
+                        uint8_t h0[64], h1[64];
+                        for (int blk = 0; blk < 8; ++blk) {
+                            std::memcpy(h0 + blk * 8, tp + blk * 16 + 0, 8);
+                            std::memcpy(h1 + blk * 8, tp + blk * 16 + 8, 8);
+                        }
+                        decode_rdc6_half64(h0, row0, false, tbl);
+                        decode_rdc6_half64(h1, row1, true,  tbl);
+                    }
+                    for (int x = 0; x < 64; x += 4) {
+                        double r  = static_cast<double>(row0[x])     - static_cast<double>(ci.black_level);
+                        double gr = static_cast<double>(row0[x + 1]) - static_cast<double>(ci.black_level);
+                        double gb = static_cast<double>(row1[x])     - static_cast<double>(ci.black_level);
+                        double b  = static_cast<double>(row1[x + 1]) - static_cast<double>(ci.black_level);
+                        double g  = 0.5 * (gr + gb);
+                        if (g > 2200.0 && g < 38000.0) {
+                            double rg_ratio = r / g;
+                            double bg_ratio = b / g;
+                            double prod = rg_ratio * bg_ratio;
+                            if (rg_ratio > 0.68 && rg_ratio < 1.42 &&
+                                bg_ratio > 0.65 && bg_ratio < 1.45 &&
+                                prod > 0.84 && prod < 1.12) {
+                                double w = std::sqrt(g);
+                                neu_r += r * w;
+                                neu_g += g * w;
+                                neu_b += b * w;
+                                ++neu_cnt;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (ci.raw_fmt >= 13U && ci.raw_fmt <= 16U) {
+            uint32_t cols_half = ci.width / 2U;
+            uint32_t cols_half_act = ci.active_w / 2U;
+            for (uint32_t rh = 4U; rh + 4U < rows_half_act; rh += 8U) {
+                const uint8_t *rs = pay.data() + static_cast<size_t>(rh) * cols_half * 8U;
+                for (uint32_t ch = 0U; ch < cols_half_act; ch += 4U) {
+                    const uint8_t *sp = rs + ch * 8U;
+                    double r  = static_cast<double>(rd_u16(sp + 0)) - static_cast<double>(ci.black_level);
+                    double gr = static_cast<double>(rd_u16(sp + 2)) - static_cast<double>(ci.black_level);
+                    double gb = static_cast<double>(rd_u16(sp + 4)) - static_cast<double>(ci.black_level);
+                    double b  = static_cast<double>(rd_u16(sp + 6)) - static_cast<double>(ci.black_level);
+                    double g  = 0.5 * (gr + gb);
+                    if (g > 2200.0 && g < 38000.0) {
+                        double rg_ratio = r / g;
+                        double bg_ratio = b / g;
+                        double prod = rg_ratio * bg_ratio;
+                        if (rg_ratio > 0.68 && rg_ratio < 1.42 &&
+                            bg_ratio > 0.65 && bg_ratio < 1.45 &&
+                            prod > 0.84 && prod < 1.12) {
+                            double w = std::sqrt(g);
+                            neu_r += r * w;
+                            neu_g += g * w;
+                            neu_b += b * w;
+                            ++neu_cnt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float est_k = 6500.0f;
+    if (neu_cnt >= 60 && neu_r > 0.0 && neu_b > 0.0) {
+        float raw_rg = static_cast<float>(neu_g / neu_r);
+        float raw_bg = static_cast<float>(neu_g / neu_b);
+        float rb_gain_ratio = std::clamp(raw_rg / std::max(0.2f, raw_bg), 0.45f, 2.60f);
+        float ln_t = std::log(rb_gain_ratio / 1.1518325f) / 1.14f;
+        est_k = std::clamp(6500.0f * std::exp(ln_t), 2800.0f, 8500.0f);
+    }
+    return static_cast<uint32_t>(std::lround(est_k));
+}
+
 static inline void resolve_raw_color_params(
     uint32_t clip_wb_kelvin,
     bool wb_premultiplied,
@@ -2039,18 +2311,12 @@ static inline void resolve_raw_color_params(
 
     float base_k = static_cast<float>((clip_wb_kelvin >= 2000U && clip_wb_kelvin <= 12000U) ? clip_wb_kelvin : 5500U);
     float target_k = as_shot ? base_k : kelv;
-    float tint_g   = as_shot ? 1.0f : std::exp2(-tint / 300.0f);
+    float eff_tint = as_shot ? 0.0f : tint;
     float rg = 1.0f, gg = 1.0f, bg = 1.0f;
     if (wb_premultiplied) {
-        if (!as_shot) {
-            float r0, g0, b0, r1, g1, b1;
-            compute_wb_gains(base_k, r0, g0, b0);
-            compute_wb_gains(target_k, r1, g1, b1);
-            rg = (r1 / std::max(0.01f, r0)) / tint_g;
-            gg = 1.0f;
-            bg = (b1 / std::max(0.01f, b0)) / tint_g;
-        }
+        compute_camlv_wb_gains(target_k, eff_tint, rg, gg, bg);
     } else {
+        float tint_g = std::exp2(-eff_tint / 300.0f);
         compute_wb_gains(target_k, rg, gg, bg);
         rg /= tint_g;
         bg /= tint_g;
@@ -2079,9 +2345,9 @@ static inline void resolve_raw_color_params(
         }
     } else if (wb_premultiplied) {
         // Calibrated post-WB Sony IMX510 -> Rec.709 / S-Cinetone matrix (rows sum strictly to 1.000)
-        out_matrix[0] =  1.520f; out_matrix[1] = -0.410f; out_matrix[2] = -0.110f;
-        out_matrix[3] = -0.160f; out_matrix[4] =  1.380f; out_matrix[5] = -0.220f;
-        out_matrix[6] = -0.020f; out_matrix[7] = -0.380f; out_matrix[8] =  1.400f;
+        out_matrix[0] =  1.620f; out_matrix[1] = -0.480f; out_matrix[2] = -0.140f;
+        out_matrix[3] = -0.175f; out_matrix[4] =  1.435f; out_matrix[5] = -0.260f;
+        out_matrix[6] = -0.015f; out_matrix[7] = -0.415f; out_matrix[8] =  1.430f;
     } else {
         out_matrix[0] =  1.718f; out_matrix[1] = -0.562f; out_matrix[2] = -0.155f;
         out_matrix[3] = -0.186f; out_matrix[4] =  1.610f; out_matrix[5] = -0.424f;
@@ -2190,11 +2456,12 @@ static inline void debayer_to_bgra(
     auto sample = [&](int x, int y) -> float {
         int cx = clamp_x(x);
         int cy = clamp_y(y);
-        float v = (static_cast<float>(bayer[static_cast<size_t>(cy) * src_stride + cx]) - blk) * inv_range;
-        return (v > 0.0f) ? v : 0.0f;
+        // Keep signed excursions around black_level through demosaic so unequal-variance RGB read noise is never rectified purple
+        return (static_cast<float>(bayer[static_cast<size_t>(cy) * src_stride + cx]) - blk) * inv_range;
     };
 
     bool full_res = (dst_w == act_w && dst_h == act_h);
+    bool quarter_aa = (!full_res && (dst_w * 3U <= act_w) && (dst_h * 3U <= act_h));
 
     auto process_row = [&](uint32_t dy) {
         uint32_t out_row = bottom_up ? (dst_h - 1U - dy) : dy;
@@ -2239,23 +2506,41 @@ static inline void debayer_to_bgra(
                     r_raw = 0.25f * (nw + ne + sw + se) + 0.1875f * (4.0f * c - n2 - s2 - w2 - e2);
                 }
             } else {
-                // Fast clean 2x2 RGGB superpixel box-debayer for Premiere 1/2 & 1/4 proxy playback
-                int sx = static_cast<int>((static_cast<uint64_t>(dx) * act_w) / dst_w) & ~1;
+                // Fast clean RGGB superpixel box-debayer (with 4x4 2x2-quad anti-aliasing for 1/4 & preview scales)
+                int sx0 = static_cast<int>((static_cast<uint64_t>(dx) * act_w) / dst_w) & ~1;
                 int sy0 = sy & ~1;
-                if (sx + 1 >= static_cast<int>(act_w)) sx = static_cast<int>(act_w) - 2;
+                if (sx0 + 1 >= static_cast<int>(act_w)) sx0 = static_cast<int>(act_w) - 2;
                 if (sy0 + 1 >= static_cast<int>(act_h)) sy0 = static_cast<int>(act_h) - 2;
-                r_raw = sample(sx, sy0);
-                g_raw = 0.5f * (sample(sx + 1, sy0) + sample(sx, sy0 + 1));
-                b_raw = sample(sx + 1, sy0 + 1);
+                if (quarter_aa) {
+                    int sx1 = std::min(sx0 + 2, static_cast<int>(act_w) - 2);
+                    int sy1 = std::min(sy0 + 2, static_cast<int>(act_h) - 2);
+                    r_raw = 0.25f * (sample(sx0, sy0) + sample(sx1, sy0) + sample(sx0, sy1) + sample(sx1, sy1));
+                    g_raw = 0.125f * (sample(sx0 + 1, sy0) + sample(sx0, sy0 + 1) +
+                                      sample(sx1 + 1, sy0) + sample(sx1, sy0 + 1) +
+                                      sample(sx0 + 1, sy1) + sample(sx0, sy1 + 1) +
+                                      sample(sx1 + 1, sy1) + sample(sx1, sy1 + 1));
+                    b_raw = 0.25f * (sample(sx0 + 1, sy0 + 1) + sample(sx1 + 1, sy0 + 1) +
+                                     sample(sx0 + 1, sy1 + 1) + sample(sx1 + 1, sy1 + 1));
+                } else {
+                    r_raw = sample(sx0, sy0);
+                    g_raw = 0.5f * (sample(sx0 + 1, sy0) + sample(sx0, sy0 + 1));
+                    b_raw = sample(sx0 + 1, sy0 + 1);
+                }
             }
-
-            r_raw = std::max(0.0f, r_raw);
-            g_raw = std::max(0.0f, g_raw);
-            b_raw = std::max(0.0f, b_raw);
 
             float r_lin = r_raw * rg;
             float g_lin = g_raw * gg;
             float b_lin = b_raw * bg;
+
+            // Deep-shadow chroma noise damping (keeps true black shadows neutral without purple/green read-noise speckle)
+            float raw_lum = 0.25f * r_lin + 0.60f * g_lin + 0.15f * b_lin;
+            if (raw_lum < 0.0040f) {
+                float cw = std::clamp((raw_lum - 0.0004f) * (1.0f / 0.0036f), 0.0f, 1.0f);
+                cw = cw * cw * (3.0f - 2.0f * cw);
+                r_lin = raw_lum + (r_lin - raw_lum) * cw;
+                g_lin = raw_lum + (g_lin - raw_lum) * cw;
+                b_lin = raw_lum + (b_lin - raw_lum) * cw;
+            }
 
             // Channel-correlated highlight recovery (eliminates magenta/cyan cast on clipped sensor channels)
             if (hl_rec > 0.0f) {
@@ -2273,9 +2558,9 @@ static inline void debayer_to_bgra(
                 }
             }
 
-            r_lin *= exp_gain;
-            g_lin *= exp_gain;
-            b_lin *= exp_gain;
+            r_lin = std::max(0.0f, r_lin) * exp_gain;
+            g_lin = std::max(0.0f, g_lin) * exp_gain;
+            b_lin = std::max(0.0f, b_lin) * exp_gain;
 
             float r = m00 * r_lin + m01 * g_lin + m02 * b_lin;
             float g = m10 * r_lin + m11 * g_lin + m12 * b_lin;

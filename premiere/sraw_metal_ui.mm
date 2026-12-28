@@ -111,8 +111,7 @@ inline int reflect_coord(int c, int lim) {
 inline float sample_bayer(device const ushort *bayer, int x, int y, constant SrawGpuParams &p) {
     int cx = reflect_coord(x, int(p.act_w));
     int cy = reflect_coord(y, int(p.act_h));
-    float v = (float(bayer[uint(cy) * p.src_stride + uint(cx)]) - p.black_level) * p.inv_range;
-    return max(0.0f, v);
+    return (float(bayer[uint(cy) * p.src_stride + uint(cx)]) - p.black_level) * p.inv_range;
 }
 
 inline float linear_to_slog3(float x) {
@@ -183,22 +182,40 @@ inline float3 process_pixel(
             r_raw = 0.25f * (nw + ne + sw + se) + 0.1875f * (4.0f * c - n2 - s2 - w2 - e2);
         }
     } else {
-        int sx = int((ulong(dx) * ulong(p.act_w)) / ulong(p.dst_w)) & ~1;
+        int sx0 = int((ulong(dx) * ulong(p.act_w)) / ulong(p.dst_w)) & ~1;
         int sy0 = sy & ~1;
-        if (sx + 1 >= int(p.act_w)) sx = int(p.act_w) - 2;
+        if (sx0 + 1 >= int(p.act_w)) sx0 = int(p.act_w) - 2;
         if (sy0 + 1 >= int(p.act_h)) sy0 = int(p.act_h) - 2;
-        r_raw = sample_bayer(bayer, sx, sy0, p);
-        g_raw = 0.5f * (sample_bayer(bayer, sx + 1, sy0, p) + sample_bayer(bayer, sx, sy0 + 1, p));
-        b_raw = sample_bayer(bayer, sx + 1, sy0 + 1, p);
+        if ((p.flags & 32u) != 0u) {
+            int sx1 = min(sx0 + 2, int(p.act_w) - 2);
+            int sy1 = min(sy0 + 2, int(p.act_h) - 2);
+            r_raw = 0.25f * (sample_bayer(bayer, sx0, sy0, p) + sample_bayer(bayer, sx1, sy0, p) +
+                             sample_bayer(bayer, sx0, sy1, p) + sample_bayer(bayer, sx1, sy1, p));
+            g_raw = 0.125f * (sample_bayer(bayer, sx0 + 1, sy0, p) + sample_bayer(bayer, sx0, sy0 + 1, p) +
+                              sample_bayer(bayer, sx1 + 1, sy0, p) + sample_bayer(bayer, sx1, sy0 + 1, p) +
+                              sample_bayer(bayer, sx0 + 1, sy1, p) + sample_bayer(bayer, sx0, sy1 + 1, p) +
+                              sample_bayer(bayer, sx1 + 1, sy1, p) + sample_bayer(bayer, sx1, sy1 + 1, p));
+            b_raw = 0.25f * (sample_bayer(bayer, sx0 + 1, sy0 + 1, p) + sample_bayer(bayer, sx1 + 1, sy0 + 1, p) +
+                             sample_bayer(bayer, sx0 + 1, sy1 + 1, p) + sample_bayer(bayer, sx1 + 1, sy1 + 1, p));
+        } else {
+            r_raw = sample_bayer(bayer, sx0, sy0, p);
+            g_raw = 0.5f * (sample_bayer(bayer, sx0 + 1, sy0, p) + sample_bayer(bayer, sx0, sy0 + 1, p));
+            b_raw = sample_bayer(bayer, sx0 + 1, sy0 + 1, p);
+        }
     }
-
-    r_raw = max(0.0f, r_raw);
-    g_raw = max(0.0f, g_raw);
-    b_raw = max(0.0f, b_raw);
 
     float r_lin = r_raw * p.rg;
     float g_lin = g_raw * p.gg;
     float b_lin = b_raw * p.bg;
+
+    float raw_lum = 0.25f * r_lin + 0.60f * g_lin + 0.15f * b_lin;
+    if (raw_lum < 0.0040f) {
+        float cw = clamp((raw_lum - 0.0004f) * (1.0f / 0.0036f), 0.0f, 1.0f);
+        cw = cw * cw * (3.0f - 2.0f * cw);
+        r_lin = raw_lum + (r_lin - raw_lum) * cw;
+        g_lin = raw_lum + (g_lin - raw_lum) * cw;
+        b_lin = raw_lum + (b_lin - raw_lum) * cw;
+    }
 
     if (p.hl_rec > 0.0f) {
         float max_raw = max(r_raw, max(g_raw, b_raw));
@@ -215,9 +232,9 @@ inline float3 process_pixel(
         }
     }
 
-    r_lin *= p.exp_gain;
-    g_lin *= p.exp_gain;
-    b_lin *= p.exp_gain;
+    r_lin = max(0.0f, r_lin) * p.exp_gain;
+    g_lin = max(0.0f, g_lin) * p.exp_gain;
+    b_lin = max(0.0f, b_lin) * p.exp_gain;
 
     float r = p.m00 * r_lin + p.m01 * g_lin + p.m02 * b_lin;
     float g = p.m10 * r_lin + p.m11 * g_lin + p.m12 * b_lin;
@@ -1051,11 +1068,14 @@ bool metal_debayer_to_bgra(
         p.dst_h         = dst_h;
         p.dst_stride_px = dst_w;
         p.color_mode    = static_cast<uint32_t>(eff_cmode);
+        bool full_res = (dst_w == act_w && dst_h == act_h);
+        bool quarter_aa = (!full_res && (dst_w * 3U <= act_w) && (dst_h * 3U <= act_h));
         p.flags         = (is_float32 ? 1U : 0U) |
                           (bottom_up ? 2U : 0U) |
-                          ((dst_w == act_w && dst_h == act_h) ? 4U : 0U) |
+                          (full_res ? 4U : 0U) |
                           (lut_active ? 8U : 0U) |
-                          (wb_premultiplied ? 16U : 0U);
+                          (wb_premultiplied ? 16U : 0U) |
+                          (quarter_aa ? 32U : 0U);
         p.black_level   = static_cast<float>(black_level);
         p.inv_range     = 1.0f / std::max(1.0f, static_cast<float>(white_level) - static_cast<float>(black_level));
         p.rg            = rg;

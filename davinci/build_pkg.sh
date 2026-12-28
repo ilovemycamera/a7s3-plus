@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 BUNDLE_ID="org.a7s3plus.resolve.SRAWStudio"
 PKG_ID="org.a7s3plus.resolve.SRAWStudio.pkg"
 MIN_MACOS="${MIN_MACOS:-13.0}"

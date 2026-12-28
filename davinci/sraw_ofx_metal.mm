@@ -57,9 +57,9 @@ static constexpr float kMtxSensorToRec709[9] = {
 };
 
 static constexpr float kMtxSensorPostWbToRec709[9] = {
-     1.5200000f, -0.4100000f, -0.1100000f,
-    -0.1600000f,  1.3800000f, -0.2200000f,
-    -0.0200000f, -0.3800000f,  1.4000000f
+     1.6200000f, -0.4800000f, -0.1400000f,
+    -0.1750000f,  1.4350000f, -0.2600000f,
+    -0.0150000f, -0.4150000f,  1.4300000f
 };
 
 // Exact CIE 1931 D65 chromaticity transform:
@@ -249,8 +249,7 @@ inline int reflect_coord(int c, int lim) {
 inline float sample_bayer(device const ushort *bayer, int x, int y, constant GpuOfxParams &p) {
     int cx = reflect_coord(x, int(p.act_w));
     int cy = reflect_coord(y, int(p.act_h));
-    float v = (float(bayer[uint(cy) * p.src_stride + uint(cx)]) - p.black_level) * p.inv_range;
-    return max(0.0f, v);
+    return (float(bayer[uint(cy) * p.src_stride + uint(cx)]) - p.black_level) * p.inv_range;
 }
 
 inline float3 demosaic_malvar5x5(device const ushort *bayer, int x, int y, constant GpuOfxParams &p) {
@@ -281,7 +280,7 @@ inline float3 demosaic_malvar5x5(device const ushort *bayer, int x, int y, const
         g_raw = 0.25f * (n1 + s1 + w1 + e1) + 0.125f * (4.0f * c - n2 - s2 - w2 - e2);
         r_raw = 0.25f * (nw + ne + sw + se) + 0.1875f * (4.0f * c - n2 - s2 - w2 - e2);
     }
-    return max(float3(0.0f), float3(r_raw, g_raw, b_raw));
+    return float3(r_raw, g_raw, b_raw);
 }
 
 inline float linear_to_davinci_intermediate(float L) {
@@ -368,6 +367,15 @@ kernel void SrawResolveDebayerKernel(
     float g_lin = g_raw * p.gg;
     float b_lin = b_raw * p.bg;
 
+    float raw_lum = 0.25f * r_lin + 0.60f * g_lin + 0.15f * b_lin;
+    if (raw_lum < 0.0040f) {
+        float cw = clamp((raw_lum - 0.0004f) * (1.0f / 0.0036f), 0.0f, 1.0f);
+        cw = cw * cw * (3.0f - 2.0f * cw);
+        r_lin = raw_lum + (r_lin - raw_lum) * cw;
+        g_lin = raw_lum + (g_lin - raw_lum) * cw;
+        b_lin = raw_lum + (b_lin - raw_lum) * cw;
+    }
+
     if (p.hl_rec > 0.0f) {
         float max_raw = max(r_raw, max(g_raw, b_raw));
         if (max_raw > 0.92f) {
@@ -383,9 +391,9 @@ kernel void SrawResolveDebayerKernel(
         }
     }
 
-    r_lin *= p.exp_gain;
-    g_lin *= p.exp_gain;
-    b_lin *= p.exp_gain;
+    r_lin = max(0.0f, r_lin) * p.exp_gain;
+    g_lin = max(0.0f, g_lin) * p.exp_gain;
+    b_lin = max(0.0f, b_lin) * p.exp_gain;
 
     float r = p.m00 * r_lin + p.m01 * g_lin + p.m02 * b_lin;
     float g = p.m10 * r_lin + p.m11 * g_lin + p.m12 * b_lin;
@@ -579,14 +587,7 @@ void compute_resolve_color_matrix_and_gains(
 
     float rg = 1.0f, gg = 1.0f, bg = 1.0f;
     if (p.wb_premultiplied) {
-        if (!p.use_as_shot_wb) {
-            float r0, g0, b0, r1, g1, b1;
-            sraw::compute_wb_gains(static_cast<uint32_t>(base_k + 0.5f), r0, g0, b0);
-            sraw::compute_wb_gains(static_cast<uint32_t>(target_k + 0.5f), r1, g1, b1);
-            rg = (r1 / std::max(0.01f, r0)) / tint_g;
-            gg = 1.0f;
-            bg = (b1 / std::max(0.01f, b0)) / tint_g;
-        }
+        sraw::compute_camlv_wb_gains(target_k, tint, rg, gg, bg);
     } else {
         sraw::compute_wb_gains(static_cast<uint32_t>(target_k + 0.5f), rg, gg, bg);
         rg /= tint_g;
@@ -777,8 +778,7 @@ void render_bayer_to_ofx_cpu_window(
     auto sample = [&](int x, int y) -> float {
         int cx = reflect_c(x, act_w_i);
         int cy = reflect_c(y, act_h_i);
-        float v = (static_cast<float>(bayer[static_cast<size_t>(cy) * params.src_stride + cx]) - blk) * inv_range;
-        return (v > 0.0f) ? v : 0.0f;
+        return (static_cast<float>(bayer[static_cast<size_t>(cy) * params.src_stride + cx]) - blk) * inv_range;
     };
 
     const uint8_t *base_bytes = reinterpret_cast<const uint8_t *>(dst_base_rgba32f);
@@ -831,13 +831,18 @@ void render_bayer_to_ofx_cpu_window(
                 g_raw = 0.25f * (n1 + s1 + w1 + e1) + 0.125f * (4.0f * c - n2 - s2 - w2 - e2);
                 r_raw = 0.25f * (nw + ne + sw + se) + 0.1875f * (4.0f * c - n2 - s2 - w2 - e2);
             }
-            r_raw = std::max(0.0f, r_raw);
-            g_raw = std::max(0.0f, g_raw);
-            b_raw = std::max(0.0f, b_raw);
-
             float r_lin = r_raw * rg;
             float g_lin = g_raw * gg;
             float b_lin = b_raw * bg;
+
+            float raw_lum = 0.25f * r_lin + 0.60f * g_lin + 0.15f * b_lin;
+            if (raw_lum < 0.0040f) {
+                float cw = std::clamp((raw_lum - 0.0004f) * (1.0f / 0.0036f), 0.0f, 1.0f);
+                cw = cw * cw * (3.0f - 2.0f * cw);
+                r_lin = raw_lum + (r_lin - raw_lum) * cw;
+                g_lin = raw_lum + (g_lin - raw_lum) * cw;
+                b_lin = raw_lum + (b_lin - raw_lum) * cw;
+            }
 
             if (hl_rec > 0.0f) {
                 float max_raw = std::max(r_raw, std::max(g_raw, b_raw));
@@ -854,9 +859,9 @@ void render_bayer_to_ofx_cpu_window(
                 }
             }
 
-            r_lin *= exp_gain;
-            g_lin *= exp_gain;
-            b_lin *= exp_gain;
+            r_lin = std::max(0.0f, r_lin) * exp_gain;
+            g_lin = std::max(0.0f, g_lin) * exp_gain;
+            b_lin = std::max(0.0f, b_lin) * exp_gain;
 
             float r = mtx[0] * r_lin + mtx[1] * g_lin + mtx[2] * b_lin;
             float g = mtx[3] * r_lin + mtx[4] * g_lin + mtx[5] * b_lin;

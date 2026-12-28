@@ -38,6 +38,7 @@
 #endif
 
 static constexpr csSDK_uint32 kSrawFileType = 'SRAW';
+static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1310;
 
 extern "C" DllExport PREMPLUGENTRY xImportEntry(
     csSDK_int32 selector,
@@ -706,7 +707,7 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
 
     if (st->ppix_cache) {
         prSuiteError cache_rc = st->ppix_cache->GetFrameFromCache(
-            static_cast<csSDK_uint32>(st->importer_id), 0, static_cast<csSDK_int32>(frame_idx),
+            static_cast<csSDK_uint32>(st->importer_id), kSrawPipelineCacheSalt, static_cast<csSDK_int32>(frame_idx),
             rec->inNumFrameFormats, rec->inFrameFormats,
             rec->outFrame,
             rec->prefs, rec->prefsSize);
@@ -715,19 +716,26 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
         }
     }
 
+    // Prefer unclamped BGRA_4444_32f (preserving active S-Cinetone / S-Log3 / 3D LUT color science) first,
+    // BGRA_4444_8u second, and only fall back to BGRA_4444_32f_Linear if Premiere accepts nothing else.
     imFrameFormat chosen = rec->inFrameFormats[0];
-    for (csSDK_int32 i = 0; i < rec->inNumFrameFormats; ++i) {
-        PrPixelFormat pf = rec->inFrameFormats[i].inPixelFormat;
-        if (pf == PrPixelFormat_BGRA_4444_32f ||
-            pf == PrPixelFormat_BGRA_4444_32f_Linear ||
-            pf == PrPixelFormat_BGRA_4444_8u) {
-            chosen = rec->inFrameFormats[i];
-            break;
+    bool matched_fmt = false;
+    const PrPixelFormat kPrefOrder[3] = {
+        PrPixelFormat_BGRA_4444_32f,
+        PrPixelFormat_BGRA_4444_8u,
+        PrPixelFormat_BGRA_4444_32f_Linear
+    };
+    for (PrPixelFormat target_pf : kPrefOrder) {
+        for (csSDK_int32 i = 0; i < rec->inNumFrameFormats; ++i) {
+            if (rec->inFrameFormats[i].inPixelFormat == target_pf) {
+                chosen = rec->inFrameFormats[i];
+                matched_fmt = true;
+                break;
+            }
         }
+        if (matched_fmt) break;
     }
-    if (chosen.inPixelFormat != PrPixelFormat_BGRA_4444_32f &&
-        chosen.inPixelFormat != PrPixelFormat_BGRA_4444_32f_Linear &&
-        chosen.inPixelFormat != PrPixelFormat_BGRA_4444_8u) {
+    if (!matched_fmt) {
         chosen.inPixelFormat = PrPixelFormat_BGRA_4444_32f;
     }
 
@@ -825,7 +833,7 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
 
     if (st->ppix_cache) {
         st->ppix_cache->AddFrameToCache(
-            static_cast<csSDK_uint32>(st->importer_id), 0, *rec->outFrame,
+            static_cast<csSDK_uint32>(st->importer_id), kSrawPipelineCacheSalt, *rec->outFrame,
             static_cast<csSDK_int32>(frame_idx),
             rec->prefs, rec->prefsSize);
     }

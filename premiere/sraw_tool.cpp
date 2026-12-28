@@ -680,6 +680,358 @@ static int run_plugin_abi_test(const std::string &exec_path, const std::string &
     return 0;
 }
 
+// ---------- Comprehensive Multi-Frame .SRAW Container, Bayer CFA, Tile-Seam, Color & Metal Parity QC Suite ----------
+
+static int run_clip_qc_verification(const std::string &sraw_path) {
+    int fd = ::open(sraw_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        std::perror("open");
+        return 1;
+    }
+    sraw::ClipInfo ci;
+    if (!sraw::parse_sraw_clip(fd, sraw_path, ci) || ci.frames.empty()) {
+        std::fprintf(stderr, "QC FAIL: Invalid or empty SRAW v3 container: %s\n", sraw_path.c_str());
+        ::close(fd);
+        return 1;
+    }
+
+    const size_t nframes = ci.frames.size();
+    const uint32_t expected_payload = (ci.raw_fmt == 4U)
+        ? ((ci.width / 64U) * (ci.height / 2U) * 60U)
+        : (ci.raw_fmt == 5U)
+            ? ((ci.width / 64U) * (ci.height / 2U) * 64U)
+            : (ci.raw_fmt == 6U)
+                ? (ci.width * ci.height)
+                : (ci.width * ci.height * 2U);
+
+    // 1. Verify footer index FNV-1a checksum when present
+    bool has_valid_footer_crc = false;
+    if (ci.index_off >= ci.header_size && ci.index_off + 32ULL <= ci.file_size) {
+        uint8_t ihdr[32];
+        if (sraw::pread_exact(fd, ihdr, 32, ci.index_off) && sraw::is_valid_indx_magic(ihdr)) {
+            uint32_t cnt = sraw::rd_u32(ihdr + 12);
+            uint32_t tgb = sraw::rd_u32(ihdr + 20);
+            uint64_t crc = sraw::rd_u64(ihdr + 24);
+            uint64_t bsz = static_cast<uint64_t>(cnt) * 16ULL + tgb;
+            if (cnt == nframes && ci.index_off + 32ULL + bsz <= ci.file_size) {
+                std::vector<uint8_t> blob(static_cast<size_t>(bsz));
+                if (sraw::pread_exact(fd, blob.data(), blob.size(), ci.index_off + 32ULL) &&
+                    sraw::fnv1a_64(blob.data(), blob.size()) == crc) {
+                    has_valid_footer_crc = true;
+                }
+            }
+        }
+    }
+
+    // 2. All-frame FRM3 header, VSYNC monotonicity, duplicate-DMA guard, & Bayer Gr/Gb + chroma continuity scan
+    struct PerFrameStat {
+        bool     ok          = false;
+        uint64_t ts_ns       = 0;
+        uint64_t pay_hash    = 0;
+        double   gr_gb_ratio = 1.0;
+        double   rg_ratio    = 1.0;
+        double   bg_ratio    = 1.0;
+        double   mean_g_dn   = 0.0;
+    };
+    std::vector<PerFrameStat> fstats(nframes);
+    PerFrameStat *p_fstats = fstats.data();
+    const sraw::RdcTables &tbl = sraw::rdc_tables();
+
+    auto audit_frame = [&](size_t f) {
+        const sraw::FrameEntry &fe = ci.frames[f];
+        if (fe.payload_len != expected_payload) return;
+        uint8_t fhdr[64] = {0};
+        if (!sraw::pread_exact(fd, fhdr, std::min<uint32_t>(64U, ci.frame_hdr_size), fe.file_offset)) return;
+        if (sraw::rd_u32(fhdr + 0) != sraw::kFrameMagicFRM3) return;
+        if (sraw::rd_u32(fhdr + 8) != fe.payload_len) return;
+
+        std::vector<uint8_t> pay(fe.payload_len);
+        if (!sraw::pread_exact(fd, pay.data(), pay.size(), fe.file_offset + ci.frame_hdr_size)) return;
+
+        // Hash three 4 KB windows (top, middle, bottom) to catch stuck/torn DMA buffers across all frames
+        uint64_t h = 0xCBF29CE484222325ULL;
+        const size_t win = std::min<size_t>(4096U, pay.size());
+        const size_t offs[3] = { 0U, (pay.size() - win) / 2U, pay.size() - win };
+        for (size_t off : offs) {
+            h ^= sraw::fnv1a_64(pay.data() + off, win);
+            h *= 0x00000100000001B3ULL;
+        }
+
+        double sum_r = 0.0, sum_gr = 0.0, sum_gb = 0.0, sum_b = 0.0;
+        long cnt = 0;
+        uint32_t rows_half_act = ci.active_h / 2U;
+        if (ci.raw_fmt == 4U || ci.raw_fmt == 5U || ci.raw_fmt == 6U) {
+            uint32_t cols_tile = ci.width / 64U;
+            uint32_t cols_act  = ci.active_w / 64U;
+            uint32_t tbytes    = (ci.raw_fmt == 4U) ? 60U : ((ci.raw_fmt == 5U) ? 64U : 128U);
+            uint16_t r0[64], r1[64];
+            for (uint32_t rh = 8U; rh + 8U < rows_half_act; rh += 16U) {
+                const uint8_t *rs = pay.data() + static_cast<size_t>(rh) * cols_tile * tbytes;
+                for (uint32_t ct = 1U; ct + 1U < cols_act; ct += 3U) {
+                    const uint8_t *tp = rs + ct * tbytes;
+                    if (ci.raw_fmt == 4U) {
+                        sraw::decode_rdc4_lt_half30(tp + 0U,  r0, false, tbl);
+                        sraw::decode_rdc4_lt_half30(tp + 30U, r1, true,  tbl);
+                    } else if (ci.raw_fmt == 5U) {
+                        sraw::decode_rdc5_lt_half32(tp + 0U,  r0, false, tbl);
+                        sraw::decode_rdc5_lt_half32(tp + 32U, r1, true,  tbl);
+                    } else {
+                        uint8_t h0[64], h1[64];
+                        for (int blk = 0; blk < 8; ++blk) {
+                            std::memcpy(h0 + blk * 8, tp + blk * 16 + 0, 8);
+                            std::memcpy(h1 + blk * 8, tp + blk * 16 + 8, 8);
+                        }
+                        sraw::decode_rdc6_half64(h0, r0, false, tbl);
+                        sraw::decode_rdc6_half64(h1, r1, true,  tbl);
+                    }
+                    for (int x = 0; x < 64; x += 4) {
+                        double vr  = std::max(0.0, static_cast<double>(r0[x])     - static_cast<double>(ci.black_level));
+                        double vgr = std::max(0.0, static_cast<double>(r0[x + 1]) - static_cast<double>(ci.black_level));
+                        double vgb = std::max(0.0, static_cast<double>(r1[x])     - static_cast<double>(ci.black_level));
+                        double vb  = std::max(0.0, static_cast<double>(r1[x + 1]) - static_cast<double>(ci.black_level));
+                        if (vgr < 60000.0 && vgb < 60000.0) {
+                            sum_r  += vr;
+                            sum_gr += vgr;
+                            sum_gb += vgb;
+                            sum_b  += vb;
+                            ++cnt;
+                        }
+                    }
+                }
+            }
+        } else {
+            uint32_t cols_half = ci.width / 2U;
+            uint32_t cols_act  = ci.active_w / 2U;
+            for (uint32_t rh = 8U; rh + 8U < rows_half_act; rh += 16U) {
+                const uint8_t *rs = pay.data() + static_cast<size_t>(rh) * cols_half * 8U;
+                for (uint32_t ch = 4U; ch + 4U < cols_act; ch += 16U) {
+                    const uint8_t *sp = rs + ch * 8U;
+                    sum_r  += std::max(0.0, static_cast<double>(sraw::rd_u16(sp + 0)) - static_cast<double>(ci.black_level));
+                    sum_gr += std::max(0.0, static_cast<double>(sraw::rd_u16(sp + 2)) - static_cast<double>(ci.black_level));
+                    sum_gb += std::max(0.0, static_cast<double>(sraw::rd_u16(sp + 4)) - static_cast<double>(ci.black_level));
+                    sum_b  += std::max(0.0, static_cast<double>(sraw::rd_u16(sp + 6)) - static_cast<double>(ci.black_level));
+                    ++cnt;
+                }
+            }
+        }
+
+        PerFrameStat st;
+        st.ok          = (cnt > 0);
+        st.ts_ns       = sraw::rd_u64(fhdr + 16);
+        st.pay_hash    = h;
+        double g_mean  = 0.5 * (sum_gr + sum_gb);
+        st.gr_gb_ratio = (sum_gb > 100.0) ? (sum_gr / sum_gb) : 1.0;
+        st.rg_ratio    = (g_mean > 100.0) ? (sum_r / g_mean) : 1.0;
+        st.bg_ratio    = (g_mean > 100.0) ? (sum_b / g_mean) : 1.0;
+        st.mean_g_dn   = (cnt > 0) ? (g_mean / static_cast<double>(cnt)) : 0.0;
+        p_fstats[f]    = st;
+    };
+
+#ifdef __APPLE__
+    dispatch_apply(nframes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t f) {
+        audit_frame(f);
+    });
+#else
+    for (size_t f = 0; f < nframes; ++f) audit_frame(f);
+#endif
+
+    size_t bad_frames = 0, dup_dma_frames = 0, non_mono_ts = 0;
+    double min_gr_gb = 99.0, max_gr_gb = 0.0, sum_gr_gb = 0.0;
+    double max_temporal_rg_step = 0.0, max_temporal_bg_step = 0.0;
+    double min_dt_ms = 1e9, max_dt_ms = 0.0;
+
+    for (size_t f = 0; f < nframes; ++f) {
+        if (!fstats[f].ok) { ++bad_frames; continue; }
+        min_gr_gb = std::min(min_gr_gb, fstats[f].gr_gb_ratio);
+        max_gr_gb = std::max(max_gr_gb, fstats[f].gr_gb_ratio);
+        sum_gr_gb += fstats[f].gr_gb_ratio;
+        if (f > 0 && fstats[f - 1].ok) {
+            if (fstats[f].pay_hash == fstats[f - 1].pay_hash) ++dup_dma_frames;
+            if (fstats[f].ts_ns > 0 && fstats[f - 1].ts_ns > 0) {
+                if (fstats[f].ts_ns <= fstats[f - 1].ts_ns) {
+                    ++non_mono_ts;
+                } else {
+                    double dt = static_cast<double>(fstats[f].ts_ns - fstats[f - 1].ts_ns) * 1e-6;
+                    min_dt_ms = std::min(min_dt_ms, dt);
+                    max_dt_ms = std::max(max_dt_ms, dt);
+                }
+            }
+            max_temporal_rg_step = std::max(max_temporal_rg_step, std::fabs(fstats[f].rg_ratio - fstats[f - 1].rg_ratio));
+            max_temporal_bg_step = std::max(max_temporal_bg_step, std::fabs(fstats[f].bg_ratio - fstats[f - 1].bg_ratio));
+        }
+    }
+    if (min_dt_ms > 1e8) min_dt_ms = 0.0;
+
+    // 3. Full-frame 32-bit float Render QC (NaN/Inf, Shadow Neutrality, 64-px Tile Seam Continuity, & Metal==CPU Parity at 1/1, 1/2, 1/4)
+    std::vector<size_t> keyframes = { 0U, nframes / 4U, nframes / 2U, (3U * nframes) / 4U, nframes - 1U };
+    keyframes.erase(std::unique(keyframes.begin(), keyframes.end()), keyframes.end());
+
+    const uint32_t aw = ci.active_w, ah = ci.active_h;
+    const bool wb_pre = ((ci.color_hint & 1U) != 0U);
+    const sraw::ColorOutputMode cm = ((ci.color_hint & 4U) != 0U)
+                                         ? sraw::COLOR_SLOG3_SGAMUT3_CINE
+                                         : sraw::COLOR_REC709_SCENE;
+
+    size_t non_finite_vals = 0;
+    double max_shadow_cast = 0.0;
+    double max_seam_ratio  = 0.0;
+    double max_gpu_rmse_1x = 0.0, max_gpu_diff_1x = 0.0;
+    double max_gpu_rmse_2x = 0.0, max_gpu_diff_2x = 0.0;
+    double max_gpu_rmse_4x = 0.0, max_gpu_diff_4x = 0.0;
+
+    std::vector<uint16_t> bayer(static_cast<size_t>(ci.width) * ci.height);
+    for (size_t kf : keyframes) {
+        const sraw::FrameEntry &fe = ci.frames[kf];
+        std::vector<uint8_t> pay(fe.payload_len);
+        if (!sraw::pread_exact(fd, pay.data(), pay.size(), fe.file_offset + ci.frame_hdr_size) ||
+            !sraw::decode_bayer_u16(pay.data(), pay.size(), ci.width, ci.height, ci.raw_fmt, bayer.data())) {
+            ++bad_frames;
+            continue;
+        }
+
+        const uint32_t scales[3][2] = {
+            { aw, ah },
+            { std::max(2U, (aw / 2U) & ~1U), std::max(2U, (ah / 2U) & ~1U) },
+            { std::max(2U, (aw / 4U) & ~1U), std::max(2U, (ah / 4U) & ~1U) }
+        };
+
+        for (int si = 0; si < 3; ++si) {
+            uint32_t dw = scales[si][0], dh = scales[si][1];
+            std::vector<float> cpu_img(static_cast<size_t>(dw) * dh * 4U, 0.0f);
+            sraw::debayer_to_bgra(
+                bayer.data(), ci.width, aw, ah,
+                ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                reinterpret_cast<uint8_t *>(cpu_img.data()), static_cast<int32_t>(dw * 16U),
+                dw, dh, true, false, wb_pre, nullptr, false, ci.iso);
+
+            if (si == 0) {
+                double sh_r = 0.0, sh_g = 0.0, sh_b = 0.0;
+                long sh_cnt = 0;
+                double seam_chroma_jump = 0.0, inner_chroma_jump = 0.0;
+                long seam_cnt = 0, inner_cnt = 0;
+
+                for (uint32_t y = 4U; y + 4U < dh; y += 2U) {
+                    const float *row = cpu_img.data() + static_cast<size_t>(y) * dw * 4U;
+                    for (uint32_t x = 0U; x < dw; ++x) {
+                        float b = row[x * 4U + 0U];
+                        float g = row[x * 4U + 1U];
+                        float r = row[x * 4U + 2U];
+                        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                            ++non_finite_vals;
+                            continue;
+                        }
+                        float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                        if (lum > 0.0001f && lum < 0.035f) {
+                            sh_r += r; sh_g += g; sh_b += b;
+                            ++sh_cnt;
+                        }
+                        if (x >= 64U && x + 64U < dw) {
+                            uint32_t xm = x & 63U;
+                            if (xm == 0U || xm == 32U) {
+                                float b_prev = row[(x - 1U) * 4U + 0U];
+                                float g_prev = row[(x - 1U) * 4U + 1U];
+                                float r_prev = row[(x - 1U) * 4U + 2U];
+                                float d_rg = std::fabs((r - g) - (r_prev - g_prev));
+                                float d_bg = std::fabs((b - g) - (b_prev - g_prev));
+                                if (xm == 0U) { seam_chroma_jump += d_rg + d_bg; ++seam_cnt; }
+                                else          { inner_chroma_jump += d_rg + d_bg; ++inner_cnt; }
+                            }
+                        }
+                    }
+                }
+                if (sh_cnt >= 200) {
+                    double mr = sh_r / sh_cnt, mg = sh_g / sh_cnt, mb = sh_b / sh_cnt;
+                    double cast = std::max(std::fabs(mr - mg), std::fabs(mb - mg));
+                    max_shadow_cast = std::max(max_shadow_cast, cast);
+                }
+                if (seam_cnt > 0 && inner_cnt > 0 && inner_chroma_jump > 1e-6) {
+                    double sr = (seam_chroma_jump / seam_cnt) / (inner_chroma_jump / inner_cnt);
+                    max_seam_ratio = std::max(max_seam_ratio, sr);
+                }
+            }
+
+            if (sraw::metal_is_available()) {
+                std::vector<float> gpu_img(static_cast<size_t>(dw) * dh * 4U, 0.0f);
+                if (!sraw::metal_debayer_to_bgra(
+                        bayer.data(), ci.width, aw, ah,
+                        ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                        reinterpret_cast<uint8_t *>(gpu_img.data()), static_cast<int32_t>(dw * 16U),
+                        dw, dh, true, false, wb_pre, nullptr, false, ci.iso)) {
+                    std::fprintf(stderr, "QC FAIL: Metal GPU debayer failed on frame %zu (%ux%u)\n", kf, dw, dh);
+                    ::close(fd);
+                    return 1;
+                }
+                double sq_sum = 0.0, mdiff = 0.0;
+                for (size_t i = 0; i < cpu_img.size(); ++i) {
+                    double d = std::fabs(static_cast<double>(cpu_img[i]) - static_cast<double>(gpu_img[i]));
+                    sq_sum += d * d;
+                    if (d > mdiff) mdiff = d;
+                }
+                double rmse = std::sqrt(sq_sum / static_cast<double>(cpu_img.size()));
+                if (si == 0) { max_gpu_rmse_1x = std::max(max_gpu_rmse_1x, rmse); max_gpu_diff_1x = std::max(max_gpu_diff_1x, mdiff); }
+                if (si == 1) { max_gpu_rmse_2x = std::max(max_gpu_rmse_2x, rmse); max_gpu_diff_2x = std::max(max_gpu_diff_2x, mdiff); }
+                if (si == 2) { max_gpu_rmse_4x = std::max(max_gpu_rmse_4x, rmse); max_gpu_diff_4x = std::max(max_gpu_diff_4x, mdiff); }
+            }
+        }
+    }
+
+    // 4. Audio stream readability & sync duration check
+    bool audio_ok = true;
+    double aud_dur_s = 0.0;
+    double vid_dur_s = (static_cast<double>(nframes) * ci.fps_den) / std::max(1U, ci.fps_num);
+    if (ci.has_any_audio()) {
+        aud_dur_s = static_cast<double>(ci.effective_audio_frames()) / std::max(1U, ci.effective_audio_sr());
+        uint16_t ach = ci.effective_audio_channels();
+        std::vector<std::vector<float>> bufs(ach, std::vector<float>(4096, 0.0f));
+        std::vector<float *> ptrs(ach);
+        for (uint16_t c = 0; c < ach; ++c) ptrs[c] = bufs[c].data();
+        if (!sraw::read_clip_audio_planar_f32(fd, ci, 0, 4096, ptrs.data(), ach)) {
+            audio_ok = false;
+        }
+        for (uint16_t c = 0; c < ach; ++c) {
+            for (float s : bufs[c]) {
+                if (!std::isfinite(s)) audio_ok = false;
+            }
+        }
+    }
+    ::close(fd);
+
+    double avg_gr_gb = (nframes > bad_frames) ? (sum_gr_gb / static_cast<double>(nframes - bad_frames)) : 0.0;
+    bool cfa_ok    = (avg_gr_gb >= 0.975 && avg_gr_gb <= 1.025);
+    bool shadow_ok = (max_shadow_cast <= 0.012);
+    bool seam_ok   = (max_seam_ratio <= 1.35);
+    bool gpu_ok    = (!sraw::metal_is_available() ||
+                      (max_gpu_rmse_1x < 1.5e-3 && max_gpu_rmse_2x < 1.5e-3 && max_gpu_rmse_4x < 1.5e-3));
+    bool all_ok    = (bad_frames == 0 && non_finite_vals == 0 && non_mono_ts == 0 &&
+                      cfa_ok && shadow_ok && seam_ok && gpu_ok && audio_ok);
+
+    const char *fstr = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 5U) ? "RDC5-LTv2" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
+    std::printf("SRAW QC %s: %s\n"
+                "  Container : %s v%u | %ux%u (active %ux%u) | %s %u-bit | %zu frames @ %.3f fps (%.2fs) | FooterCRC=%s\n"
+                "  Exposure  : ISO %u | Shutter %u/%us | Resolved WB %u K | Black=%u White=%u | Mode=%s\n"
+                "  Stream QC : ValidFrames=%zu/%zu | DupDMA=%zu | NonMonoTS=%zu | VSYNC dt=[%.2f .. %.2f ms]\n"
+                "  Bayer CFA : Gr/Gb avg=%.4f [%.4f .. %.4f] | MaxTemporalChromaStep d(R/G)=%.4f d(B/G)=%.4f\n"
+                "  Image QC  : NonFinite=%zu | ShadowMaxCast=%.5f (<=0.012) | 64pxTileSeamRatio=%.3f (<=1.35)\n"
+                "  Metal==CPU: 1/1 RMSE=%.6f (max=%.5f) | 1/2 RMSE=%.6f (max=%.5f) | 1/4 RMSE=%.6f (max=%.5f)\n"
+                "  Audio QC  : %s (video=%.2fs, audio=%.2fs)\n",
+                all_ok ? "PASSED" : "FAILED",
+                sraw_path.c_str(),
+                ci.magic, ci.version, ci.width, ci.height, ci.active_w, ci.active_h,
+                fstr, ci.bit_depth, nframes, static_cast<double>(ci.fps_num) / ci.fps_den, vid_dur_s,
+                has_valid_footer_crc ? "OK" : "SCAN",
+                ci.iso, ci.shutter_num, ci.shutter_den, ci.wb_kelvin, ci.black_level, ci.white_level,
+                ((ci.color_hint & 4U) != 0U) ? "S-Log3" : "S-Cinetone/Rec.709",
+                nframes - bad_frames, nframes, dup_dma_frames, non_mono_ts, min_dt_ms, max_dt_ms,
+                avg_gr_gb, min_gr_gb, max_gr_gb, max_temporal_rg_step, max_temporal_bg_step,
+                non_finite_vals, max_shadow_cast, max_seam_ratio,
+                max_gpu_rmse_1x, max_gpu_diff_1x,
+                max_gpu_rmse_2x, max_gpu_diff_2x,
+                max_gpu_rmse_4x, max_gpu_diff_4x,
+                ci.has_any_audio() ? (audio_ok ? "OK" : "FAIL") : "NONE", vid_dur_s, aud_dur_s);
+
+    return all_ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -882,6 +1234,10 @@ int main(int argc, char **argv) {
 
     if (argc >= 4 && std::strcmp(argv[1], "--test-plugin") == 0) {
         return run_plugin_abi_test(argv[2], argv[3]);
+    }
+
+    if (argc >= 3 && std::strcmp(argv[1], "--verify-clip") == 0) {
+        return run_clip_qc_verification(argv[2]);
     }
 
     if (argc >= 3 && std::strcmp(argv[1], "--info") == 0) {
@@ -1128,6 +1484,7 @@ int main(int argc, char **argv) {
                  "  sraw_tool --self-test\n"
                  "  sraw_tool --make-test[-lt] <out.sraw> <frames> [width height]\n"
                  "  sraw_tool --info <clip.sraw>\n"
+                 "  sraw_tool --verify-clip <clip.sraw>\n"
                  "  sraw_tool --export-ppm <clip.sraw> <frame_idx> <out.ppm>\n"
                  "  sraw_tool --export-dng <clip.sraw> <out_dir> [start_frame count]\n"
                  "  sraw_tool --extract-wav <clip.sraw> <out.wav>\n"

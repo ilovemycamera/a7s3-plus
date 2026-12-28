@@ -812,6 +812,7 @@ struct LiveCamMeta {
     uint32_t wb_kelvin;
     uint32_t log_mode;         // 0=Off/PP, 1=Flexible ISO, 2=Cine EI Quick, 3=Cine EI
     int      is_slog3;
+    int      explicit_wb;      // 1 = explicit WB preset / Kelvin, 0 = camera AWB
 };
 
 struct ImuSample32 {
@@ -866,6 +867,7 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
     m.wb_kelvin        = 5500U;
     m.log_mode         = 0U;
     m.is_slog3         = 0;
+    m.explicit_wb      = 0;
 
     uint64_t ab = g_host.appfw_base;
     if (ab) {
@@ -939,27 +941,37 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
         if (!k_prop) k_prop = decode_kelvin(ct_mov);
         if (!k_prop) k_prop = decode_kelvin(ct_act);
 
-        // Sony WB preset mode mapping when not using explicit C.Temp/Filter
+        // Sony WB preset mode mapping when not using explicit C.Temp/Filter (wb_mode == 0 is AWB)
         if (k_cand >= 2000U && k_cand <= 12000U) {
-            m.wb_kelvin = k_cand;
+            m.wb_kelvin   = k_cand;
+            m.explicit_wb = 1;
         } else if (wb_mode == 1U) {
-            m.wb_kelvin = 5500U; // Daylight
+            m.wb_kelvin   = 5500U; // Daylight
+            m.explicit_wb = 1;
         } else if (wb_mode == 2U) {
-            m.wb_kelvin = 7500U; // Shade
+            m.wb_kelvin   = 7500U; // Shade
+            m.explicit_wb = 1;
         } else if (wb_mode == 3U) {
-            m.wb_kelvin = 6500U; // Cloudy
+            m.wb_kelvin   = 6500U; // Cloudy
+            m.explicit_wb = 1;
         } else if (wb_mode == 4U) {
-            m.wb_kelvin = 3200U; // Incandescent / Tungsten
+            m.wb_kelvin   = 3200U; // Incandescent / Tungsten
+            m.explicit_wb = 1;
         } else if (wb_mode == 5U) {
-            m.wb_kelvin = 3000U; // Fluor Warm White
+            m.wb_kelvin   = 3000U; // Fluor Warm White
+            m.explicit_wb = 1;
         } else if (wb_mode == 6U) {
-            m.wb_kelvin = 4200U; // Fluor Cool White
+            m.wb_kelvin   = 4200U; // Fluor Cool White
+            m.explicit_wb = 1;
         } else if (wb_mode == 7U) {
-            m.wb_kelvin = 5000U; // Fluor Day White
+            m.wb_kelvin   = 5000U; // Fluor Day White
+            m.explicit_wb = 1;
         } else if (wb_mode == 8U) {
-            m.wb_kelvin = 6500U; // Fluor Daylight
-        } else if (k_prop >= 2000U && k_prop <= 12000U) {
-            m.wb_kelvin = k_prop;
+            m.wb_kelvin   = 6500U; // Fluor Daylight
+            m.explicit_wb = 1;
+        } else if (wb_mode != 0U && k_prop >= 2000U && k_prop <= 12000U) {
+            m.wb_kelvin   = k_prop;
+            m.explicit_wb = 1;
         }
     }
     return m;
@@ -1695,6 +1707,9 @@ static void build_sraw_v3_header(uint8_t hdr[kSrawHdrBytes],
     uint32_t color_flags = 1U | (1U << 1); // WB_PREMULTIPLIED + Sony Full-Frame D65 color matrix
     if (meta && meta->is_slog3) {
         color_flags |= (1U << 2); // Bit 2: Shot in Sony S-Log3 / S-Gamut3.Cine
+    }
+    if (meta && meta->explicit_wb) {
+        color_flags |= (1U << 3); // Bit 3: Explicit non-AWB camera white balance preset / Kelvin
     }
     put_u32_le(hdr + 88, color_flags);
     put_u32_le(hdr + 100, start_tc_bcd);
