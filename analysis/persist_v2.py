@@ -46,16 +46,37 @@ STAGE_FILES = (
 )
 
 
+def upload_bytes_24k_gz(camera, raw_bytes: bytes, remote_target: str):
+    import gzip
+    gz_d = gzip.compress(raw_bytes, compresslevel=6)
+    chunk_sz = 24576  # < 32KB SenserChunkSize so USB-C Smart Hubs never stall on multi-frame ZLP transfers
+    chunks = [gz_d[i:i + chunk_sz] for i in range(0, len(gz_d), chunk_sz)]
+    for idx, ch in enumerate(chunks):
+        res = write_file(camera, f'/tmp/jiritsu/p2part_{idx:03d}', ch)
+        if res != b'\x00\x00\x00\x00':
+            raise RuntimeError(f'chunk {idx} write failed for {remote_target}: {res.hex()}')
+    run_script(
+        camera,
+        f'rm -f {remote_target}; cat /tmp/jiritsu/p2part_* | /bin/busybox gunzip -c > {remote_target}; '
+        f'rm -f /tmp/jiritsu/p2part_*; chmod 755 {remote_target}',
+        wait=1.2,
+    )
+
+
 def stage_all(camera):
     for dst_name, src_name in STAGE_FILES:
         src = ROOT / 'runtime' / src_name
         if not src.is_file():
             raise FileNotFoundError(f'Missing built artifact: {src}')
         data = src.read_bytes()
-        res = write_file(camera, f'/tmp/jiritsu/st2_{dst_name}', data)
-        if res != b'\x00\x00\x00\x00':
-            raise RuntimeError(f'Failed staging {dst_name}: {res.hex()}')
-        print(f'Staged {src_name} -> /tmp/jiritsu/st2_{dst_name} ({len(data)} bytes)')
+        remote_stage = f'/tmp/jiritsu/st2_{dst_name}'
+        if len(data) > 24576:
+            upload_bytes_24k_gz(camera, data, remote_stage)
+        else:
+            res = write_file(camera, remote_stage, data)
+            if res != b'\x00\x00\x00\x00':
+                raise RuntimeError(f'Failed staging {dst_name}: {res.hex()}')
+        print(f'Staged {src_name} -> {remote_stage} ({len(data)} bytes)')
 
     install_cmd = (
         'mkdir -p /setting/mode; '
@@ -214,12 +235,19 @@ def main():
             stage_all(cam)
             out = run_script(
                 cam,
-                'rm -f /setting/mode/persist_dryrun /tmp/jiritsu/persist_v2.log /tmp_wbshd/.a7s3_armed; '
+                'rm -f /setting/mode/persist_dryrun /tmp/jiritsu/persist_v2.log; '
                 'printf "0\\n" > /setting/mode/boot_tries; '
                 'printf "/setting/mode/libcinema_preload.so\\n" > /etc/ld.so.preload; '
                 'chmod 644 /etc/ld.so.preload /setting/mode/boot_tries; '
                 '/bin/busybox sync; '
-                'echo "PERSISTENCE V2 ARMED:"; ls -la /etc/ld.so.preload /setting/mode/libcinema_preload.so /setting/mode/a7s3_wake_inject',
+                'PID=$(pidof im.elf); '
+                'if [ -n "$PID" ] && grep -q og_menu_daemon /proc/$PID/maps 2>/dev/null; then '
+                '  : > /tmp_wbshd/.a7s3_armed; '
+                'else '
+                '  rm -f /tmp_wbshd/.a7s3_armed; '
+                '  (/bin/busybox sleep 1; /setting/mode/a7s3_wake_inject --manual > /tmp_wbshd/manual_wake.out 2>&1) </dev/null >/dev/null 2>&1 & '
+                'fi; '
+                'echo "PERSISTENCE V2 ARMED:"; ls -la /etc/ld.so.preload /tmp_wbshd/.a7s3_armed /setting/mode/libcinema_preload.so /setting/mode/a7s3_wake_inject 2>&1',
                 wait=2.0,
             )
             print(out)

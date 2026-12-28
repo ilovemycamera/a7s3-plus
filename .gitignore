@@ -1,4 +1,5 @@
 # Python & local environment
+.venv
 .venv/
 vendor/
 __pycache__/
@@ -21,4 +22,7 @@ analysis/bench-last-run/
 runtime/doom_build/
 runtime/*.o
 runtime/doom_a7s3.so
+premiere/build/
+premiere/dist/
+premiere/sdk/
 .DS_Store

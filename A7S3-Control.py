@@ -18,8 +18,8 @@ class A7S3ControlApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('a7s3-plus — Sony A7S III Control Panel')
-        self.geometry('820x700')
-        self.minsize(700, 580)
+        self.geometry('860x820')
+        self.minsize(740, 680)
         self.configure(bg='#0d1117')
         self.log_q = queue.Queue()
         self.busy = False
@@ -112,6 +112,20 @@ class A7S3ControlApp(tk.Tk):
         ttk.Button(pr, text='Losslessly Tag 3:2 (3840x2560)...', command=self.tag_mp4_dialog).pack(side='left', padx=(0, 8))
         ttk.Button(pr, text='Copy FFmpeg ProRes/HEVC Cmd...', command=self.ffmpeg_cmd_dialog).pack(side='left')
         post.pack(fill='x', pady=(0, 10))
+
+        sraw_card = self._card(
+            outer,
+            '12-bit .SRAW CinemaDNG Exporter, Gyroflow Telemetry, Audio & Premiere Pro Plugin',
+            'Inspect 12-bit SRAW LT / HQ clips, export lossless CinemaDNG sequences, extract 48 kHz BWF WAV, export Gyroflow .gcsv, or install SRAWImporter.bundle.'
+        )
+        sr = ttk.Frame(sraw_card, style='Card.TFrame')
+        sr.pack(fill='x')
+        ttk.Button(sr, text='Inspect .SRAW...', command=self.inspect_sraw_dialog).pack(side='left', padx=(0, 6))
+        ttk.Button(sr, text='Export CinemaDNG...', command=self.export_dng_dialog).pack(side='left', padx=(0, 6))
+        ttk.Button(sr, text='Extract BWF .WAV...', command=self.extract_wav_dialog).pack(side='left', padx=(0, 6))
+        ttk.Button(sr, text='Export Gyroflow .gcsv...', command=self.export_gcsv_dialog).pack(side='left', padx=(0, 6))
+        ttk.Button(sr, text='Install Premiere Plugin', command=self.install_premiere_plugin).pack(side='right')
+        sraw_card.pack(fill='x', pady=(0, 10))
 
         log_frame = ttk.Frame(outer)
         log_frame.pack(fill='both', expand=True)
@@ -232,6 +246,109 @@ class A7S3ControlApp(tk.Tk):
             f'FFmpeg Commands ({Path(src).name})',
             [sys.executable, str(ROOT / 'tools' / 'opengate_mp4_tool.py'), 'ffmpeg-cmd', src]
         )
+
+    def _sraw_tool_bin(self) -> Path:
+        cand = ROOT / 'premiere' / 'build' / 'sraw_tool'
+        if not cand.is_file():
+            messagebox.showwarning(
+                'sraw_tool Not Built Yet',
+                'Click "Install Premiere Plugin" (or run python3 premiere/build_premiere_plugin.py) once to build sraw_tool.'
+            )
+        return cand
+
+    def inspect_sraw_dialog(self):
+        tool = self._sraw_tool_bin()
+        if not tool.is_file():
+            return
+        src = filedialog.askopenfilename(
+            title='Select Sony 12-bit .SRAW Clip',
+            filetypes=[('Sony SRAW Clips', '*.SRAW *.sraw'), ('All Files', '*.*')]
+        )
+        if not src:
+            return
+        self._run_subprocess(f'Inspect {Path(src).name}', [str(tool), '--info', src])
+
+    def export_dng_dialog(self):
+        tool = self._sraw_tool_bin()
+        if not tool.is_file():
+            return
+        src = filedialog.askopenfilename(
+            title='Select Sony 12-bit .SRAW Clip to Export as CinemaDNG',
+            filetypes=[('Sony SRAW Clips', '*.SRAW *.sraw'), ('All Files', '*.*')]
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        out_dir = filedialog.askdirectory(
+            title='Select Output Folder for CinemaDNG Sequence',
+            initialdir=str(src_p.parent),
+        )
+        if not out_dir:
+            return
+        target_dir = str(Path(out_dir) / f'{src_p.stem}_CDNG')
+        self._run_subprocess(
+            f'CinemaDNG Export -> {Path(target_dir).name}',
+            [str(tool), '--export-dng', src, target_dir]
+        )
+
+    def extract_wav_dialog(self):
+        tool = self._sraw_tool_bin()
+        if not tool.is_file():
+            return
+        src = filedialog.askopenfilename(
+            title='Select Sony 12-bit .SRAW Clip',
+            filetypes=[('Sony SRAW Clips', '*.SRAW *.sraw'), ('All Files', '*.*')]
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        dst = filedialog.asksaveasfilename(
+            title='Save Extracted 48 kHz BWF WAV As',
+            initialdir=str(src_p.parent),
+            initialfile=f'{src_p.stem}.wav',
+            defaultextension='.wav',
+        )
+        if not dst:
+            return
+        self._run_subprocess(
+            f'Extract WAV -> {Path(dst).name}',
+            [str(tool), '--extract-wav', src, dst]
+        )
+
+    def export_gcsv_dialog(self):
+        tool = self._sraw_tool_bin()
+        if not tool.is_file():
+            return
+        src = filedialog.askopenfilename(
+            title='Select Sony 12-bit .SRAW Clip for Gyroflow',
+            filetypes=[('Sony SRAW Clips', '*.SRAW *.sraw'), ('All Files', '*.*')]
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        dst = filedialog.asksaveasfilename(
+            title='Save Gyroflow v1.3 IMU Log (.gcsv) As',
+            initialdir=str(src_p.parent),
+            initialfile=f'{src_p.stem}.gcsv',
+            defaultextension='.gcsv',
+        )
+        if not dst:
+            return
+        self._run_subprocess(
+            f'Export Gyroflow .gcsv -> {Path(dst).name}',
+            [str(tool), '--export-gcsv', src, dst]
+        )
+
+    def install_premiere_plugin(self):
+        pw = self.sudo_pw.get()
+        if not pw:
+            messagebox.showwarning(
+                'Password Required',
+                'Enter your macOS administrator password above to install SRAWImporter.bundle into /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore.'
+            )
+            return
+        cmd = ['sudo', '-S', '-E', sys.executable, str(ROOT / 'premiere' / 'build_premiere_plugin.py'), '--install']
+        self._run_subprocess('Build & Install Premiere Pro SRAWImporter.bundle', cmd, stdin_data=(pw + '\n').encode('utf-8'))
 
 
 if __name__ == '__main__':

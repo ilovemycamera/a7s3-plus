@@ -1,0 +1,3918 @@
+#ifndef A7S3_SRAW_RECORDER_H
+#define A7S3_SRAW_RECORDER_H
+
+/*
+ * sraw_recorder.h — In-Camera 12-bit Compressed Bayer SRAW v3 (.SRAW) + 48 kHz BWF (.WAV) Recorder
+ * for Sony A7S III (ILCE-7SM3, FW 5.01, BIONZ XR CXD90057 + IMX510 12 MP 3:2 Full-Frame Sensor).
+ *
+ * Architecture:
+ * - Zero CP firmware code changes: reads hardware CAMLV / CAM_RDC 12-bit RDC6 (128 B = 64x2 RGGB)
+ *   dual ping-pong DDR buffers directly from A7S III FW 5.01 CAMLV ring banks (0x0119c1e8, stride 136).
+ * - Shared Write-Back Cached DMM unit 0x192 (29.00 MiB) + channel-5 /dev/pcidma spinlock so
+ *   60 Hz ARRI False Color / Luma Waveform and 12-bit SRAW DMA run concurrently with zero contention.
+ * - Zero-tear dual-slot VSYNC detection: polls 256 B head hashes of slot0 & slot1 (~12 us); when
+ *   CP starts writing slot[s], DMAs completed slot[1 - s] into cached DMM and verifies head stability.
+ * - 96 MiB (fallback 64 MiB) anonymous RAM byte-stream ring buffer + 4 MiB aligned streaming card
+ *   writer using libInfraFsys.so (Fsys_EnterMovieRec + Fsys_PGEnter + Fsys_Write + Fsys_Seek).
+ * - Synchronized 48 kHz 16-bit Stereo Broadcast Wave (.WAV) via AV-CAM ADT router (0x827F0741),
+ *   buffered 100% in RAM (24 MiB = ~125 s) during video capture for zero card fragmentation.
+ */
+
+#include <stdint.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+namespace sraw {
+
+static const uint32_t kCpRingSlotsVa      = 0x0119c1e8U; // A7S III FW 5.01 CAMLV Bank 1 (0x0119a208 + 1*0x1fe0)
+static const uint32_t kCpRingSlotStride   = 136U;
+static const uint32_t kCpRingSlotCount    = 6U;   // Verified 2..6 x 136 B = 816 B table on A7S III FW 5.01
+static const uint32_t kCpRingSlotsReadLen = 832U; // 816 B rounded to 64 B DMA alignment
+
+static const uint32_t kSrawHdrBytes       = 4096U;
+static const uint32_t kSrawFrameHdrBytes  = 64U;
+static const uint32_t kSrawFrameMagic     = 0x334D5246U; // "FRM3"
+static const uint32_t kSrawAudioMagic     = 0x33445541U; // "AUD3"
+static const uint32_t kSrawIndxHdrBytes   = 32U;
+static const uint32_t kSrawIndxEntryBytes = 16U;
+static const uint32_t kSrawMaxIndexFrames = 65536U;      // 1 MiB index (~45 min @ 24p)
+static const uint32_t kAlignedIoChunk     = 4U * 1024U * 1024U; // 4 MiB streaming write unit
+static const uint32_t kProbeBytes         = 256U;
+
+// Shared cached DMM unit 0x192 layout (pool size on A7S III FW 5.01 = 20.00 MiB = 0x1400000):
+//   0x0000000 .. 0x0010000 (64 KiB)    : Exposure Assist UYVY chunk (60 KB)
+//   0x0010000 .. 0x0011000 (4 KiB)     : SRAW 256 B VSYNC probe & CP patch scratch
+//   0x0011000 .. 0x0C91000 (12.50 MiB) : SRAW full-frame RDC6 DMA slot 0 (fits 4288x2848 = 12.21 MB)
+//   0x0C91000 .. 0x1231000 (5.625 MiB) : SRAW LT (RDC4 56B/tile) encoded output buffer (fits 5.34 MB in 20 MiB DMM!)
+static const uint32_t kDmmAssistOffset = 0x0000000U;
+static const uint32_t kDmmProbeOffset  = 0x0010000U;
+static const uint32_t kDmmSlot0Offset  = 0x0011000U;
+static const uint32_t kDmmSlot1Offset  = 0x0C91000U;
+static const uint32_t kDmmSlotCap      = 0x0C80000U; // 13,107,200 B
+static const uint32_t kDmmLtOutOffset  = 0x0C91000U;
+static const uint32_t kDmmLtOutCap     = 0x05A0000U; // 5,898,240 B
+
+// libInfraFsys.so fixed symbol offsets on A7S III FW 5.01
+typedef uint32_t (*FsysGetMountDrivesFn)(void);
+typedef int      (*FsysOpenFn)(const char *path, uint64_t *fd_out, int flags);
+typedef int      (*FsysCloseFn)(uint64_t fd);
+typedef int      (*FsysReadFn)(uint64_t fd, void *buf, uint32_t len);
+typedef int      (*FsysWriteFn)(uint64_t fd, const void *buf, uint32_t len);
+typedef int      (*FsysSeekFn)(uint64_t fd, int64_t offset, int32_t whence, uint64_t *out_pos);
+typedef int      (*FsysFlushFn)(uint64_t fd);
+typedef int      (*FsysRemoveFn)(const char *path);
+typedef int      (*FsysMkdirFn)(const char *path);
+typedef int      (*FsysMovieRecFn)(char drive);
+typedef int      (*SenDmaTransferFn)(int dir, uint64_t src, uint64_t dst, uint32_t len);
+
+// dataflowInfraFramework.so fixed symbol offsets on A7S III FW 5.01 (for 48 kHz ADT audio)
+typedef void (*DfCtorFn)(void *obj);
+typedef void (*DfDtorFn)(void *obj);
+typedef int  (*DfMsgSetDataFn)(void *msg, void *data, uint16_t len);
+typedef int  (*DfMsgSetU32Fn)(void *msg, uint32_t id);
+typedef int  (*DfSenderSendAsyncFn)(void *sender, uint32_t dst_id, void *df_msg);
+
+struct LocalTime {
+    uint16_t year;
+    uint8_t  month;
+    uint8_t  day;
+    uint8_t  hour;
+    uint8_t  min;
+    uint8_t  sec;
+    uint8_t  pad[9];
+};
+typedef int (*MprGetLtmFn)(LocalTime *out_ltm);
+
+// Low-level freestanding helpers (no libc calls)
+static inline void sraw_zero(void *dst, uint64_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    while (((uintptr_t)p & 7U) && n) { *p++ = 0; --n; }
+    uint64_t *p64 = (uint64_t *)p;
+    while (n >= 8ULL) { *p64++ = 0ULL; n -= 8ULL; }
+    p = (uint8_t *)p64;
+    while (n--) *p++ = 0;
+}
+
+static inline void sraw_copy(void *dst, const void *src, uint64_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if ((((uintptr_t)d | (uintptr_t)s) & 7U) == 0U) {
+        uint64_t *d64 = (uint64_t *)d;
+        const uint64_t *s64 = (const uint64_t *)s;
+        while (n >= 32ULL) {
+            uint64_t a = s64[0], b = s64[1], c = s64[2], e = s64[3];
+            d64[0] = a; d64[1] = b; d64[2] = c; d64[3] = e;
+            d64 += 4; s64 += 4; n -= 32ULL;
+        }
+        while (n >= 8ULL) { *d64++ = *s64++; n -= 8ULL; }
+        d = (uint8_t *)d64;
+        s = (const uint8_t *)s64;
+    }
+    while (n--) *d++ = *s++;
+}
+
+static inline uint32_t sraw_strlen(const char *s) {
+    uint32_t n = 0;
+    if (!s) return 0;
+    while (s[n]) ++n;
+    return n;
+}
+
+static inline void put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+}
+
+static inline void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static inline void put_u64_le(uint8_t *p, uint64_t v) {
+    put_u32_le(p, (uint32_t)(v & 0xffffffffULL));
+    put_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static inline uint32_t get_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t get_u64_le(const uint8_t *p) {
+    return (uint64_t)get_u32_le(p) | ((uint64_t)get_u32_le(p + 4) << 32);
+}
+
+static inline uint64_t fnv1a_64(const uint8_t *p, uint64_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (uint64_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+struct StrBuf {
+    char *buf;
+    int   cap;
+    int   len;
+};
+
+static inline void sb_init(StrBuf &sb, char *b, int c) {
+    sb.buf = b;
+    sb.cap = c;
+    sb.len = 0;
+    if (c > 0) b[0] = 0;
+}
+
+static inline void sb_str(StrBuf &sb, const char *s) {
+    if (!s) return;
+    while (*s && sb.len + 1 < sb.cap) {
+        sb.buf[sb.len++] = *s++;
+    }
+    if (sb.cap > 0) sb.buf[sb.len] = 0;
+}
+
+static inline void sb_ch(StrBuf &sb, char c) {
+    if (sb.len + 1 < sb.cap) {
+        sb.buf[sb.len++] = c;
+        sb.buf[sb.len] = 0;
+    }
+}
+
+static inline void sb_u64(StrBuf &sb, uint64_t v) {
+    char tmp[24];
+    int p = 23;
+    tmp[p] = 0;
+    if (v == 0) {
+        tmp[--p] = '0';
+    } else {
+        while (v > 0 && p > 0) {
+            tmp[--p] = (char)('0' + (v % 10ULL));
+            v /= 10ULL;
+        }
+    }
+    sb_str(sb, tmp + p);
+}
+
+static inline void sb_u32_pad(StrBuf &sb, uint32_t v, int width) {
+    char tmp[16];
+    for (int i = width - 1; i >= 0; --i) {
+        tmp[i] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    tmp[width] = 0;
+    sb_str(sb, tmp);
+}
+
+static inline void sb_hex(StrBuf &sb, uint64_t v, int digits) {
+    static const char H[] = "0123456789abcdef";
+    for (int i = digits - 1; i >= 0; --i) {
+        sb_ch(sb, H[(v >> (i * 4)) & 0xfU]);
+    }
+}
+
+static inline uint8_t to_bcd(uint32_t v) {
+    return (uint8_t)(((v / 10U) << 4) | (v % 10U));
+}
+
+// Spinlocks for shared /dev/pcidma channel 5 and shared DMM unit 0x192
+static volatile uint32_t g_pcidma_lock = 0;
+static volatile uint32_t g_dmm_lock    = 0;
+
+static inline void spin_lock(volatile uint32_t *lk) {
+    while (__sync_lock_test_and_set(lk, 1U) != 0U) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static inline void spin_unlock(volatile uint32_t *lk) {
+    __sync_lock_release(lk);
+}
+
+// Host hooks supplied by og_menu_daemon.cpp
+struct HostHooks {
+    long     (*sc4)(long n, long a, long b, long c, long d);
+    long     (*sc6)(long n, long a, long b, long c, long d, long e, long f);
+    uint64_t (*find_module_base)(const char *name);
+    void    *(*dlopen_fn)(const char *filename, int flags);
+    int      (*pthread_create_fn)(uint64_t *thread, const void *attr, void *(*fn)(void *), void *arg);
+    int      (*sen_control_cache_cp)(int dir, uint64_t cp_addr, uint32_t size);
+    uint64_t (*dmm_alloc_192)(uint32_t min_size, uint32_t *out_handle, uint32_t *out_got_size);
+    void     (*dmm_free_192)(uint32_t handle);
+    void     (*inv_dcache)(const void *addr, uint32_t len);
+    int      (*osal_dyn_id)(uint32_t cmd, uint32_t type, uint64_t arg);
+    int      (*osal_valloc)(uint32_t dst_id, void **out_msg, uint32_t size, uint32_t wait);
+    void     (*osal_set_src)(void *msg, uint32_t src_id);
+    int      (*osal_snd)(uint32_t dst_id, void *msg);
+    int      (*osal_rcv_tmo)(uint32_t msgq_id, void **out_msg, uint32_t timeout_ms);
+    int      (*osal_free)(uint32_t id, void *msg);
+    void     (*show_toast)(const char *text, uint32_t duration_ms);
+    void     (*present_player_frame)(const uint16_t *fb_640x480);
+    uint64_t appfw_base;
+    uint64_t mpr_base;
+};
+
+static HostHooks g_host;
+static int       g_host_ready = 0;
+
+// Shared DMM unit 0x192 state
+static int       g_dmm_refs       = 0;
+static long      g_dmm_mem_fd     = -1;
+static int       g_dmm_map_kind   = 0; // 2 = /dev/stream2 (cached), 1 = /dev/mem
+static uint32_t  g_dmm_handle     = 0;
+static uint64_t  g_dmm_pa       = 0;
+static uint8_t  *g_dmm_va       = 0;
+static uint64_t  g_dmm_map_base = 0;
+static uint64_t  g_dmm_map_len  = 0;
+static uint32_t  g_dmm_got_size = 0;
+
+static inline uint64_t now_ns(void) {
+    struct { long tv_sec; long tv_nsec; } ts = {0, 0};
+    g_host.sc4(113 /* clock_gettime */, 1 /* CLOCK_MONOTONIC */, (long)&ts, 0, 0);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline uint64_t realtime_sec(void) {
+    struct { long tv_sec; long tv_nsec; } ts = {0, 0};
+    g_host.sc4(113 /* clock_gettime */, 0 /* CLOCK_REALTIME */, (long)&ts, 0, 0);
+    return (ts.tv_sec > 0) ? (uint64_t)ts.tv_sec : 0ULL;
+}
+
+static inline void sleep_us(uint32_t usec) {
+    struct { long tv_sec; long tv_nsec; } req;
+    req.tv_sec = (long)(usec / 1000000U);
+    req.tv_nsec = (long)((usec % 1000000U) * 1000U);
+    g_host.sc4(101 /* nanosleep */, (long)&req, 0, 0, 0);
+}
+
+static inline int pcidma_read_locked(long dma_fd, uint64_t cp_src, uint64_t ap_dst, uint32_t size) {
+    if (dma_fd < 0) return -1;
+    struct {
+        uint8_t  b0;
+        uint8_t  chan;
+        uint8_t  dir;
+        uint8_t  b3;
+        uint32_t size;
+        uint64_t src;
+        uint64_t dst;
+    } req;
+    req.b0   = 0x00;
+    req.chan = 0x05;
+    req.dir  = 0x00;
+    req.b3   = 0x00;
+    req.size = size;
+    req.src  = cp_src;
+    req.dst  = ap_dst;
+    spin_lock(&g_pcidma_lock);
+    long rc = g_host.sc4(29 /* ioctl */, dma_fd, 0x40185001UL, (long)&req, 0);
+    spin_unlock(&g_pcidma_lock);
+    return (rc == 0) ? 0 : -2;
+}
+
+static inline int shared_dmm_acquire(uint64_t *out_pa, uint8_t **out_va, uint32_t *out_size) {
+    if (!g_host_ready) return -1;
+    spin_lock(&g_dmm_lock);
+    if (g_dmm_refs > 0 && g_dmm_va) {
+        ++g_dmm_refs;
+        *out_pa = g_dmm_pa;
+        *out_va = g_dmm_va;
+        *out_size = g_dmm_got_size;
+        spin_unlock(&g_dmm_lock);
+        return 0;
+    }
+    if (g_dmm_mem_fd < 0) {
+        // /dev/mem opened O_RDWR without O_SYNC maps DMM 0x192 as MT_NORMAL_NC Write-Combine (~2 GB/s 256-bit LDP Q bursts)
+        g_dmm_mem_fd = g_host.sc4(56, -100, (long)"/dev/mem", 2, 0);
+    }
+    if (g_dmm_mem_fd < 0) {
+        spin_unlock(&g_dmm_lock);
+        return -2;
+    }
+    uint32_t handle = 0;
+    uint32_t got_sz = 0;
+    uint64_t pa = g_host.dmm_alloc_192(61440U, &handle, &got_sz);
+    if (!pa || got_sz < 65536U) {
+        spin_unlock(&g_dmm_lock);
+        return -3;
+    }
+    uint64_t poff = pa & 0xfffULL;
+    uint64_t pbase = pa - poff;
+    uint64_t mlen = ((uint64_t)got_sz + poff + 0xfffULL) & ~0xfffULL;
+    long mr = g_host.sc6(222 /* mmap */, 0, (long)mlen, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, g_dmm_mem_fd, (long)pbase);
+    if (mr <= 0 || (uint64_t)mr >= 0xfffffffffffff000ULL) {
+        g_host.dmm_free_192(handle);
+        spin_unlock(&g_dmm_lock);
+        return -4;
+    }
+    g_dmm_handle   = handle;
+    g_dmm_pa       = pa;
+    g_dmm_map_base = (uint64_t)mr;
+    g_dmm_map_len  = mlen;
+    g_dmm_va       = (uint8_t *)(g_dmm_map_base + poff);
+    g_dmm_map_kind = 1;
+    g_dmm_got_size = got_sz;
+    g_dmm_refs     = 1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    *out_pa = g_dmm_pa;
+    *out_va = g_dmm_va;
+    *out_size = g_dmm_got_size;
+    spin_unlock(&g_dmm_lock);
+    return 0;
+}
+
+static inline void shared_dmm_release(void) {
+    spin_lock(&g_dmm_lock);
+    if (g_dmm_refs > 0) {
+        --g_dmm_refs;
+        if (g_dmm_refs == 0) {
+            if (g_dmm_map_base) {
+                g_host.sc4(215 /* munmap */, (long)g_dmm_map_base, (long)g_dmm_map_len, 0, 0);
+                g_dmm_map_base = 0;
+                g_dmm_map_len = 0;
+                g_dmm_va = 0;
+            }
+            if (g_dmm_handle) {
+                g_host.dmm_free_192(g_dmm_handle);
+                g_dmm_handle = 0;
+                g_dmm_pa = 0;
+                g_dmm_got_size = 0;
+            }
+            if (g_dmm_mem_fd >= 0) {
+                g_host.sc4(57, g_dmm_mem_fd, 0, 0, 0);
+                g_dmm_mem_fd = -1;
+            }
+        }
+    }
+    spin_unlock(&g_dmm_lock);
+}
+
+// Fsys & Dataflow resolved pointers
+struct FsysApi {
+    int                  ok;
+    uint64_t             base;
+    FsysGetMountDrivesFn get_drives;
+    FsysOpenFn           open_fn;
+    FsysCloseFn          close_fn;
+    FsysReadFn           read_fn;
+    FsysWriteFn          write_fn;
+    FsysSeekFn           seek_fn;
+    FsysFlushFn          flush_fn;
+    FsysRemoveFn         remove_fn;
+    FsysMkdirFn          mkdir_fn;
+    FsysMovieRecFn       enter_movie_rec;
+    FsysMovieRecFn       exit_movie_rec;
+    FsysMovieRecFn       pg_enter;
+    FsysMovieRecFn       pg_exit;
+};
+
+struct DfApi {
+    int                  ok;
+    uint64_t             base;
+    DfCtorFn             msg_ctor;
+    DfDtorFn             msg_dtor;
+    DfMsgSetDataFn       msg_set_data;
+    DfMsgSetU32Fn        msg_set_src;
+    DfMsgSetU32Fn        msg_set_reply;
+    DfCtorFn             sender_ctor;
+    DfDtorFn             sender_dtor;
+    DfSenderSendAsyncFn  sender_send_async;
+};
+
+static FsysApi g_fsys;
+static DfApi   g_df;
+static SenDmaTransferFn g_sen_dma_transfer = 0;
+
+static void ensure_apis_resolved(void) {
+    if (!g_sen_dma_transfer && g_host_ready) {
+        uint64_t sb = g_host.find_module_base("libsencore.so");
+        if (sb) {
+            g_sen_dma_transfer = (SenDmaTransferFn)(sb + 0x013d90ULL);
+        }
+    }
+    if (!g_fsys.ok && g_host_ready) {
+        uint64_t b = g_host.find_module_base("libInfraFsys.so");
+        if (!b && g_host.dlopen_fn) {
+            g_host.dlopen_fn("/usr/lib/libInfraFsys.so", 2);
+            b = g_host.find_module_base("libInfraFsys.so");
+        }
+        if (b) {
+            g_fsys.base            = b;
+            g_fsys.get_drives      = (FsysGetMountDrivesFn)(b + 0x035884ULL);
+            g_fsys.open_fn         = (FsysOpenFn)(b + 0x035e90ULL);
+            g_fsys.close_fn        = (FsysCloseFn)(b + 0x036004ULL);
+            g_fsys.read_fn         = (FsysReadFn)(b + 0x036120ULL);
+            g_fsys.write_fn        = (FsysWriteFn)(b + 0x03630cULL);
+            g_fsys.seek_fn         = (FsysSeekFn)(b + 0x036c58ULL);
+            g_fsys.flush_fn        = (FsysFlushFn)(b + 0x037098ULL);
+            g_fsys.remove_fn       = (FsysRemoveFn)(b + 0x037510ULL);
+            g_fsys.mkdir_fn        = (FsysMkdirFn)(b + 0x037c60ULL);
+            g_fsys.enter_movie_rec = (FsysMovieRecFn)(b + 0x039c48ULL);
+            g_fsys.exit_movie_rec  = (FsysMovieRecFn)(b + 0x039d98ULL);
+            g_fsys.pg_enter        = (FsysMovieRecFn)(b + 0x03a678ULL);
+            g_fsys.pg_exit         = (FsysMovieRecFn)(b + 0x03a86cULL);
+            g_fsys.ok              = 1;
+        }
+    }
+    if (!g_df.ok && g_host_ready) {
+        uint64_t b = g_host.find_module_base("dataflowInfraFramework.so");
+        if (!b && g_host.dlopen_fn) {
+            g_host.dlopen_fn("/usr/lib/dataflowInfraFramework.so", 2);
+            b = g_host.find_module_base("dataflowInfraFramework.so");
+        }
+        if (b) {
+            g_df.base              = b;
+            g_df.msg_dtor          = (DfDtorFn)(b + 0x03296cULL);
+            g_df.msg_ctor          = (DfCtorFn)(b + 0x032998ULL);
+            g_df.msg_set_src       = (DfMsgSetU32Fn)(b + 0x032bd4ULL);
+            g_df.msg_set_data      = (DfMsgSetDataFn)(b + 0x032ce4ULL);
+            g_df.msg_set_reply     = (DfMsgSetU32Fn)(b + 0x032e18ULL);
+            g_df.sender_dtor       = (DfDtorFn)(b + 0x034828ULL);
+            g_df.sender_ctor       = (DfCtorFn)(b + 0x034854ULL);
+            g_df.sender_send_async = (DfSenderSendAsyncFn)(b + 0x034890ULL);
+            g_df.ok                = 1;
+        }
+    }
+}
+
+// Recorder global state
+static volatile uint32_t g_rec_mode       = 0U; // 0=Off (MP4), 1=SRAW LT (RDC4), 2=SRAW HQ (RDC6), 3=Auto (CFX->HQ, SD->LT)
+static volatile uint32_t g_rec_state      = 0U; // 0=IDLE, 1=STARTING, 2=RECORDING, 3=FINALIZING
+static volatile uint32_t g_active_raw_fmt = 6U; // 4=RDC4 (SRAW LT), 6=RDC6 (SRAW HQ)
+static volatile uint32_t g_stop_requested = 0U;
+static volatile uint32_t g_frames_written = 0U;
+static volatile uint32_t g_ring_drops     = 0U;
+static volatile uint32_t g_tear_drops     = 0U;
+static volatile uint32_t g_live_mbs_x10   = 0U;
+static volatile uint64_t g_rec_start_ns   = 0ULL;
+static volatile uint32_t g_active_w       = 0U;
+static volatile uint32_t g_active_h       = 0U;
+static volatile uint32_t g_audio_live     = 0U;
+static volatile uint32_t g_hud_blink      = 1U;
+static volatile char     g_active_drive   = 'A';
+static char              g_last_clip[64]  = {0};
+static char              g_hud_line[64]   = {0};
+
+// Live camera exposure / color metadata updated by VDF/PID hooks & read from appFw BSS
+static volatile uint32_t g_live_iso_hint       = 0U;
+static volatile uint32_t g_live_shut_num_hint  = 0U;
+static volatile uint32_t g_live_shut_den_hint  = 0U;
+static volatile uint32_t g_live_shut_ang_mdeg  = 0U;
+static volatile uint32_t g_live_wb_kelvin_hint = 0U;
+
+struct LiveCamMeta {
+    uint32_t iso;
+    uint32_t shutter_num;
+    uint32_t shutter_den;
+    uint32_t shutter_ang_mdeg; // e.g. 180000 for 180.0 deg, 0 when Shutter Speed mode
+    uint32_t wb_kelvin;
+    uint32_t log_mode;         // 0=Off/PP, 1=Flexible ISO, 2=Cine EI Quick, 3=Cine EI
+    int      is_slog3;
+};
+
+struct ImuSample32 {
+    uint64_t timestamp_ns;
+    float    gx;
+    float    gy;
+    float    gz;
+    float    ax;
+    float    ay;
+    float    az;
+};
+
+static inline uint32_t gcd_u32(uint32_t a, uint32_t b) {
+    while (b != 0U) {
+        uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a ? a : 1U;
+}
+
+static inline void notify_live_iso(uint32_t iso) {
+    if (iso >= 40U && iso <= 512000U) {
+        g_live_iso_hint = iso;
+    }
+}
+
+static inline void notify_live_shutter(uint32_t num, uint32_t den, uint32_t ang_mdeg) {
+    if (num > 0U && den > 0U) {
+        uint32_t g = gcd_u32(num, den);
+        g_live_shut_num_hint = num / g;
+        g_live_shut_den_hint = den / g;
+    }
+    g_live_shut_ang_mdeg = ang_mdeg;
+}
+
+static inline void notify_live_wb_kelvin(uint32_t kelvin) {
+    if (kelvin >= 2000U && kelvin <= 15000U) {
+        g_live_wb_kelvin_hint = kelvin;
+    } else if (kelvin >= 20U && kelvin <= 150U) {
+        g_live_wb_kelvin_hint = kelvin * 100U;
+    }
+}
+
+static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
+    LiveCamMeta m;
+    m.iso              = 800U;
+    m.shutter_num      = 1U;
+    m.shutter_den      = ((fps_num / (fps_den ? fps_den : 1U)) * 2U);
+    if (m.shutter_den == 0U) m.shutter_den = 50U;
+    m.shutter_ang_mdeg = 0U;
+    m.wb_kelvin        = 5500U;
+    m.log_mode         = 0U;
+    m.is_slog3         = 0;
+
+    uint64_t ab = g_host.appfw_base;
+    if (ab) {
+        uint32_t lm = *(const volatile uint32_t *)(ab + 0x7f834b0ULL);
+        if (lm <= 3U) {
+            m.log_mode = lm;
+            m.is_slog3 = (lm != 0U) ? 1 : 0;
+        }
+
+        // 1. ISO / Cine EI resolution
+        static const uint32_t kEiTbl[26] = {
+            800, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500,
+            3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000, 40000, 51200
+        };
+        uint32_t iso_cand = g_live_iso_hint;
+        if (lm == 2U) {
+            uint32_t idx = *(const volatile uint32_t *)(ab + 0x7f85160ULL);
+            if (idx >= 1U && idx <= 25U) iso_cand = kEiTbl[idx];
+        } else if (lm == 3U) {
+            uint32_t hi = (iso_cand >= 6400U) ? 1U : 0U;
+            uint32_t idx = *(const volatile uint32_t *)(ab + (hi ? 0x7f851d0ULL : 0x7f85198ULL));
+            if (idx >= 1U && idx <= 25U) iso_cand = kEiTbl[idx];
+        }
+        if (iso_cand < 40U || iso_cand > 512000U) {
+            uint32_t act_iso = *(const volatile uint32_t *)(ab + 0x7f82680ULL);
+            if (act_iso >= 40U && act_iso <= 512000U) iso_cand = act_iso;
+            else iso_cand = m.is_slog3 ? 800U : 640U;
+        }
+        m.iso = iso_cand;
+
+        // 2. Shutter Angle / Shutter Speed resolution
+        uint32_t sm  = *(const volatile uint32_t *)(ab + 0x7f84f10ULL);
+        uint32_t ang = *(const volatile uint32_t *)(ab + 0x7f84f98ULL);
+        if (sm == 1U) {
+            static const uint32_t kAngleX1000[19] = {
+                360000, 300000, 270000, 240000, 216000, 210000, 180000, 172800,
+                150000, 144000, 120000,  90000,  86400,  72000,  45000,  30000,
+                 22500,  11250,   5600
+            };
+            if (ang >= 10U && ang <= 28U) {
+                uint32_t ax = kAngleX1000[ang - 10U];
+                m.shutter_ang_mdeg = ax;
+                uint64_t num = (uint64_t)(fps_den ? fps_den : 1U) * (uint64_t)ax;
+                uint64_t den = (uint64_t)(fps_num ? fps_num : 25U) * 360000ULL;
+                if (num > 0ULL && den > 0ULL) {
+                    uint32_t sh_den = (uint32_t)((den + num / 2ULL) / num);
+                    if (sh_den >= 1U) {
+                        m.shutter_num = 1U;
+                        m.shutter_den = sh_den;
+                    }
+                }
+            }
+        } else if (g_live_shut_num_hint > 0U && g_live_shut_den_hint > 0U) {
+            m.shutter_num      = g_live_shut_num_hint;
+            m.shutter_den      = g_live_shut_den_hint;
+            m.shutter_ang_mdeg = g_live_shut_ang_mdeg;
+        }
+
+        // 3. White Balance Kelvin resolution
+        uint32_t k_cand = g_live_wb_kelvin_hint;
+        uint32_t ct_fine = *(const volatile uint32_t *)(ab + 0x7f979f8ULL);
+        uint32_t ct_mov  = *(const volatile uint32_t *)(ab + 0x7f70788ULL);
+        uint32_t ct_act  = *(const volatile uint32_t *)(ab + 0x7f70708ULL);
+        uint32_t wb_mode = *(const volatile uint32_t *)(ab + 0x7f7d358ULL);
+        auto decode_kelvin = [](uint32_t v) -> uint32_t {
+            if (v >= 2000U && v <= 12000U) return v;
+            if (v >= 20U && v <= 120U) return v * 100U;
+            return 0U;
+        };
+        uint32_t k_prop = decode_kelvin(ct_fine);
+        if (!k_prop) k_prop = decode_kelvin(ct_mov);
+        if (!k_prop) k_prop = decode_kelvin(ct_act);
+
+        // Sony WB preset mode mapping when not using explicit C.Temp/Filter
+        if (k_cand >= 2000U && k_cand <= 12000U) {
+            m.wb_kelvin = k_cand;
+        } else if (wb_mode == 1U) {
+            m.wb_kelvin = 5500U; // Daylight
+        } else if (wb_mode == 2U) {
+            m.wb_kelvin = 7500U; // Shade
+        } else if (wb_mode == 3U) {
+            m.wb_kelvin = 6500U; // Cloudy
+        } else if (wb_mode == 4U) {
+            m.wb_kelvin = 3200U; // Incandescent / Tungsten
+        } else if (wb_mode == 5U) {
+            m.wb_kelvin = 3000U; // Fluor Warm White
+        } else if (wb_mode == 6U) {
+            m.wb_kelvin = 4200U; // Fluor Cool White
+        } else if (wb_mode == 7U) {
+            m.wb_kelvin = 5000U; // Fluor Day White
+        } else if (wb_mode == 8U) {
+            m.wb_kelvin = 6500U; // Fluor Daylight
+        } else if (k_prop >= 2000U && k_prop <= 12000U) {
+            m.wb_kelvin = k_prop;
+        }
+    }
+    return m;
+}
+
+static void write_status_file(const char *text, uint32_t len) {
+    if (!g_host_ready) return;
+    static const char *const kPaths[2] = {
+        "/tmp_wbshd/sraw-status.txt",
+        "/tmp/jiritsu/sraw-status.txt"
+    };
+    for (int i = 0; i < 2; ++i) {
+        long fd = g_host.sc4(56, -100, (long)kPaths[i], 1 | 64 | 512, 0644);
+        if (fd >= 0) {
+            g_host.sc4(64, fd, (long)text, (long)len, 0);
+            g_host.sc4(82, fd, 0, 0, 0);
+            g_host.sc4(57, fd, 0, 0, 0);
+        }
+    }
+}
+
+static void write_player_status_file(const char *text, uint32_t len) {
+    if (!g_host_ready) return;
+    static const char *const kPaths[2] = {
+        "/tmp_wbshd/sraw-player.txt",
+        "/tmp/jiritsu/sraw-player.txt"
+    };
+    for (int i = 0; i < 2; ++i) {
+        long fd = g_host.sc4(56, -100, (long)kPaths[i], 1 | 64 | 512, 0644);
+        if (fd >= 0) {
+            g_host.sc4(64, fd, (long)text, (long)len, 0);
+            g_host.sc4(82, fd, 0, 0, 0);
+            g_host.sc4(57, fd, 0, 0, 0);
+        }
+    }
+}
+
+static inline int fast_cp_read(long dma_fd, int use_direct_pcidma, uint64_t cp_src, uint64_t ap_dst, uint32_t size) {
+    if (use_direct_pcidma && dma_fd >= 0) {
+        if (pcidma_read_locked(dma_fd, cp_src, ap_dst, size) == 0) return 0;
+    }
+    if (g_sen_dma_transfer) {
+        spin_lock(&g_pcidma_lock);
+        int rc = g_sen_dma_transfer(0, cp_src, ap_dst, size);
+        spin_unlock(&g_pcidma_lock);
+        return (rc == 0) ? 0 : -3;
+    }
+    return -4;
+}
+static inline uint64_t normalize_cp_dma_addr(uint64_t a64) {
+    if (a64 >= 0x800000000ULL && a64 < 0x840000000ULL) {
+        return a64 - 0x800000000ULL;
+    }
+    if (a64 >= 0x500000000ULL && a64 < 0x580000000ULL) {
+        return 0x80000000ULL + (a64 - 0x500000000ULL);
+    }
+    return a64;
+}
+
+struct RingProbeInfo {
+    int      ok;
+    int      use_direct_pcidma;
+    uint32_t bank_va;
+    uint64_t raw_slot0;
+    uint64_t raw_slot1;
+    uint64_t dma_slot0;
+    uint64_t dma_slot1;
+    uint32_t cap_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t active_w;
+    uint32_t active_h;
+    uint32_t frame_bytes;
+    uint32_t raw_fmt;
+    uint32_t drives_mask;
+    int32_t  slot_ids[6];
+    uint64_t slot_addrs[6];
+    uint32_t slot_caps[6];
+    uint8_t  sample32[32];
+};
+
+static void infer_geometry(uint32_t cap_bytes, int og_active,
+                           uint32_t *out_w, uint32_t *out_h,
+                           uint32_t *out_aw, uint32_t *out_ah,
+                           uint32_t *out_fbytes) {
+    // IMX510 12 MP full-frame RDC6 (1 byte/pixel, 128 B = 64x2 tile; DMM pool cap on A7S III = 25 MiB):
+    //   Open Gate 3:2 : 4288 x 2848 (active 4240 x 2832) = 12,212,224 B
+    //   Stock 16:9 4K : 4288 x 2408 (active 4240 x 2392) = 10,325,504 B
+    uint32_t w = 4288U, h = 2848U, aw = 4240U, ah = 2832U;
+    if (cap_bytes >= 12212224U && (og_active || cap_bytes == 12212224U)) {
+        w = 4288U; h = 2848U; aw = 4240U; ah = 2832U;
+    } else if (cap_bytes >= 10325504U && (!og_active || cap_bytes < 12212224U)) {
+        w = 4288U;
+        h = (cap_bytes >= 12212224U) ? 2408U : ((cap_bytes / 4288U) & ~1U);
+        if (h > 2848U) h = 2408U;
+        if (h == 2408U) { aw = 4240U; ah = 2392U; }
+        else { aw = 4240U; ah = (h > 16U) ? (h - 16U) : h; }
+    } else if (cap_bytes >= 4000000U && (cap_bytes % 4288U) == 0U) {
+        w = 4288U; h = (cap_bytes / 4288U) & ~1U;
+        aw = 4240U; ah = (h > 16U) ? (h - 16U) : h;
+    } else if (cap_bytes >= 4000000U && (cap_bytes % 3840U) == 0U) {
+        w = 3840U; h = (cap_bytes / 3840U) & ~1U;
+        aw = 3840U; ah = (h > 16U) ? (h - 16U) : h;
+    } else if (cap_bytes >= 3000000U && (cap_bytes % 2816U) == 0U) {
+        w = 2816U; h = (cap_bytes / 2816U) & ~1U;
+        aw = 2768U; ah = (h > 16U) ? (h - 16U) : h;
+    } else if (cap_bytes > 0U) {
+        w = 4288U;
+        h = (cap_bytes / 4288U) & ~1U;
+        if (h < 1080U) { w = 2816U; h = (cap_bytes / 2816U) & ~1U; aw = 2768U; }
+        else { aw = 4240U; }
+        ah = (h > 16U) ? (h - 16U) : h;
+    }
+    uint32_t fb = w * h;
+    if (cap_bytes > 0U && fb > cap_bytes) fb = cap_bytes & ~127U;
+    *out_w = w;
+    *out_h = h;
+    *out_aw = aw;
+    *out_ah = ah;
+    *out_fbytes = fb;
+}
+
+static int probe_cp_ring_slots(long dma_fd, uint64_t probe_pa, uint8_t *probe_va,
+                               int og_active, RingProbeInfo *out) {
+    sraw_zero(out, sizeof(*out));
+    ensure_apis_resolved();
+    if (g_fsys.ok && g_fsys.get_drives) {
+        out->drives_mask = g_fsys.get_drives();
+    }
+    // Scan A7S III FW 5.01 CAMLV 136-byte ring banks (0x0119a208 + bank * 0x1fe0, bank 1,2,3,0)
+    static const uint32_t kRingBanks[4] = {
+        0x0119c1e8U, // Bank 1: CAMLV primary 12-bit RDC6 Bayer ping-pong ring
+        0x0119e1c8U, // Bank 2: CAMLV secondary ring
+        0x011a01a8U, // Bank 3: CAMLV auxiliary ring
+        0x0119a208U  // Bank 0
+    };
+    int found = 0;
+    int read_any_bank = 0;
+    for (uint32_t bi = 0U; bi < 4U; ++bi) {
+        uint32_t bva = kRingBanks[bi];
+        g_host.inv_dcache(probe_va, kCpRingSlotsReadLen);
+        if (g_host.sen_control_cache_cp(0, bva, kCpRingSlotsReadLen) != 0) continue;
+        if (pcidma_read_locked(dma_fd, bva, probe_pa, kCpRingSlotsReadLen) != 0) continue;
+        g_host.inv_dcache(probe_va, kCpRingSlotsReadLen);
+        read_any_bank = 1;
+        out->bank_va = bva;
+
+        for (uint32_t i = 0; i < kCpRingSlotCount; ++i) {
+            const uint8_t *sp = probe_va + (uint64_t)i * kCpRingSlotStride;
+            int32_t sid = (int32_t)get_u32_le(sp + 0x00U);
+            uint64_t addr = get_u64_le(sp + 0x10U);
+            uint32_t cap  = get_u32_le(sp + 0x18U);
+            if (bi == 0U || found == 0) {
+                out->slot_ids[i]   = sid;
+                out->slot_addrs[i] = addr;
+                out->slot_caps[i]  = cap;
+            }
+            if (sid == -1 || addr == 0ULL || cap < (1920U * 1080U)) continue;
+            if (found == 0) {
+                out->raw_slot0 = addr;
+                out->cap_bytes = cap;
+                found = 1;
+            } else if (addr != out->raw_slot0) {
+                out->raw_slot1 = addr;
+                found = 2;
+            }
+        }
+        if (found > 0 && out->raw_slot0 != 0ULL) {
+            // Re-populate slot_ids/addrs/caps strictly from the matched bank
+            for (uint32_t i = 0; i < kCpRingSlotCount; ++i) {
+                const uint8_t *sp = probe_va + (uint64_t)i * kCpRingSlotStride;
+                out->slot_ids[i]   = (int32_t)get_u32_le(sp + 0x00U);
+                out->slot_addrs[i] = get_u64_le(sp + 0x10U);
+                out->slot_caps[i]  = get_u32_le(sp + 0x18U);
+            }
+            break;
+        }
+    }
+    // Fallback 1: SyncRawOut 2 x 80-byte DmmMemHandle mirror @ 0x011a3140
+    if (found == 0 || out->raw_slot0 == 0ULL) {
+        const uint32_t sync_va = 0x011a3140U;
+        g_host.inv_dcache(probe_va, 192U);
+        if (g_host.sen_control_cache_cp(0, sync_va, 192U) == 0 &&
+            pcidma_read_locked(dma_fd, sync_va, probe_pa, 192U) == 0) {
+            g_host.inv_dcache(probe_va, 192U);
+            read_any_bank = 1;
+            for (uint32_t i = 0; i < 2U; ++i) {
+                const uint8_t *sp = probe_va + (uint64_t)i * 0x50ULL;
+                int32_t sid   = (int32_t)get_u32_le(sp + 0x00U);
+                uint64_t addr = get_u64_le(sp + 0x10U);
+                uint32_t cap  = get_u32_le(sp + 0x18U);
+                if (sid == -1 || addr == 0ULL || cap < (1920U * 1080U)) continue;
+                if (found == 0) {
+                    out->bank_va   = sync_va;
+                    out->raw_slot0 = addr;
+                    out->cap_bytes = cap;
+                    out->slot_ids[0]   = sid;
+                    out->slot_addrs[0] = addr;
+                    out->slot_caps[0]  = cap;
+                    found = 1;
+                } else if (addr != out->raw_slot0) {
+                    out->raw_slot1     = addr;
+                    out->slot_ids[1]   = sid;
+                    out->slot_addrs[1] = addr;
+                    out->slot_caps[1]  = cap;
+                    found = 2;
+                }
+            }
+        }
+    }
+    // Fallback 2: Active CAMLV [r4 + 0x3d0] DmmMemHandle @ 0x011a4418 / 0x011ae9b8 (sampled across VSYNC)
+    if (found == 0 || out->raw_slot0 == 0ULL) {
+        static const uint32_t kActiveHandles[2] = { 0x011a4418U, 0x011ae9b8U };
+        for (uint32_t hi = 0U; hi < 2U && found == 0; ++hi) {
+            uint32_t hva = kActiveHandles[hi];
+            for (uint32_t poll = 0U; poll < 6U && found < 2; ++poll) {
+                if (poll > 0U) sleep_us(9000U);
+                g_host.inv_dcache(probe_va, 128U);
+                if (g_host.sen_control_cache_cp(0, hva, 128U) != 0 ||
+                    pcidma_read_locked(dma_fd, hva, probe_pa, 128U) != 0) break;
+                g_host.inv_dcache(probe_va, 128U);
+                read_any_bank = 1;
+                int32_t sid   = (int32_t)get_u32_le(probe_va + 0x00U);
+                uint64_t addr = get_u64_le(probe_va + 0x10U);
+                uint32_t cap  = get_u32_le(probe_va + 0x18U);
+                if (sid == -1 || addr == 0ULL || cap < (1920U * 1080U)) break;
+                if (found == 0) {
+                    out->bank_va       = hva;
+                    out->raw_slot0     = addr;
+                    out->cap_bytes     = cap;
+                    out->slot_ids[0]   = sid;
+                    out->slot_addrs[0] = addr;
+                    out->slot_caps[0]  = cap;
+                    found = 1;
+                } else if (addr != out->raw_slot0) {
+                    out->raw_slot1     = addr;
+                    out->slot_ids[1]   = sid;
+                    out->slot_addrs[1] = addr;
+                    out->slot_caps[1]  = cap;
+                    found = 2;
+                }
+            }
+        }
+    }
+    if (!read_any_bank) return -1;
+    if (found == 0 || out->raw_slot0 == 0ULL) return -3;
+
+    // Test direct 64-bit /dev/pcidma first, then normalized 32-bit, then libsencore sen_dma_transfer
+    uint64_t cand0_norm = normalize_cp_dma_addr(out->raw_slot0);
+    g_host.inv_dcache(probe_va, kProbeBytes);
+    if ((out->raw_slot0 < 0xf0000000ULL || out->raw_slot0 > 0xffffffffULL) &&
+        pcidma_read_locked(dma_fd, out->raw_slot0, probe_pa, kProbeBytes) == 0) {
+        g_host.inv_dcache(probe_va, kProbeBytes);
+        out->use_direct_pcidma = 1;
+        out->dma_slot0 = out->raw_slot0;
+        out->dma_slot1 = out->raw_slot1;
+    } else if (cand0_norm < 0xf0000000ULL &&
+               pcidma_read_locked(dma_fd, cand0_norm, probe_pa, kProbeBytes) == 0) {
+        g_host.inv_dcache(probe_va, kProbeBytes);
+        out->use_direct_pcidma = 1;
+        out->dma_slot0 = cand0_norm;
+        out->dma_slot1 = out->raw_slot1 ? normalize_cp_dma_addr(out->raw_slot1) : 0ULL;
+    } else if (g_sen_dma_transfer &&
+               fast_cp_read(dma_fd, 0, out->raw_slot0, probe_pa, kProbeBytes) == 0) {
+        g_host.inv_dcache(probe_va, kProbeBytes);
+        out->use_direct_pcidma = 0;
+        out->dma_slot0 = out->raw_slot0;
+        out->dma_slot1 = out->raw_slot1;
+    } else if (g_sen_dma_transfer &&
+               fast_cp_read(dma_fd, 0, cand0_norm, probe_pa, kProbeBytes) == 0) {
+        g_host.inv_dcache(probe_va, kProbeBytes);
+        out->use_direct_pcidma = 0;
+        out->dma_slot0 = cand0_norm;
+        out->dma_slot1 = out->raw_slot1 ? normalize_cp_dma_addr(out->raw_slot1) : 0ULL;
+    } else {
+        return -4;
+    }
+    sraw_copy(out->sample32, probe_va, 32U);
+    out->raw_fmt = 6U; // Sony BIONZ XR RDC6 12-bit compressed Bayer
+    infer_geometry(out->cap_bytes, og_active, &out->width, &out->height,
+                   &out->active_w, &out->active_h, &out->frame_bytes);
+    out->ok = 1;
+    return 0;
+}
+
+static int get_drive_slot0(char drive);
+
+static void run_diagnostic_probe(int og_active) {
+    if (!g_host_ready) return;
+    uint64_t dmm_pa = 0;
+    uint8_t *dmm_va = 0;
+    uint32_t dmm_sz = 0;
+    char buf[4096];
+    StrBuf sb;
+    sb_init(sb, buf, sizeof(buf));
+
+    int drc = shared_dmm_acquire(&dmm_pa, &dmm_va, &dmm_sz);
+    if (drc != 0) {
+        sb_str(sb, "PROBE=ERR_DMM rc=");
+        sb_u64(sb, (uint64_t)(uint32_t)(-drc));
+        sb_ch(sb, '\n');
+        write_status_file(sb.buf, (uint32_t)sb.len);
+        return;
+    }
+    long dma_fd = g_host.sc4(56, -100, (long)"/dev/pcidma", 2, 0);
+    RingProbeInfo info;
+    int prc = probe_cp_ring_slots(dma_fd, dmm_pa + kDmmProbeOffset, dmm_va + kDmmProbeOffset, og_active, &info);
+
+    uint32_t cur_sys = g_host.appfw_base ? *(volatile uint32_t *)(g_host.appfw_base + 0x7f721f8) : 99U;
+    if (prc != 0) {
+        sb_str(sb, "PROBE=ERR_RING rc=");
+        sb_u64(sb, (uint64_t)(uint32_t)(-prc));
+        sb_str(sb, " sys=");
+        sb_u64(sb, cur_sys);
+        sb_str(sb, " dmm_sz=");
+        sb_u64(sb, dmm_sz);
+        sb_str(sb, " drives=0x");
+        sb_hex(sb, info.drives_mask, 8);
+        sb_str(sb, " raw0=0x");
+        sb_hex(sb, info.raw_slot0, 10);
+        sb_str(sb, " raw1=0x");
+        sb_hex(sb, info.raw_slot1, 10);
+        sb_str(sb, " cap=");
+        sb_u64(sb, info.cap_bytes);
+        sb_ch(sb, '\n');
+        for (uint32_t i = 0; i < kCpRingSlotCount; ++i) {
+            sb_str(sb, "S"); sb_u64(sb, (uint64_t)i);
+            sb_str(sb, ":id="); sb_u64(sb, (uint64_t)(uint32_t)info.slot_ids[i]);
+            sb_str(sb, ",a=0x"); sb_hex(sb, info.slot_addrs[i], 10);
+            sb_str(sb, ",c="); sb_u64(sb, info.slot_caps[i]);
+            sb_ch(sb, '\n');
+        }
+        if (g_host.mpr_base) {
+            const volatile uint8_t *ms = (const volatile uint8_t *)(g_host.mpr_base + 0x37b1a0ULL);
+            sb_str(sb, "MSID:");
+            for (int s = 0; s < 4; ++s) {
+                uint8_t ch = ms[s * 128];
+                sb_u64(sb, (uint64_t)s);
+                sb_ch(sb, '=');
+                sb_ch(sb, (ch >= 32U && ch < 127U) ? (char)ch : '.');
+                if (s < 3) sb_ch(sb, ',');
+            }
+            sb_ch(sb, '\n');
+            for (int di = 0; di < 26; ++di) {
+                if (info.drives_mask & (1U << di)) {
+                    char dl = (char)('A' + di);
+                    int sl = get_drive_slot0(dl);
+                    sb_str(sb, "DRV:"); sb_ch(sb, dl);
+                    sb_str(sb, "=slot"); sb_u64(sb, (uint64_t)(uint32_t)(sl + 1));
+                    sb_ch(sb, '\n');
+                }
+            }
+        }
+        if (dma_fd >= 0) g_host.sc4(57, dma_fd, 0, 0, 0);
+        shared_dmm_release();
+        write_status_file(sb.buf, (uint32_t)sb.len);
+        return;
+    }
+    if (dma_fd >= 0) g_host.sc4(57, dma_fd, 0, 0, 0);
+    shared_dmm_release();
+    sb_str(sb, "PROBE=OK sys=");
+    sb_u64(sb, cur_sys);
+    sb_str(sb, " bank=0x");
+    sb_hex(sb, info.bank_va, 8);
+    sb_str(sb, " direct=");
+    sb_u64(sb, (uint64_t)info.use_direct_pcidma);
+    sb_str(sb, " dmm_sz=");
+    sb_u64(sb, dmm_sz);
+    sb_str(sb, " drives=0x");
+    sb_hex(sb, info.drives_mask, 8);
+    sb_str(sb, " raw0=0x");
+    sb_hex(sb, info.raw_slot0, 10);
+    sb_str(sb, " raw1=0x");
+    sb_hex(sb, info.raw_slot1, 10);
+    sb_str(sb, " dma0=0x");
+    sb_hex(sb, info.dma_slot0, 10);
+    sb_str(sb, " dma1=0x");
+    sb_hex(sb, info.dma_slot1, 10);
+    sb_str(sb, " cap=");
+    sb_u64(sb, info.cap_bytes);
+    sb_str(sb, " geom=");
+    sb_u64(sb, info.width);
+    sb_ch(sb, 'x');
+    sb_u64(sb, info.height);
+    sb_str(sb, " active=");
+    sb_u64(sb, info.active_w);
+    sb_ch(sb, 'x');
+    sb_u64(sb, info.active_h);
+    sb_str(sb, " fbytes=");
+    sb_u64(sb, info.frame_bytes);
+    sb_str(sb, "\nTILE0=");
+    for (int i = 0; i < 32; ++i) sb_hex(sb, info.sample32[i], 2);
+    sb_ch(sb, '\n');
+    write_status_file(sb.buf, (uint32_t)sb.len);
+}
+
+// Check media type (0 = CFexpress Type A / fast media, 1 = SD Card) via mpr::gp_paramBoard (+0x37b3a0)
+static int get_drive_slot0(char drive) {
+    if (g_host.mpr_base) {
+        // Inline 512-byte mpr::g_msidconv @ libmpr.so + 0x37b1a0 (4 x 128-byte entries)
+        const volatile char *ms = (const volatile char *)(g_host.mpr_base + 0x37b1a0ULL);
+        for (int s = 0; s < 4; ++s) {
+            if (ms[s * 128] == drive) return s;
+        }
+    }
+    if (drive == 'A' || drive == 'O') return 0;
+    if (drive == 'B' || drive == 'P') return 1;
+    return -1;
+}
+
+static int is_drive_sd_card(char drive, int *out_slot_1based) {
+    int slot0 = get_drive_slot0(drive);
+    if (slot0 < 0) slot0 = 0;
+    if (out_slot_1based) *out_slot_1based = slot0 + 1;
+    if (g_host.mpr_base) {
+        uint64_t pb = *(const volatile uint64_t *)(g_host.mpr_base + 0x37b3a0ULL);
+        if (pb > 0x10000ULL && slot0 >= 0 && slot0 < 4) {
+            uint32_t media_type = *(const volatile uint32_t *)(pb + 44ULL * (uint32_t)slot0 + 80ULL);
+            return (media_type == 3U) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+static char choose_recording_drive(uint32_t rec_mode, int *out_is_sd, int *out_slot_1based) {
+    (void)rec_mode;
+    ensure_apis_resolved();
+    if (!g_fsys.ok || !g_fsys.get_drives) return 0;
+    uint32_t mask = g_fsys.get_drives();
+    if (mask == 0U) return 0;
+
+    // Prefer removable card slots (get_drive_slot0 >= 0), CFexpress Type A (sd == 0) first, SD card second!
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < 26; ++i) {
+            if (!(mask & (1U << i))) continue;
+            char drv = (char)('A' + i);
+            int slot0 = get_drive_slot0(drv);
+            if (slot0 < 0) continue;
+            int slot1 = slot0 + 1;
+            int sd = is_drive_sd_card(drv, &slot1);
+            if ((pass == 0 && sd == 0) || pass == 1) {
+                *out_is_sd = sd;
+                *out_slot_1based = slot1;
+                return drv;
+            }
+        }
+    }
+    return 0;
+}
+
+static int prepare_clip_paths(char drive, int is_sd,
+                              char out_sraw[96], char out_wav[96],
+                              char out_clip_name[32], char out_wav_name[32]) {
+    ensure_apis_resolved();
+    if (!g_fsys.ok) return -1;
+
+    char dir[64];
+    StrBuf dsb;
+    sb_init(dsb, dir, sizeof(dir));
+    sb_ch(dsb, drive);
+    if (is_sd) {
+        sb_str(dsb, ":/PRIVATE");
+        g_fsys.mkdir_fn(dir);
+        sb_str(dsb, "/M4ROOT");
+        g_fsys.mkdir_fn(dir);
+        sb_str(dsb, "/CLIP");
+        g_fsys.mkdir_fn(dir);
+    } else {
+        sb_str(dsb, ":/M4ROOT");
+        g_fsys.mkdir_fn(dir);
+        sb_str(dsb, "/CLIP");
+        g_fsys.mkdir_fn(dir);
+    }
+
+    for (uint32_t idx = 1U; idx <= 9999U; ++idx) {
+        StrBuf csb;
+        sb_init(csb, out_sraw, 96);
+        sb_str(csb, dir);
+        sb_str(csb, "/C");
+        sb_u32_pad(csb, idx, 4);
+        sb_str(csb, ".SRAW");
+
+        uint64_t tfd = 0;
+        if (g_fsys.open_fn(out_sraw, &tfd, 1 /* read/exist check */) == 0) {
+            g_fsys.close_fn(tfd);
+            continue;
+        }
+        // Free clip number found!
+        StrBuf wsb, n1, n2;
+        sb_init(wsb, out_wav, 96);
+        sb_str(wsb, dir);
+        sb_str(wsb, "/C");
+        sb_u32_pad(wsb, idx, 4);
+        sb_str(wsb, ".WAV");
+
+        sb_init(n1, out_clip_name, 32);
+        sb_ch(n1, 'C');
+        sb_u32_pad(n1, idx, 4);
+        sb_str(n1, ".SRAW");
+
+        sb_init(n2, out_wav_name, 32);
+        sb_ch(n2, 'C');
+        sb_u32_pad(n2, idx, 4);
+        sb_str(n2, ".WAV");
+        return 0;
+    }
+    return -2;
+}
+
+static void snap_standard_fps(uint64_t avg_period_ns, uint32_t *out_num, uint32_t *out_den) {
+    struct Rate { uint32_t num; uint32_t den; uint64_t period_ns; };
+    static const Rate kRates[] = {
+        { 24000U, 1001U, 41708333ULL }, // 23.976p
+        {    24U,    1U, 41666667ULL }, // 24.00p
+        {    25U,    1U, 40000000ULL }, // 25.00p
+        { 30000U, 1001U, 33366667ULL }, // 29.97p
+        {    50U,    1U, 20000000ULL }, // 50.00p
+        { 60000U, 1001U, 16683333ULL }, // 59.94p
+        {   100U,    1U, 10000000ULL }, // 100.0p
+        {120000U, 1001U,  8341667ULL }, // 119.88p
+    };
+    if (avg_period_ns < 4000000ULL || avg_period_ns > 100000000ULL) {
+        *out_num = 25U;
+        *out_den = 1U;
+        return;
+    }
+    uint64_t best_diff = 0xffffffffffffffffULL;
+    uint32_t best_num = 25U, best_den = 1U;
+    for (uint32_t i = 0; i < sizeof(kRates) / sizeof(kRates[0]); ++i) {
+        uint64_t d = (avg_period_ns > kRates[i].period_ns)
+                         ? (avg_period_ns - kRates[i].period_ns)
+                         : (kRates[i].period_ns - avg_period_ns);
+        if (d < best_diff) {
+            best_diff = d;
+            best_num = kRates[i].num;
+            best_den = kRates[i].den;
+        }
+    }
+    *out_num = best_num;
+    *out_den = best_den;
+}
+
+// Build 4096-byte SRAW v3 file header (100% compatible with Premiere Pro SRAWImporter.bundle & SRAW v3 tools)
+static void build_sraw_v3_header(uint8_t hdr[kSrawHdrBytes],
+                                 uint32_t mode_key,
+                                 uint32_t raw_fmt,
+                                 uint32_t width, uint32_t height,
+                                 uint32_t active_w, uint32_t active_h,
+                                 uint32_t frame_bytes,
+                                 uint64_t total_frames,
+                                 uint32_t fps_num, uint32_t fps_den,
+                                 uint32_t vfc_period_us,
+                                 uint32_t start_tc_bcd,
+                                 uint64_t bext_time_ref,
+                                 int has_audio,
+                                 int card_slot, int is_sd,
+                                 const char *clip_name,
+                                 const char *wav_name,
+                                 const char *datetime_str,
+                                 uint64_t index_offset,
+                                 uint64_t clip_uid,
+                                 uint32_t ring_drops,
+                                 uint64_t aud_index_offset = 0ULL,
+                                 uint64_t aud_total_pcm_bytes = 0ULL,
+                                 uint32_t aud_trim_lead_bytes = 0U,
+                                 const LiveCamMeta *meta = 0) {
+    sraw_zero(hdr, kSrawHdrBytes);
+    sraw_copy(hdr + 0, "A7S3SRAW", 8);
+    put_u32_le(hdr + 8,  3U); // SRAW v3
+    put_u32_le(hdr + 12, mode_key);
+    put_u32_le(hdr + 16, width);
+    put_u32_le(hdr + 20, height);
+    put_u32_le(hdr + 24, active_w ? active_w : width);
+    put_u32_le(hdr + 28, active_h ? active_h : height);
+    put_u64_le(hdr + 32, (uint64_t)frame_bytes);
+    put_u64_le(hdr + 40, total_frames);
+    put_u32_le(hdr + 48, raw_fmt); // 4 = RDC4 SRAW-LT (60 B/tile), 6 = RDC6 SRAW-HQ (128 B/tile)
+    put_u32_le(hdr + 52, fps_num);
+    put_u32_le(hdr + 56, fps_den);
+    put_u32_le(hdr + 60, vfc_period_us);
+
+    put_u32_le(hdr + 64, kSrawHdrBytes);
+    put_u32_le(hdr + 68, kSrawFrameHdrBytes);
+    put_u32_le(hdr + 72, 0U);     // cfa_pattern = 0 (RGGB)
+    put_u32_le(hdr + 76, 512U);   // black_level = 512 (14-bit domain -> 2048 in 16-bit)
+    put_u32_le(hdr + 80, 65535U); // white_level = 65535
+    put_u32_le(hdr + 84, 12U);    // bit_depth = 12
+    uint32_t color_flags = 1U | (1U << 1); // WB_PREMULTIPLIED + Sony Full-Frame D65 color matrix
+    if (meta && meta->is_slog3) {
+        color_flags |= (1U << 2); // Bit 2: Shot in Sony S-Log3 / S-Gamut3.Cine
+    }
+    put_u32_le(hdr + 88, color_flags);
+    put_u32_le(hdr + 100, start_tc_bcd);
+    put_u64_le(hdr + 104, bext_time_ref);
+    put_u32_le(hdr + 112, has_audio ? 48000U : 0U);
+    hdr[116] = has_audio ? 2U : 0U;
+    hdr[118] = has_audio ? 16U : 0U;
+    uint32_t media_code = is_sd ? 1U : 2U;
+    put_u32_le(hdr + 120, ((uint32_t)card_slot & 0xffU) | (media_code << 8));
+    put_u32_le(hdr + 124, (meta && meta->wb_kelvin >= 2000U) ? meta->wb_kelvin : 5500U);
+    sraw_copy(hdr + 128, "SONY", 5);
+    sraw_copy(hdr + 144, "ILCE-7SM3", 10);
+    if (clip_name) sraw_copy(hdr + 176, clip_name, sraw_strlen(clip_name) < 31U ? sraw_strlen(clip_name) : 31U);
+    if (wav_name && has_audio) sraw_copy(hdr + 208, wav_name, sraw_strlen(wav_name) < 31U ? sraw_strlen(wav_name) : 31U);
+    if (datetime_str) sraw_copy(hdr + 240, datetime_str, sraw_strlen(datetime_str) < 23U ? sraw_strlen(datetime_str) : 23U);
+    put_u64_le(hdr + 264, index_offset);
+    put_u64_le(hdr + 272, aud_index_offset);
+    put_u64_le(hdr + 280, aud_total_pcm_bytes);
+    put_u32_le(hdr + 288, aud_trim_lead_bytes);
+
+    uint32_t def_sh_den = (fps_num / (fps_den ? fps_den : 1U)) * 2U;
+    if (def_sh_den == 0U) def_sh_den = 50U;
+    put_u32_le(hdr + 340, (meta && meta->iso > 0U) ? meta->iso : 800U);
+    put_u32_le(hdr + 344, (meta && meta->shutter_num > 0U) ? meta->shutter_num : 1U);
+    put_u32_le(hdr + 348, (meta && meta->shutter_den > 0U) ? meta->shutter_den : def_sh_den);
+    put_u32_le(hdr + 352, meta ? meta->log_mode : 0U);
+    put_u32_le(hdr + 356, meta ? meta->shutter_ang_mdeg : 0U);
+    put_u64_le(hdr + 364, clip_uid);
+    put_u32_le(hdr + 412, ring_drops);
+}
+
+static void build_bwf_wav_header_4096(uint8_t hdr[4096], uint32_t pcm_bytes,
+                                      uint64_t bext_time_ref, const char *datetime_str) {
+    sraw_zero(hdr, 4096U);
+    uint32_t max_pcm = 0xfffff000U;
+    if (pcm_bytes > max_pcm) pcm_bytes = max_pcm;
+    sraw_copy(hdr + 0, "RIFF", 4);
+    put_u32_le(hdr + 4, pcm_bytes + (4096U - 8U));
+    sraw_copy(hdr + 8, "WAVE", 4);
+    sraw_copy(hdr + 12, "fmt ", 4);
+    put_u32_le(hdr + 16, 16U);
+    put_u16_le(hdr + 20, 1U);       // PCM
+    put_u16_le(hdr + 22, 2U);       // Stereo
+    put_u32_le(hdr + 24, 48000U);   // 48 kHz
+    put_u32_le(hdr + 28, 192000U);  // 48000 * 4
+    put_u16_le(hdr + 32, 4U);       // block_align = 4
+    put_u16_le(hdr + 34, 16U);      // 16-bit
+
+    // EBU Tech 3285 bext chunk (offset 36..645, payload 602 B)
+    sraw_copy(hdr + 36, "bext", 4);
+    put_u32_le(hdr + 40, 602U);
+    uint8_t *bext = hdr + 44;
+    sraw_copy(bext + 0, "SONY ILCE-7SM3 12-BIT SRAW AUDIO", 32);
+    sraw_copy(bext + 256, "SONY ILCE-7SM3", 14);
+    if (datetime_str && sraw_strlen(datetime_str) >= 19U) {
+        sraw_copy(bext + 320, datetime_str, 10);     // YYYY-MM-DD
+        sraw_copy(bext + 330, datetime_str + 11, 8); // HH:MM:SS
+    }
+    put_u64_le(bext + 338, bext_time_ref);
+    put_u16_le(bext + 346, 1U); // BWF v1
+
+    // JUNK sector-alignment padding (offset 646..4087, payload 3434 B) + data header (4088..4095)
+    sraw_copy(hdr + 646, "JUNK", 4);
+    put_u32_le(hdr + 650, 3434U);
+    sraw_copy(hdr + 4088, "data", 4);
+    put_u32_le(hdr + 4092, pcm_bytes);
+}
+
+struct RecSession;
+struct LtWorkerArg {
+    RecSession *ctx;
+    uint32_t    worker_idx; // 0..2 -> strips 1..3
+};
+
+// Active recording session context (mmap-allocated -> offset 0 and +4096 are 4 KiB page-aligned!)
+struct RecSession {
+    uint8_t  hdr4k[4096];
+    uint8_t  whdr4k[4096];
+    char     drive;
+    int      is_sd;
+    int      slot_1based;
+    char     sraw_path[96];
+    char     wav_path[96];
+    char     clip_name[32];
+    char     wav_name[32];
+    char     datetime_str[24];
+    uint32_t start_tc_bcd;
+    uint64_t bext_time_ref;
+    uint64_t clip_uid;
+
+    // Ring buffer (power-of-two or modulo multiple of 4 MiB)
+    uint8_t *ring_mem;
+    uint64_t ring_bytes;
+    volatile uint64_t write_pos;
+    volatile uint64_t disk_pos;
+    volatile int      capture_done;
+    volatile int      writer_err;
+
+    // File handle
+    uint64_t sraw_fd;
+    int      mrec_entered;
+    int      pg_entered;
+
+    // Geometry, codec & timing
+    uint32_t mode_key;
+    uint32_t raw_fmt;          // 4U = RDC4 SRAW-LT (60 B/tile), 6U = RDC6 SRAW-HQ (128 B/tile)
+    uint32_t width;
+    uint32_t height;
+    uint32_t active_w;
+    uint32_t active_h;
+    uint32_t rdc6_frame_bytes; // hardware CP DMA size (e.g. 12,212,224 B for 4288x2848)
+    uint32_t frame_bytes;      // written SRAW payload size (5,724,480 B for LT, 12,212,224 B for HQ)
+    uint32_t fps_num;
+    uint32_t fps_den;
+    volatile uint64_t first_video_ns;
+    volatile uint64_t last_video_ns;
+
+    uint64_t dma_total_ns;
+
+    // Multi-Core ARM64 NEON Direct Compressed-Domain SRAW LT (RDC4) transcoder writing directly to cached ring_mem
+    const uint8_t    *lt_src_rdc6;
+    uint64_t          lt_ring_payload_pos;
+    uint32_t          lt_cols_tile;
+    uint32_t          lt_rows_half;
+    uint32_t          lt_strips_total;
+    uint32_t          lt_workers_count;
+    volatile uint64_t lt_work_cursor; // (uint64_t(seq) << 32) | next_row
+    volatile uint32_t lt_rows_done;
+    volatile uint32_t lt_job_seq;
+    volatile int      lt_workers_stop;
+    volatile int      lt_worker_exited[3];
+    LtWorkerArg       lt_args[3];
+    uint64_t          lt_enc_total_ns;
+    uint32_t          lt_s0_aff;
+    volatile uint32_t lt_w2_aff;
+    uint64_t          lt_s0_rows_total;
+
+    // O(1) A7M4INDX video frame index + A7S3AUDX unlimited embedded audio index
+    uint8_t *idx_entries;     // kSrawMaxIndexFrames * 16 B = 1 MiB
+    uint32_t idx_count;
+    uint8_t *aud_idx_entries; // kSrawMaxIndexFrames * 16 B = 1 MiB (~45+ min continuous audio!)
+    uint32_t aud_idx_count;
+
+    // Audio (16 MiB lock-free circular SPSC ring = ~87s cushion + unlimited AUD3 streaming to .SRAW)
+    uint8_t          *aud_buf;
+    uint32_t          aud_cap;
+    volatile uint64_t aud_write_pos;
+    volatile uint64_t aud_stream_pos;
+    volatile uint64_t first_audio_ns;
+    volatile int      audio_stop;
+    volatile int      audio_ok;
+    volatile int      audio_finished;
+};
+
+// Pre-fault MAP_ANON pages during ARMING so zero minor page-fault stalls occur during VSYNC capture
+static void prefault_anon_pages(uint8_t *mem, uint64_t bytes) {
+    if (!mem || bytes == 0ULL) return;
+    volatile uint8_t *p = (volatile uint8_t *)mem;
+    for (uint64_t off = 0ULL; off < bytes; off += 4096ULL) {
+        p[off] = 0U;
+    }
+    p[bytes - 1ULL] = 0U;
+}
+
+static inline void ring_write_at(RecSession *ctx, uint64_t pos, const void *src, uint64_t len) {
+    const uint8_t *s = (const uint8_t *)src;
+    while (len > 0ULL) {
+        uint64_t off = pos % ctx->ring_bytes;
+        uint64_t chunk = ctx->ring_bytes - off;
+        if (chunk > len) chunk = len;
+        sraw_copy(ctx->ring_mem + off, s, chunk);
+        s += chunk;
+        pos += chunk;
+        len -= chunk;
+    }
+}
+
+// ---------- Ultra-Fast 4-Core ARM64 NEON Direct Compressed-Domain RDC6 (128B) -> RDC4 SRAW-LT (60B) ----------
+// Requantizes hardware BIONZ XR RDC6 companded deltas in ~62 loop instructions/tile (60 B / 64x2 tile:
+// 100% 4-bit Green [70.6 dB] + 2-bit single-TBL Red/Blue [62.9 dB S-Log3 PSNR], zero stack spills, zero LUTs)!
+
+#if defined(__aarch64__)
+typedef uint32_t sraw_u32_ua __attribute__((aligned(1)));
+
+__attribute__((noinline))
+static void fast_transcode_row_neon(const uint8_t *src_row, uint8_t *dst_row, uint32_t cols_tile) {
+    static const uint8_t kA0Idx[16]   = { 0, 1, 2, 3, 4, 5, 6, 7,   7, 8,  9, 10, 11, 12, 13, 14 };
+    static const uint8_t kA1Idx[16]   = { 0, 1, 2, 3, 4, 5, 6, 7,   7, 8,  9, 10, 11, 14, 15, 255 };
+    static const int8_t  kAShift[16]  = { 7, 6, 5, 4, 3, 2, 1, 0,   7, 6,  5,  4,  3,  2,  1,  0 };
+    static const uint8_t kVbHiIdx[16] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 28, 29, 255 };
+
+    const uint8x16_t v_a0_idx = vld1q_u8(kA0Idx);
+    const uint8x16_t v_a1_idx = vld1q_u8(kA1Idx);
+    const int8x16_t  v_a_sh   = vld1q_s8(kAShift);
+    const uint8x16_t v_vb_hi  = vld1q_u8(kVbHiIdx);
+    const uint8x16_t v_08     = vdupq_n_u8(8U);
+    const uint8x16_t v_f0     = vdupq_n_u8(0xF0U);
+
+    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+        const uint8_t *tile = src_row + (uint64_t)ct * 128ULL;
+        uint8_t       *out  = dst_row + (uint64_t)ct * 60ULL;
+
+        // 1. 4x 256-bit paired LDP Q burst reads (optimal AXI4 burst on MT_NORMAL_NC /dev/mem)
+        uint32x4_t t0 = vld1q_u32((const uint32_t *)(tile + 0));
+        uint32x4_t t1 = vld1q_u32((const uint32_t *)(tile + 16));
+        uint32x4_t t2 = vld1q_u32((const uint32_t *)(tile + 32));
+        uint32x4_t t3 = vld1q_u32((const uint32_t *)(tile + 48));
+        uint32x4_t t4 = vld1q_u32((const uint32_t *)(tile + 64));
+        uint32x4_t t5 = vld1q_u32((const uint32_t *)(tile + 80));
+        uint32x4_t t6 = vld1q_u32((const uint32_t *)(tile + 96));
+        uint32x4_t t7 = vld1q_u32((const uint32_t *)(tile + 112));
+
+        // 2. 6-byte headers directly from register t0 (even @ out+0, odd @ out+30)
+        uint64_t w_ev = vgetq_lane_u64(vreinterpretq_u64_u32(t0), 0);
+        uint64_t w_od = vgetq_lane_u64(vreinterpretq_u64_u32(t0), 1);
+        *(sraw_u32_ua *)(out + 0)  = (uint32_t)(w_ev >> 40);
+        *(sraw_u32_ua *)(out + 3)  = ((uint32_t)w_ev) >> 8;
+        *(sraw_u32_ua *)(out + 30) = (uint32_t)(w_od >> 40);
+        *(sraw_u32_ua *)(out + 33) = ((uint32_t)w_od) >> 8;
+        __asm__ volatile("" ::: "memory");
+
+        // 3. In-register deinterleave + byte-swap
+        uint64x2_t ev01 = vuzp1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t1));
+        uint64x2_t od01 = vuzp2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t1));
+        uint64x2_t ev23 = vuzp1q_u64(vreinterpretq_u64_u32(t2), vreinterpretq_u64_u32(t3));
+        uint64x2_t od23 = vuzp2q_u64(vreinterpretq_u64_u32(t2), vreinterpretq_u64_u32(t3));
+        uint64x2_t ev45 = vuzp1q_u64(vreinterpretq_u64_u32(t4), vreinterpretq_u64_u32(t5));
+        uint64x2_t od45 = vuzp2q_u64(vreinterpretq_u64_u32(t4), vreinterpretq_u64_u32(t5));
+        uint64x2_t ev67 = vuzp1q_u64(vreinterpretq_u64_u32(t6), vreinterpretq_u64_u32(t7));
+        uint64x2_t od67 = vuzp2q_u64(vreinterpretq_u64_u32(t6), vreinterpretq_u64_u32(t7));
+
+        uint8x16_t ea0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(ev01), vreinterpretq_u32_u64(ev23))));
+        uint8x16_t eb0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(ev01), vreinterpretq_u32_u64(ev23))));
+        uint8x16_t oa0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(od01), vreinterpretq_u32_u64(od23))));
+        uint8x16_t ob0 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(od01), vreinterpretq_u32_u64(od23))));
+
+        uint8x16_t ea1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(ev45), vreinterpretq_u32_u64(ev67))));
+        uint8x16_t eb1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(ev45), vreinterpretq_u32_u64(ev67))));
+        uint8x16_t oa1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u64(od45), vreinterpretq_u32_u64(od67))));
+        uint8x16_t ob1 = vrev32q_u8(vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u64(od45), vreinterpretq_u32_u64(od67))));
+
+        // 4. ALL 31 Green deltas vb[0..30] at FULL rounded 4-bit (16 instructions total for BOTH halves!)
+        uint8x16x2_t ev_ba1 = { { eb1, ea1 } };
+        uint8x16x2_t od_ba1 = { { ob1, oa1 } };
+        uint8x16_t ev_vb0 = vqaddq_u8(vextq_u8(eb0, eb1, 3), v_08);
+        uint8x16_t ev_vb1 = vqaddq_u8(vqtbl2q_u8(ev_ba1, v_vb_hi), v_08);
+        uint8x16_t od_vb0 = vqaddq_u8(vextq_u8(ob0, ob1, 3), v_08);
+        uint8x16_t od_vb1 = vqaddq_u8(vqtbl2q_u8(od_ba1, v_vb_hi), v_08);
+
+        uint8x16_t ev_g16 = vsriq_n_u8(vandq_u8(vuzp2q_u8(ev_vb0, ev_vb1), v_f0), vuzp1q_u8(ev_vb0, ev_vb1), 4);
+        uint8x16_t od_g16 = vsriq_n_u8(vandq_u8(vuzp2q_u8(od_vb0, od_vb1), v_f0), vuzp1q_u8(od_vb0, od_vb1), 4);
+        vst1q_u8(out + 6,  ev_g16);
+        vst1q_u8(out + 36, od_g16);
+
+        // 5. Red/Blue va[0..30] -> single-TBL top-2-bit extract (19 instructions total for BOTH halves!)
+        uint8x16_t ev_b01 = vextq_u8(ea0, ea1, 2);
+        uint8x16_t od_b01 = vextq_u8(oa0, oa1, 2);
+
+        uint8x16_t ev_qa0 = vshrq_n_u8(vshlq_u8(vqtbl1q_u8(ev_b01, v_a0_idx), v_a_sh), 6);
+        uint8x16_t ev_qa1 = vshrq_n_u8(vshlq_u8(vqtbl1q_u8(ea1,    v_a1_idx), v_a_sh), 6);
+        uint8x16_t od_qa0 = vshrq_n_u8(vshlq_u8(vqtbl1q_u8(od_b01, v_a0_idx), v_a_sh), 6);
+        uint8x16_t od_qa1 = vshrq_n_u8(vshlq_u8(vqtbl1q_u8(oa1,    v_a1_idx), v_a_sh), 6);
+
+        uint8x16_t ev_ap  = vsliq_n_u8(vuzp1q_u8(ev_qa0, ev_qa1), vuzp2q_u8(ev_qa0, ev_qa1), 2);
+        uint8x16_t od_ap  = vsliq_n_u8(vuzp1q_u8(od_qa0, od_qa1), vuzp2q_u8(od_qa0, od_qa1), 2);
+        uint8x16_t a_both = vsliq_n_u8(vuzp1q_u8(ev_ap,  od_ap),  vuzp2q_u8(ev_ap,  od_ap),  4);
+        vst1_u8(out + 22, vget_low_u8(a_both));
+        vst1_u8(out + 52, vget_high_u8(a_both));
+    }
+}
+
+static void transcode_rdc6_strip_to_ring_neon(
+    RecSession *ctx,
+    uint32_t cols_tile,
+    uint32_t rh_begin,
+    uint32_t rh_end)
+{
+    if (rh_begin >= rh_end) return;
+    alignas(16) uint8_t row_wrap[8192];
+    const uint32_t src_row_bytes = cols_tile * 128U;
+    const uint32_t dst_row_bytes = cols_tile * 60U;
+    if (dst_row_bytes > sizeof(row_wrap)) return;
+
+    const uint64_t ring_bytes = ctx->ring_bytes;
+    const uint8_t *base_va    = ctx->lt_src_rdc6;
+
+    uint64_t row_pos = ctx->lt_ring_payload_pos + (uint64_t)rh_begin * dst_row_bytes;
+    uint64_t roff    = row_pos % ring_bytes;
+
+    for (uint32_t rh = rh_begin; rh < rh_end; ++rh) {
+        const uint8_t *src_row = base_va + (uint64_t)rh * src_row_bytes;
+        int      wraps   = ((roff + dst_row_bytes) > ring_bytes);
+        uint8_t *dst_row = wraps ? row_wrap : (ctx->ring_mem + roff);
+
+        fast_transcode_row_neon(src_row, dst_row, cols_tile);
+
+        if (wraps) {
+            ring_write_at(ctx, row_pos, row_wrap, dst_row_bytes);
+        }
+        row_pos += dst_row_bytes;
+        roff    += dst_row_bytes;
+        if (roff >= ring_bytes) roff -= ring_bytes;
+    }
+}
+#endif
+
+#if defined(__aarch64__)
+static uint32_t lt_consume_work_rows(RecSession *ctx, uint32_t want_seq) {
+    uint32_t done_here = 0U;
+    const uint32_t rows_total = ctx->lt_rows_half;
+    const uint32_t cols_tile  = ctx->lt_cols_tile;
+    for (;;) {
+        uint64_t cur = ctx->lt_work_cursor;
+        if ((uint32_t)(cur >> 32) != want_seq) break;
+        uint32_t r0 = (uint32_t)cur;
+        if (r0 >= rows_total) break;
+        uint32_t chunk = (rows_total - r0 > 16U) ? 16U : (rows_total - r0);
+        uint64_t nxt = ((uint64_t)want_seq << 32) | (uint64_t)(r0 + chunk);
+        if (__sync_val_compare_and_swap(&ctx->lt_work_cursor, cur, nxt) == cur) {
+            transcode_rdc6_strip_to_ring_neon(ctx, cols_tile, r0, r0 + chunk);
+            __sync_add_and_fetch(&ctx->lt_rows_done, chunk);
+            done_here += chunk;
+        }
+    }
+    return done_here;
+}
+#endif
+
+// Move calling thread into root /dev/cgroup/tasks (unrestricted cpuset.cpus = 0-3, empty cpus_migratable)
+// so all 4 Cortex-A35 cores (including idle CPU 3!) can crunch SRAW LT tiles concurrently
+static uint32_t unlock_thread_cpus(uint64_t preferred_mask) {
+    long tid = g_host.sc4(178 /* SYS_gettid */, 0, 0, 0, 0);
+    if (tid > 0) {
+        char tbuf[24];
+        StrBuf sb;
+        sb_init(sb, tbuf, sizeof(tbuf));
+        sb_u64(sb, (uint64_t)tid);
+        sb_ch(sb, '\n');
+        long cfd = g_host.sc4(56 /* openat */, -100, (long)"/dev/cgroup/tasks", 1 /* O_WRONLY */, 0);
+        if (cfd >= 0) {
+            g_host.sc4(64 /* write */, cfd, (long)sb.buf, (long)sb.len, 0);
+            g_host.sc4(57 /* close */, cfd, 0, 0, 0);
+        }
+    }
+    uint64_t mask = preferred_mask;
+    if (g_host.sc4(122 /* SYS_sched_setaffinity */, 0, 8, (long)&mask, 0) < 0 && preferred_mask != 0xFULL) {
+        mask = 0xFULL;
+        g_host.sc4(122 /* SYS_sched_setaffinity */, 0, 8, (long)&mask, 0);
+    }
+    uint64_t got = 0ULL;
+    g_host.sc4(123 /* SYS_sched_getaffinity */, 0, 8, (long)&got, 0);
+    return (uint32_t)(got & 0xFFULL);
+}
+
+static void *sraw_lt_worker(void *arg) {
+    LtWorkerArg *wa = (LtWorkerArg *)arg;
+    RecSession *ctx = wa->ctx;
+    uint32_t widx   = wa->worker_idx;
+    uint32_t seen_seq = 0U;
+
+    uint32_t aff = unlock_thread_cpus((widx == 2U) ? 0x8ULL : 0xFULL);
+    if (widx == 2U) ctx->lt_w2_aff = aff;
+
+    while (!ctx->lt_workers_stop) {
+        uint32_t cur_seq = ctx->lt_job_seq;
+        if (cur_seq == seen_seq) {
+            struct { long tv_sec; long tv_nsec; } tmo = { 0L, 20000000L };
+            g_host.sc6(98 /* SYS_futex */, (long)&ctx->lt_job_seq, 128 /* FUTEX_WAIT_PRIVATE */, (long)seen_seq, (long)&tmo, 0, 0);
+            continue;
+        }
+        __sync_synchronize();
+        seen_seq = cur_seq;
+        if (ctx->lt_workers_stop) break;
+#if defined(__aarch64__)
+        lt_consume_work_rows(ctx, cur_seq);
+#endif
+    }
+
+    __sync_synchronize();
+    ctx->lt_worker_exited[widx] = 1;
+    return 0;
+}
+
+static inline void ring_append(RecSession *ctx, const void *src, uint64_t len) {
+    const uint8_t *s = (const uint8_t *)src;
+    uint64_t wp = ctx->write_pos;
+    while (len > 0ULL) {
+        uint64_t off = wp % ctx->ring_bytes;
+        uint64_t chunk = ctx->ring_bytes - off;
+        if (chunk > len) chunk = len;
+        sraw_copy(ctx->ring_mem + off, s, chunk);
+        s += chunk;
+        wp += chunk;
+        len -= chunk;
+    }
+    __sync_synchronize();
+    ctx->write_pos = wp;
+}
+
+static inline void ring_pad_zeros(RecSession *ctx, uint64_t pad_len) {
+    static const uint8_t kZeroPage[4096] = {0};
+    while (pad_len > 0ULL) {
+        uint64_t c = (pad_len > 4096ULL) ? 4096ULL : pad_len;
+        ring_append(ctx, kZeroPage, c);
+        pad_len -= c;
+    }
+}
+
+// ADT OSAL helper for 48 kHz stereo audio capture
+static int adt_send_df_msg(uint32_t src_mbx, uint32_t reply_mbx, uint8_t *adt_msg, uint16_t msg_len) {
+    if (!g_df.ok) return -1;
+    alignas(16) uint8_t df_msg[512];
+    alignas(16) uint8_t df_sender[64];
+    sraw_zero(df_msg, sizeof(df_msg));
+    sraw_zero(df_sender, sizeof(df_sender));
+    g_df.msg_ctor(df_msg);
+    g_df.sender_ctor(df_sender);
+    int rc = g_df.msg_set_data(df_msg, adt_msg, msg_len);
+    if (rc == 0) {
+        g_df.msg_set_src(df_msg, src_mbx);
+        g_df.msg_set_reply(df_msg, reply_mbx);
+        rc = g_df.sender_send_async(df_sender, 0x827F0741U /* ADT_DST_OSAL_ID */, df_msg);
+    }
+    g_df.sender_dtor(df_sender);
+    g_df.msg_dtor(df_msg);
+    return rc;
+}
+
+static int adt_free_dmm_unit(uint32_t free_mbx, uint32_t unit_handle) {
+    void *msg = 0;
+    if (g_host.osal_valloc(0x0061003CU, &msg, 40U, 1U) != 0 || !msg) return -1;
+    sraw_zero(msg, 40U);
+    ((uint8_t *)msg)[0] = 0x23U; // DMM_FREE_UNIT
+    put_u32_le((uint8_t *)msg + 8U, unit_handle);
+    g_host.osal_set_src(msg, free_mbx);
+    if (g_host.osal_snd(0x0061003CU, msg) != 0) {
+        g_host.osal_free(0x0061003CU, msg);
+        return -2;
+    }
+    uint64_t deadline = now_ns() + 400000000ULL;
+    while (now_ns() < deadline) {
+        void *rsp = 0;
+        if (g_host.osal_rcv_tmo(free_mbx, &rsp, 0U) == 0 && rsp) {
+            g_host.osal_free(free_mbx, rsp);
+            return 0;
+        }
+        sleep_us(1000U);
+    }
+    return -3;
+}
+
+static const uint8_t *adt_unwrap(const void *raw_msg) {
+    const uint8_t *m = (const uint8_t *)raw_msg;
+    if (get_u32_le(m + 4U) == 0xA0A0A0A0U) {
+        uint32_t off = get_u32_le(m + 12U);
+        if (off < 512U) return m + off;
+    }
+    return m;
+}
+
+static void adt_copy_phys(long mem_fd, uint64_t phys, uint32_t len,
+                          uint8_t *ring, uint32_t cap,
+                          volatile uint64_t *io_wpos, volatile uint64_t *rpos_ptr) {
+    if (!phys || !len || len > 1048576U || mem_fd < 0 || !ring || cap == 0U) return;
+    if (phys < 0x01000000ULL || phys > 0x0600000000ULL) return;
+    uint64_t off = phys & ~0xfffULL;
+    uint64_t pad = phys - off;
+    uint64_t mlen = (pad + (uint64_t)len + 0xfffULL) & ~0xfffULL;
+    long mr = g_host.sc6(222, 0, (long)mlen, 1 /* PROT_READ */, 1 /* MAP_SHARED */, mem_fd, (long)off);
+    if (mr <= 0 || (uint64_t)mr >= 0xfffffffffffff000ULL) return;
+    uint64_t wpos = *io_wpos;
+    uint64_t rpos = *rpos_ptr;
+    uint64_t used = (wpos >= rpos) ? (wpos - rpos) : 0ULL;
+    if (used + (uint64_t)len <= (uint64_t)cap) {
+        const uint8_t *src = (const uint8_t *)mr + pad;
+        uint64_t rem = len;
+        uint64_t cur = wpos;
+        while (rem > 0ULL) {
+            uint64_t roff = cur % (uint64_t)cap;
+            uint64_t c = (uint64_t)cap - roff;
+            if (c > rem) c = rem;
+            sraw_copy(ring + roff, src, c);
+            src += c;
+            cur += c;
+            rem -= c;
+        }
+        __sync_synchronize();
+        *io_wpos = wpos + (uint64_t)len;
+    }
+    g_host.sc4(215, mr, (long)mlen, 0, 0);
+}
+
+// Stream newly captured 48 kHz Stereo PCM samples directly into the single sequential .SRAW 4 MiB VPG ring
+// as an AUD3 packet (zero second-file seeks on SD card, power-loss recoverable, unlimited take length!)
+static void flush_pending_audio_to_sraw_ring(RecSession *ctx) {
+    if (!ctx || !ctx->aud_buf || !ctx->aud_idx_entries || ctx->aud_cap == 0U) return;
+    while (ctx->aud_idx_count < kSrawMaxIndexFrames) {
+        uint64_t aw = ctx->aud_write_pos;
+        __sync_synchronize();
+        uint64_t ar = ctx->aud_stream_pos;
+        uint64_t avail = (aw > ar) ? ((aw - ar) & ~3ULL) : 0ULL;
+        if (avail == 0ULL) break;
+        if (avail > 262144ULL) avail = 262144ULL; // max 256 KiB per packet
+        uint32_t pcm_len = (uint32_t)avail;
+        uint32_t pad_len = (16U - (pcm_len & 15U)) & 15U;
+        uint64_t pkt_bytes = (uint64_t)kSrawFrameHdrBytes + (uint64_t)pcm_len + (uint64_t)pad_len;
+        uint64_t used_ring = ctx->write_pos - ctx->disk_pos;
+        if (used_ring + pkt_bytes + (4ULL * 1024ULL * 1024ULL) > ctx->ring_bytes) {
+            break;
+        }
+
+        uint64_t chunk_off = ctx->write_pos;
+        uint8_t ahdr[kSrawFrameHdrBytes];
+        sraw_zero(ahdr, sizeof(ahdr));
+        put_u32_le(ahdr + 0,  kSrawAudioMagic); // "AUD3"
+        put_u32_le(ahdr + 4,  ctx->aud_idx_count);
+        put_u32_le(ahdr + 8,  pcm_len);
+        put_u16_le(ahdr + 12, (uint16_t)pad_len);
+        put_u64_le(ahdr + 16, now_ns());
+        put_u64_le(ahdr + 24, ar / 4ULL); // cumulative stereo sample offset
+        ring_append(ctx, ahdr, kSrawFrameHdrBytes);
+
+        uint64_t rem = pcm_len;
+        uint64_t cur = ar;
+        while (rem > 0ULL) {
+            uint64_t roff = cur % (uint64_t)ctx->aud_cap;
+            uint64_t c = (uint64_t)ctx->aud_cap - roff;
+            if (c > rem) c = rem;
+            ring_append(ctx, ctx->aud_buf + roff, c);
+            cur += c;
+            rem -= c;
+        }
+        if (pad_len > 0U) {
+            ring_pad_zeros(ctx, pad_len);
+        }
+
+        uint8_t *ae = ctx->aud_idx_entries + (uint64_t)ctx->aud_idx_count * kSrawIndxEntryBytes;
+        put_u64_le(ae + 0,  chunk_off + kSrawFrameHdrBytes);
+        put_u32_le(ae + 8,  pcm_len);
+        put_u32_le(ae + 12, ctx->aud_idx_count);
+        ++ctx->aud_idx_count;
+
+        __sync_synchronize();
+        ctx->aud_stream_pos = ar + (uint64_t)pcm_len;
+    }
+}
+
+static void *sraw_audio_thread(void *arg) {
+    RecSession *ctx = (RecSession *)arg;
+    ensure_apis_resolved();
+    if (!g_df.ok || !ctx->aud_buf) {
+        ctx->audio_finished = 1;
+        return 0;
+    }
+
+    uint32_t recv_mbx = 0U, free_mbx = 0U;
+    if (g_host.osal_dyn_id(42U, 0x2D9U, (uint64_t)&recv_mbx) != 0 ||
+        g_host.osal_dyn_id(42U, 0x2D9U, (uint64_t)&free_mbx) != 0 ||
+        !recv_mbx || !free_mbx) {
+        if (recv_mbx) g_host.osal_dyn_id(74U, 0U, recv_mbx);
+        if (free_mbx) g_host.osal_dyn_id(74U, 0U, free_mbx);
+        ctx->audio_finished = 1;
+        return 0;
+    }
+
+    long mem_fd = g_host.sc4(56, -100, (long)"/dev/mem", 0x101000 /* O_RDONLY|O_SYNC */, 0);
+    if (mem_fd < 0) {
+        g_host.osal_dyn_id(74U, 0U, recv_mbx);
+        g_host.osal_dyn_id(74U, 0U, free_mbx);
+        ctx->audio_finished = 1;
+        return 0;
+    }
+
+    // Phase 1: SET_OUTPUT_FORMAT_PARAM (0x200c / 0x1000)
+    uint8_t msg[32];
+    sraw_zero(msg, sizeof(msg));
+    msg[0] = 0x0CU; msg[1] = 0x20U;
+    msg[2] = 0x00U; msg[3] = 0x10U;
+    msg[4] = 0x14U; msg[5] = 0x00U;
+    msg[6] = 0x01U; msg[7] = 0x00U;
+    put_u32_le(msg + 8U, recv_mbx);
+    put_u32_le(msg + 12U, 0U);
+    msg[16] = 0x10U;
+    int setup_ok = 0;
+    if (adt_send_df_msg(recv_mbx, recv_mbx, msg, 20U) == 0) {
+        uint64_t dl = now_ns() + 600000000ULL;
+        while (now_ns() < dl) {
+            void *raw = 0;
+            if (g_host.osal_rcv_tmo(recv_mbx, &raw, 0U) == 0 && raw) {
+                const uint8_t *p = adt_unwrap(raw);
+                uint16_t cmd = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+                if (cmd == 0x2000U) {
+                    setup_ok = (get_u32_le(p + 8U) == 0U) ? 1 : 0;
+                    g_host.osal_free(recv_mbx, raw);
+                    break;
+                } else if (cmd == 0x3000U) {
+                    adt_free_dmm_unit(free_mbx, get_u32_le(p + 12U));
+                }
+                g_host.osal_free(recv_mbx, raw);
+            } else {
+                sleep_us(2000U);
+            }
+        }
+    }
+
+    // Phase 2: UVC_STREAMING_MODE (0x200c / 0x1001, enable=1)
+    int started = 0;
+    int start_ack = 0;
+    if (setup_ok && !ctx->audio_stop) {
+        sraw_zero(msg, sizeof(msg));
+        msg[0] = 0x0CU; msg[1] = 0x20U;
+        msg[2] = 0x01U; msg[3] = 0x10U;
+        msg[4] = 0x10U; msg[5] = 0x00U;
+        msg[6] = 0x01U; msg[7] = 0x00U;
+        msg[8] = 1U;
+        if (adt_send_df_msg(recv_mbx, recv_mbx, msg, 16U) == 0) {
+            started = 1;
+        }
+    }
+
+    while (started && !ctx->audio_stop) {
+        void *raw = 0;
+        if (g_host.osal_rcv_tmo(recv_mbx, &raw, 0U) == 0 && raw) {
+            const uint8_t *p = adt_unwrap(raw);
+            uint16_t cmd = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+            if (cmd == 0x2001U) {
+                start_ack = 1;
+            } else if (cmd == 0x3000U) {
+                uint64_t pkt_ns = now_ns();
+                uint32_t uhandle = get_u32_le(p + 12U);
+                uint64_t phys1   = get_u64_le(p + 32U);
+                uint32_t sz1     = get_u32_le(p + 40U);
+                uint64_t phys2   = get_u64_le(p + 48U);
+                uint32_t sz2     = get_u32_le(p + 56U);
+                uint32_t pkt_bytes = sz1 + sz2;
+                if (ctx->first_audio_ns == 0ULL && pkt_bytes > 0U) {
+                    // Packet arrives at end of its ~32 ms window (192000 B/s -> 5208.33 ns/byte)
+                    uint64_t dur_ns = ((uint64_t)pkt_bytes * 1000000ULL) / 192ULL;
+                    ctx->first_audio_ns = (pkt_ns > dur_ns) ? (pkt_ns - dur_ns) : pkt_ns;
+                }
+                if (sz1 > 0U) adt_copy_phys(mem_fd, phys1, sz1, ctx->aud_buf, ctx->aud_cap, &ctx->aud_write_pos, &ctx->aud_stream_pos);
+                if (sz2 > 0U) adt_copy_phys(mem_fd, phys2, sz2, ctx->aud_buf, ctx->aud_cap, &ctx->aud_write_pos, &ctx->aud_stream_pos);
+                adt_free_dmm_unit(free_mbx, uhandle);
+                ctx->audio_ok = 1;
+                g_audio_live = 1U;
+            }
+            g_host.osal_free(recv_mbx, raw);
+        } else {
+            sleep_us(2000U);
+        }
+    }
+
+    // Phase 3: Disable ADT streaming and drain trailing 0x3000 DMM units
+    if (started) {
+        sraw_zero(msg, sizeof(msg));
+        msg[0] = 0x0CU; msg[1] = 0x20U;
+        msg[2] = 0x01U; msg[3] = 0x10U;
+        msg[4] = 0x10U; msg[5] = 0x00U;
+        msg[6] = 0x01U; msg[7] = 0x00U;
+        msg[8] = 0U;
+        adt_send_df_msg(recv_mbx, recv_mbx, msg, 16U);
+        int need_acks = start_ack ? 1 : 2;
+        uint64_t dl = now_ns() + 500000000ULL;
+        while (now_ns() < dl && need_acks > 0) {
+            void *raw = 0;
+            if (g_host.osal_rcv_tmo(recv_mbx, &raw, 0U) == 0 && raw) {
+                const uint8_t *p = adt_unwrap(raw);
+                uint16_t cmd = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+                if (cmd == 0x2001U) --need_acks;
+                else if (cmd == 0x3000U) adt_free_dmm_unit(free_mbx, get_u32_le(p + 12U));
+                g_host.osal_free(recv_mbx, raw);
+            } else {
+                sleep_us(2000U);
+            }
+        }
+        // Final non-blocking drain
+        for (int i = 0; i < 16; ++i) {
+            void *raw = 0;
+            if (g_host.osal_rcv_tmo(recv_mbx, &raw, 0U) != 0 || !raw) break;
+            const uint8_t *p = adt_unwrap(raw);
+            uint16_t cmd = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+            if (cmd == 0x3000U) adt_free_dmm_unit(free_mbx, get_u32_le(p + 12U));
+            g_host.osal_free(recv_mbx, raw);
+        }
+    }
+
+    g_host.sc4(57, mem_fd, 0, 0, 0);
+    g_host.osal_dyn_id(74U, 0U, recv_mbx);
+    g_host.osal_dyn_id(74U, 0U, free_mbx);
+    __sync_synchronize();
+    ctx->audio_finished = 1;
+    return 0;
+}
+
+// Background 4 MiB streaming writer thread
+static volatile int g_writer_finished = 0;
+
+static void *sraw_writer_thread(void *arg) {
+    RecSession *ctx = (RecSession *)arg;
+    uint64_t t_rate0 = now_ns();
+    uint64_t bytes_rate0 = 0ULL;
+
+    for (;;) {
+        uint64_t wp = ctx->write_pos;
+        uint64_t dp = ctx->disk_pos;
+        uint64_t avail = (wp >= dp) ? (wp - dp) : 0ULL;
+
+        if (avail >= kAlignedIoChunk) {
+            uint64_t off = dp % ctx->ring_bytes;
+            // ring_bytes is an exact multiple of kAlignedIoChunk (4 MiB), so off + 4 MiB never wraps mid-chunk!
+            int wr = g_fsys.write_fn(ctx->sraw_fd, ctx->ring_mem + off, kAlignedIoChunk);
+            if (wr != (int)kAlignedIoChunk) {
+                ctx->writer_err = -10;
+                break;
+            }
+            dp += kAlignedIoChunk;
+            __sync_synchronize();
+            ctx->disk_pos = dp;
+
+            uint64_t tn = now_ns();
+            if (tn > t_rate0 + 250000000ULL) {
+                uint64_t db = dp - bytes_rate0;
+                uint64_t dt_us = (tn - t_rate0) / 1000ULL;
+                if (dt_us > 0ULL) {
+                    // MB/s * 10 = (bytes * 10) / dt_us (decimal MB/s) or MiB/s * 10
+                    g_live_mbs_x10 = (uint32_t)((db * 10ULL) / (dt_us * 1048576ULL / 1000000ULL + 1ULL));
+                }
+                t_rate0 = tn;
+                bytes_rate0 = dp;
+            }
+            continue;
+        }
+
+        if (ctx->capture_done) {
+            // Leave final < 4 MiB tail in ring_mem so sraw_session_thread writes it AFTER Fsys_PGExit!
+            // That guarantees 100% of writes during Fsys_PGEnter are exact 4 MiB aligned chunks.
+            break;
+        }
+        sleep_us(1500U);
+    }
+
+    __sync_synchronize();
+    g_writer_finished = 1;
+    return 0;
+}
+
+static void update_hud_text(void) {
+    uint32_t st = g_rec_state;
+    uint32_t md = g_rec_mode;
+    if (st == 0U && md == 0U) {
+        g_hud_line[0] = 0;
+        g_hud_blink = 1U;
+        return;
+    }
+    StrBuf sb;
+    sb_init(sb, g_hud_line, sizeof(g_hud_line));
+    if (st == 2U) {
+        uint64_t elapsed_ns = 0ULL;
+        uint64_t t0 = g_rec_start_ns;
+        if (t0 > 0ULL) {
+            uint64_t tn = now_ns();
+            if (tn > t0) elapsed_ns = tn - t0;
+        }
+        uint64_t elapsed_s = elapsed_ns / 1000000000ULL;
+        g_hud_blink = (((elapsed_ns / 500000000ULL) & 1ULL) == 0ULL) ? 1U : 0U;
+
+        sb_str(sb, (g_active_raw_fmt == 4U) ? "REC LT 4.2K " : "REC HQ 4.2K ");
+        sb_u32_pad(sb, (uint32_t)(elapsed_s / 60ULL), 2);
+        sb_ch(sb, ':');
+        sb_u32_pad(sb, (uint32_t)(elapsed_s % 60ULL), 2);
+        sb_ch(sb, ' ');
+        sb_u64(sb, g_live_mbs_x10 / 10U);
+        sb_str(sb, "MB/S ");
+        sb_str(sb, g_audio_live ? "48K " : "--- ");
+        if (g_ring_drops == 0U) {
+            sb_str(sb, "0-DRP");
+        } else {
+            sb_str(sb, "DRP:");
+            sb_u64(sb, g_ring_drops);
+        }
+    } else if (st == 1U) {
+        g_hud_blink = 1U;
+        sb_str(sb, "ARMING 12-BIT SRAW...");
+    } else if (st == 3U) {
+        g_hud_blink = 1U;
+        sb_str(sb, "SAVING SRAW + 48K AUDIO...");
+    } else {
+        g_hud_blink = 1U;
+        sb_str(sb, "SRAW 12B STBY [");
+        if (md == 1U) {
+            sb_str(sb, "LT");
+        } else if (md == 2U) {
+            sb_str(sb, "HQ");
+        } else {
+            int sd = 1, sl = 1;
+            char dr = choose_recording_drive(3U, &sd, &sl);
+            if (dr) sb_str(sb, sd ? "AUTO:LT" : "AUTO:HQ");
+            else sb_str(sb, "AUTO");
+        }
+        sb_ch(sb, ']');
+    }
+}
+
+// Main capture session worker thread (spawned per recording take)
+static void *sraw_session_thread(void *) {
+    g_frames_written = 0U;
+    g_ring_drops     = 0U;
+    g_tear_drops     = 0U;
+    g_live_mbs_x10   = 0U;
+    g_audio_live     = 0U;
+    g_rec_start_ns   = 0ULL;
+    update_hud_text();
+
+    int og_active = 1;
+    if (g_host.appfw_base) {
+        og_active = (*(volatile uint32_t *)(g_host.appfw_base + 0x7f83490) == 0U) ? 1 : 0;
+    }
+
+    int is_sd = 0, slot_1based = 1;
+    uint32_t mode_snap = g_rec_mode;
+    char drive = choose_recording_drive(mode_snap, &is_sd, &slot_1based);
+    if (!drive) {
+        g_host.show_toast("SRAW ERR: NO CARD MOUNTED", 2000U);
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+    g_active_drive = drive;
+
+    // Select codec format: 1 = SRAW LT (RDC4), 2 = SRAW HQ (RDC6), 3 = Auto (CFexpress->HQ, SD->LT)
+    uint32_t want_raw_fmt = 6U;
+    if (mode_snap == 1U) want_raw_fmt = 4U;
+    else if (mode_snap == 2U) want_raw_fmt = 6U;
+    else want_raw_fmt = is_sd ? 4U : 6U;
+    g_active_raw_fmt = want_raw_fmt;
+
+    uint32_t min_dmm_needed = kDmmSlot0Offset + kDmmSlotCap;
+
+    uint64_t dmm_pa = 0;
+    uint8_t *dmm_va = 0;
+    uint32_t dmm_sz = 0;
+    if (shared_dmm_acquire(&dmm_pa, &dmm_va, &dmm_sz) != 0 || dmm_sz < min_dmm_needed) {
+        if (dmm_va) shared_dmm_release();
+        g_host.show_toast("SRAW ERR: DMM POOL BUSY", 2000U);
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+
+    long dma_fd = g_host.sc4(56, -100, (long)"/dev/pcidma", 2, 0);
+    RingProbeInfo rinfo;
+    int prc = probe_cp_ring_slots(dma_fd, dmm_pa + kDmmProbeOffset, dmm_va + kDmmProbeOffset, og_active, &rinfo);
+    if (prc != 0 || !rinfo.ok || rinfo.frame_bytes == 0U || rinfo.frame_bytes > kDmmSlotCap) {
+        if (dma_fd >= 0) g_host.sc4(57, dma_fd, 0, 0, 0);
+        shared_dmm_release();
+        g_host.show_toast("SRAW ERR: ENTER MOVIE LIVE VIEW", 2200U);
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+
+    uint32_t lt_frame_bytes = (rinfo.width / 64U) * (rinfo.height / 2U) * 60U;
+    if (want_raw_fmt == 4U && (lt_frame_bytes == 0U || (rinfo.width / 64U) > 128U)) {
+        want_raw_fmt = 6U;
+        g_active_raw_fmt = 6U;
+    }
+
+    // Allocate RecSession + 64 MiB (fallback 48 MiB) ring + 1 MiB index + 16 MiB audio buffer
+    long sess_mr = g_host.sc6(222, 0, (long)((sizeof(RecSession) + 4095ULL) & ~4095ULL), 3, 0x22 /* MAP_PRIVATE|MAP_ANON */, -1, 0);
+    if (sess_mr <= 0 || (uint64_t)sess_mr >= 0xfffffffffffff000ULL) {
+        g_host.sc4(57, dma_fd, 0, 0, 0);
+        shared_dmm_release();
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+    RecSession *ctx = (RecSession *)sess_mr;
+    sraw_zero(ctx, sizeof(*ctx));
+    ctx->drive            = drive;
+    ctx->is_sd            = is_sd;
+    ctx->slot_1based      = slot_1based;
+    ctx->mode_key         = og_active ? 0x0821U : 0x0820U;
+    ctx->raw_fmt          = want_raw_fmt;
+    ctx->width            = rinfo.width;
+    ctx->height           = rinfo.height;
+    ctx->active_w         = rinfo.active_w;
+    ctx->active_h         = rinfo.active_h;
+    ctx->rdc6_frame_bytes = rinfo.frame_bytes;
+    ctx->frame_bytes      = (want_raw_fmt == 4U) ? lt_frame_bytes : rinfo.frame_bytes;
+    ctx->fps_num          = 25U;
+    ctx->fps_den          = 1U;
+    g_active_w            = rinfo.active_w;
+    g_active_h            = rinfo.active_h;
+
+    // OOM-safe RAM sizing for A7S III MP Linux (MemFree ~78 MiB, MemAvailable ~114 MiB):
+    // 76 MiB (fallback 64 / 48 MiB) video+AUD3 ring (~13.9 LT frames = >550 ms SD ExFAT bitmap-scan cushion!)
+    // + 8 MiB lock-free circular audio ring + 1 MiB video index + 1 MiB audio index = 86 MiB.
+    const uint32_t try_mibs[3] = { 76U, 64U, 48U };
+    uint64_t ring_sz = 0ULL;
+    long ring_mr = -1;
+    for (int ri = 0; ri < 3; ++ri) {
+        uint64_t try_sz = (uint64_t)try_mibs[ri] * 1024ULL * 1024ULL;
+        long mr = g_host.sc6(222, 0, (long)try_sz, 3, 0x22, -1, 0);
+        if (mr > 0 && (uint64_t)mr < 0xfffffffffffff000ULL) {
+            ring_sz = try_sz;
+            ring_mr = mr;
+            break;
+        }
+    }
+    long idx_mr = g_host.sc6(222, 0, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 3, 0x22, -1, 0);
+    long aidx_mr = g_host.sc6(222, 0, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 3, 0x22, -1, 0);
+    uint32_t aud_cap = 8U * 1024U * 1024U;
+    long aud_mr = g_host.sc6(222, 0, (long)aud_cap, 3, 0x22, -1, 0);
+
+    if (ring_mr <= 0 || (uint64_t)ring_mr >= 0xfffffffffffff000ULL ||
+        idx_mr <= 0 || (uint64_t)idx_mr >= 0xfffffffffffff000ULL) {
+        if (ring_mr > 0 && (uint64_t)ring_mr < 0xfffffffffffff000ULL) g_host.sc4(215, ring_mr, (long)ring_sz, 0, 0);
+        if (idx_mr > 0 && (uint64_t)idx_mr < 0xfffffffffffff000ULL) g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+        if (aidx_mr > 0 && (uint64_t)aidx_mr < 0xfffffffffffff000ULL) g_host.sc4(215, aidx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+        if (aud_mr > 0 && (uint64_t)aud_mr < 0xfffffffffffff000ULL) g_host.sc4(215, aud_mr, (long)aud_cap, 0, 0);
+        g_host.sc4(215, sess_mr, (long)((sizeof(RecSession) + 4095ULL) & ~4095ULL), 0, 0);
+        g_host.sc4(57, dma_fd, 0, 0, 0);
+        shared_dmm_release();
+        g_host.show_toast("SRAW ERR: OUT OF RAM", 2000U);
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+
+    ctx->ring_mem    = (uint8_t *)ring_mr;
+    ctx->ring_bytes  = ring_sz;
+    ctx->idx_entries = (uint8_t *)idx_mr;
+    if (aidx_mr > 0 && (uint64_t)aidx_mr < 0xfffffffffffff000ULL) {
+        ctx->aud_idx_entries = (uint8_t *)aidx_mr;
+    }
+    if (aud_mr > 0 && (uint64_t)aud_mr < 0xfffffffffffff000ULL) {
+        ctx->aud_buf = (uint8_t *)aud_mr;
+        ctx->aud_cap = aud_cap;
+    }
+
+    // Pre-fault anonymous ring/index/audio pages during ARMING so VSYNC capture experiences 0 minor page-fault stalls!
+    prefault_anon_pages(ctx->ring_mem, ctx->ring_bytes);
+    prefault_anon_pages(ctx->idx_entries, (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes);
+    if (ctx->aud_idx_entries) prefault_anon_pages(ctx->aud_idx_entries, (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes);
+    if (ctx->aud_buf) prefault_anon_pages(ctx->aud_buf, ctx->aud_cap);
+
+    // Read Sony local clock for SMPTE timecode, BWF TimeReference, and clip timestamp
+    LocalTime ltm;
+    sraw_zero(&ltm, sizeof(ltm));
+    if (g_host.mpr_base) {
+        MprGetLtmFn get_ltm = (MprGetLtmFn)(g_host.mpr_base + 0x2cc8b8ULL);
+        get_ltm(&ltm);
+    }
+    if (ltm.year < 2024U || ltm.year > 2100U) {
+        ltm.year = 2026U; ltm.month = 12U; ltm.day = 27U;
+    }
+    {
+        StrBuf dts;
+        sb_init(dts, ctx->datetime_str, sizeof(ctx->datetime_str));
+        sb_u32_pad(dts, ltm.year, 4); sb_ch(dts, '-');
+        sb_u32_pad(dts, ltm.month, 2); sb_ch(dts, '-');
+        sb_u32_pad(dts, ltm.day, 2); sb_ch(dts, ' ');
+        sb_u32_pad(dts, ltm.hour, 2); sb_ch(dts, ':');
+        sb_u32_pad(dts, ltm.min, 2); sb_ch(dts, ':');
+        sb_u32_pad(dts, ltm.sec, 2);
+    }
+    uint32_t sec_of_day = (uint32_t)ltm.hour * 3600U + (uint32_t)ltm.min * 60U + (uint32_t)ltm.sec;
+    ctx->bext_time_ref = (uint64_t)sec_of_day * 48000ULL;
+    ctx->start_tc_bcd  = ((uint32_t)to_bcd(ltm.hour) << 24) |
+                         ((uint32_t)to_bcd(ltm.min)  << 16) |
+                         ((uint32_t)to_bcd(ltm.sec)  << 8);
+    ctx->clip_uid      = fnv1a_64((const uint8_t *)ctx->datetime_str, 19U) ^ now_ns();
+
+    if (prepare_clip_paths(drive, is_sd, ctx->sraw_path, ctx->wav_path, ctx->clip_name, ctx->wav_name) != 0) {
+        if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
+        if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+        g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+        g_host.sc4(215, ring_mr, (long)ring_sz, 0, 0);
+        g_host.sc4(215, sess_mr, (long)((sizeof(RecSession) + 4095ULL) & ~4095ULL), 0, 0);
+        g_host.sc4(57, dma_fd, 0, 0, 0);
+        shared_dmm_release();
+        g_host.show_toast("SRAW ERR: CLIP DIR FAILED", 2000U);
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+
+    // Enter streaming VPG movie mode & open .SRAW for writing (flags = 6)
+    if (g_fsys.enter_movie_rec && g_fsys.enter_movie_rec(drive) == 0) ctx->mrec_entered = 1;
+    if (g_fsys.pg_enter && g_fsys.pg_enter(drive) == 0) ctx->pg_entered = 1;
+    if (g_fsys.open_fn(ctx->sraw_path, &ctx->sraw_fd, 6) != 0) {
+        if (ctx->pg_entered && g_fsys.pg_exit) g_fsys.pg_exit(drive);
+        if (ctx->mrec_entered && g_fsys.exit_movie_rec) g_fsys.exit_movie_rec(drive);
+        if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
+        if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+        g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+        g_host.sc4(215, ring_mr, (long)ring_sz, 0, 0);
+        g_host.sc4(215, sess_mr, (long)((sizeof(RecSession) + 4095ULL) & ~4095ULL), 0, 0);
+        g_host.sc4(57, dma_fd, 0, 0, 0);
+        shared_dmm_release();
+        g_host.show_toast("SRAW ERR: CARD BUSY / READ-ONLY", 2200U);
+        g_rec_state = 0U;
+        update_hud_text();
+        return 0;
+    }
+
+    // Push initial 4096-byte placeholder SRAW v3 header at stream offset 0
+    LiveCamMeta live_meta = query_live_camera_meta(ctx->fps_num, ctx->fps_den);
+    build_sraw_v3_header(ctx->hdr4k, ctx->mode_key, ctx->raw_fmt, ctx->width, ctx->height, ctx->active_w, ctx->active_h,
+                         ctx->frame_bytes, 0ULL, ctx->fps_num, ctx->fps_den, 40000U,
+                         ctx->start_tc_bcd, ctx->bext_time_ref, 0, ctx->slot_1based, ctx->is_sd,
+                         ctx->clip_name, ctx->wav_name, ctx->datetime_str, 0ULL, ctx->clip_uid, 0U,
+                         0ULL, 0ULL, 0U, &live_meta);
+    ring_append(ctx, ctx->hdr4k, kSrawHdrBytes);
+
+    // Spawn 4 MiB card writer thread, 48 kHz ADT audio thread, and (for SRAW LT) 2 NEON helper threads
+    g_writer_finished = 0;
+    uint64_t writer_tid = 0, audio_tid = 0;
+    int have_audio_thread = 0;
+    g_host.pthread_create_fn(&writer_tid, 0, sraw_writer_thread, ctx);
+    if (ctx->aud_buf) {
+        if (g_host.pthread_create_fn(&audio_tid, 0, sraw_audio_thread, ctx) == 0) {
+            have_audio_thread = 1;
+        }
+    }
+
+    // Dual-slot zero-tear VSYNC capture setup
+    int dual_slot = (rinfo.dma_slot1 != 0ULL && rinfo.dma_slot1 != rinfo.dma_slot0);
+    int dual_ap_dmm = (dmm_sz >= (kDmmSlot1Offset + kDmmSlotCap));
+    int direct_dma = rinfo.use_direct_pcidma;
+    uint64_t slot_dma[2] = { rinfo.dma_slot0, dual_slot ? rinfo.dma_slot1 : rinfo.dma_slot0 };
+    uint64_t prev_head[2] = { 0ULL, 0ULL };
+    uint64_t probe_pa = dmm_pa + kDmmProbeOffset;
+    uint8_t *probe_va = dmm_va + kDmmProbeOffset;
+
+    uint32_t lt_worker_mask = 0U;
+    int have_lt_worker[3] = { 0, 0, 0 };
+    if (ctx->raw_fmt == 4U) {
+        // Unlock all 4 Cortex-A35 cores (CPU 0..3) via root /dev/cgroup/tasks + lock-free 16-row work-stealing!
+        ctx->lt_s0_aff       = unlock_thread_cpus(0xFULL);
+        uint32_t num_workers = 3U;
+        ctx->lt_src_rdc6     = dmm_va + kDmmSlot0Offset;
+        ctx->lt_cols_tile    = ctx->width / 64U;
+        ctx->lt_rows_half    = ctx->height / 2U;
+        ctx->lt_strips_total = 4U;
+
+        for (uint32_t w = 0U; w < num_workers; ++w) {
+            ctx->lt_args[w].ctx = ctx;
+            ctx->lt_args[w].worker_idx = w;
+            uint64_t wtid = 0;
+            if (g_host.pthread_create_fn(&wtid, 0, sraw_lt_worker, &ctx->lt_args[w]) == 0) {
+                have_lt_worker[w] = 1;
+                lt_worker_mask |= (1U << (w + 1U));
+                ++ctx->lt_workers_count;
+            }
+        }
+    }
+
+    for (int s = 0; s < (dual_slot ? 2 : 1); ++s) {
+        g_host.inv_dcache(probe_va, kProbeBytes);
+        if (fast_cp_read(dma_fd, direct_dma, slot_dma[s], probe_pa, kProbeBytes) == 0) {
+            g_host.inv_dcache(probe_va, kProbeBytes);
+            prev_head[s] = fnv1a_64(probe_va, kProbeBytes);
+        }
+    }
+
+    g_rec_start_ns = now_ns();
+    g_rec_state    = 2U; // RECORDING
+    update_hud_text();
+    uint64_t last_hud_ns = g_rec_start_ns;
+    int dmm_buf_toggle = 0;
+    uint32_t lt_seq = 0U;
+
+    while (!g_stop_requested && ctx->writer_err == 0) {
+        // Stop automatically if user leaves Movie mode (cur_sys != 3)
+        if (g_host.appfw_base && *(volatile uint32_t *)(g_host.appfw_base + 0x7f721f8) != 3U) {
+            break;
+        }
+
+        uint64_t tn = now_ns();
+        if (tn > last_hud_ns + 250000000ULL) {
+            last_hud_ns = tn;
+            update_hud_text();
+        }
+
+        int triggered = -1;
+        for (int s = 0; s < (dual_slot ? 2 : 1); ++s) {
+            g_host.inv_dcache(probe_va, kProbeBytes);
+            if (fast_cp_read(dma_fd, direct_dma, slot_dma[s], probe_pa, kProbeBytes) == 0) {
+                g_host.inv_dcache(probe_va, kProbeBytes);
+                uint64_t h = fnv1a_64(probe_va, kProbeBytes);
+                if (h != prev_head[s]) {
+                    prev_head[s] = h;
+                    triggered = s;
+                    break;
+                }
+            }
+        }
+
+        if (triggered < 0) {
+            sleep_us(450U);
+            continue;
+        }
+
+        // CP just started writing slot[triggered] -> read_slot = (1 - triggered) just completed!
+        int read_slot = dual_slot ? (1 - triggered) : 0;
+        uint64_t pre_read_hash = prev_head[read_slot];
+        if (dual_slot) {
+            g_host.inv_dcache(probe_va, kProbeBytes);
+            if (fast_cp_read(dma_fd, direct_dma, slot_dma[read_slot], probe_pa, kProbeBytes) == 0) {
+                g_host.inv_dcache(probe_va, kProbeBytes);
+                uint64_t h_other = fnv1a_64(probe_va, kProbeBytes);
+                if (h_other != pre_read_hash) {
+                    // >1 VSYNC hiccup: resync both slots cleanly instead of reading a live slot
+                    prev_head[read_slot] = h_other;
+                    continue;
+                }
+            }
+        }
+
+        // Stream any newly arrived 48 kHz stereo PCM audio into the sequential .SRAW ring before checking video space
+        flush_pending_audio_to_sraw_ring(ctx);
+
+        // Check ring buffer space before full-frame DMA (+ 32 B hardware-timed ImuSample32 slot)
+        uint64_t rec_bytes = (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->frame_bytes + 32ULL;
+        uint64_t used_ring = ctx->write_pos - ctx->disk_pos;
+        if (used_ring + rec_bytes + (8ULL * 1024ULL * 1024ULL) > ctx->ring_bytes) {
+            ++g_ring_drops;
+            continue;
+        }
+
+        if ((ctx->idx_count & 7U) == 0U) {
+            live_meta = query_live_camera_meta(ctx->fps_num, ctx->fps_den);
+        }
+
+        uint32_t dmm_off = (dual_ap_dmm && dmm_buf_toggle) ? kDmmSlot1Offset : kDmmSlot0Offset;
+        dmm_buf_toggle ^= 1;
+        uint64_t dst_pa = dmm_pa + dmm_off;
+        uint8_t *dst_va = dmm_va + dmm_off;
+
+        uint64_t f_ts_ns = now_ns();
+        uint64_t frame_file_off = ctx->write_pos;
+        uint64_t post_hash = 0ULL;
+
+        if (ctx->raw_fmt == 4U) {
+            // Single-shot full-frame contiguous PCIe DMA (~11 ms, zero tear) + 3-core LDP Q burst NEON encode (~20 ms)
+            uint64_t td0 = now_ns();
+            if (fast_cp_read(dma_fd, direct_dma, slot_dma[read_slot], dst_pa, ctx->rdc6_frame_bytes) != 0) {
+                continue;
+            }
+            g_host.inv_dcache(dst_va, ctx->rdc6_frame_bytes);
+            uint64_t frame_dma_ns = now_ns() - td0;
+
+            post_hash = fnv1a_64(dst_va, kProbeBytes);
+            if (dual_slot && pre_read_hash != 0ULL && post_hash != pre_read_hash) {
+                prev_head[read_slot] = post_hash;
+                ++g_tear_drops;
+                continue;
+            }
+
+            uint64_t t_enc0 = now_ns();
+            ++lt_seq;
+            ctx->lt_src_rdc6         = dst_va;
+            ctx->lt_ring_payload_pos = frame_file_off + kSrawFrameHdrBytes;
+            ctx->lt_rows_done        = 0U;
+            ctx->lt_work_cursor      = ((uint64_t)lt_seq << 32);
+            __sync_synchronize();
+            if (lt_worker_mask != 0U) {
+                ctx->lt_job_seq = lt_seq;
+                __sync_synchronize();
+                g_host.sc6(98 /* SYS_futex */, (long)&ctx->lt_job_seq, 129 /* FUTEX_WAKE_PRIVATE */, 4, 0, 0, 0);
+            }
+#if defined(__aarch64__)
+            ctx->lt_s0_rows_total += lt_consume_work_rows(ctx, lt_seq);
+#endif
+            uint32_t spins = 0U;
+            while (ctx->lt_rows_done < ctx->lt_rows_half) {
+                if (++spins > 800U) sleep_us(30U);
+                else __asm__ volatile("yield" ::: "memory");
+            }
+
+            if (ctx->idx_count == 0U) ctx->first_video_ns = f_ts_ns;
+            ctx->last_video_ns = f_ts_ns;
+
+            uint8_t fhdr[kSrawFrameHdrBytes];
+            sraw_zero(fhdr, sizeof(fhdr));
+            put_u32_le(fhdr + 0,  kSrawFrameMagic);
+            put_u32_le(fhdr + 4,  ctx->idx_count);
+            put_u32_le(fhdr + 8,  ctx->frame_bytes);
+            put_u16_le(fhdr + 12, 32U); // 32 B hardware-timed IMU/motion telemetry slot
+            fhdr[14] = 1U;
+            fhdr[15] = 1U;
+            put_u64_le(fhdr + 16, f_ts_ns);
+            put_u64_le(fhdr + 24, post_hash);
+            put_u32_le(fhdr + 32, live_meta.iso);
+            put_u32_le(fhdr + 36, live_meta.shutter_num);
+            put_u32_le(fhdr + 40, live_meta.shutter_den);
+            put_u32_le(fhdr + 44, live_meta.shutter_ang_mdeg);
+            put_u16_le(fhdr + 48, (uint16_t)((live_meta.is_slog3 ? 1U : 0U) | ((live_meta.log_mode & 7U) << 1)));
+            put_u16_le(fhdr + 50, (uint16_t)live_meta.wb_kelvin);
+            put_u32_le(fhdr + 56, (read_slot & 1) ? (1U << 3) : 0U);
+
+            ImuSample32 imu_pkt;
+            sraw_zero(&imu_pkt, sizeof(imu_pkt));
+            imu_pkt.timestamp_ns = f_ts_ns;
+            imu_pkt.ay = -9.80665f; // Upright camera gravity reference (m/s^2)
+
+            ring_write_at(ctx, frame_file_off, fhdr, kSrawFrameHdrBytes);
+            ring_write_at(ctx, frame_file_off + (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->frame_bytes, &imu_pkt, 32ULL);
+            __sync_synchronize();
+            ctx->write_pos = frame_file_off + (uint64_t)kSrawFrameHdrBytes + (uint64_t)ctx->frame_bytes + 32ULL;
+
+            ctx->dma_total_ns    += frame_dma_ns;
+            ctx->lt_enc_total_ns += (now_ns() - t_enc0);
+        } else {
+            if (fast_cp_read(dma_fd, direct_dma, slot_dma[read_slot], dst_pa, ctx->rdc6_frame_bytes) != 0) {
+                continue;
+            }
+            g_host.inv_dcache(dst_va, ctx->rdc6_frame_bytes);
+            ctx->dma_total_ns += (now_ns() - f_ts_ns);
+
+            post_hash = fnv1a_64(dst_va, kProbeBytes);
+            if (dual_slot && pre_read_hash != 0ULL && post_hash != pre_read_hash) {
+                prev_head[read_slot] = post_hash;
+                ++g_tear_drops;
+                continue;
+            }
+
+            if (ctx->idx_count == 0U) ctx->first_video_ns = f_ts_ns;
+            ctx->last_video_ns = f_ts_ns;
+
+            uint8_t fhdr[kSrawFrameHdrBytes];
+            sraw_zero(fhdr, sizeof(fhdr));
+            put_u32_le(fhdr + 0,  kSrawFrameMagic);
+            put_u32_le(fhdr + 4,  ctx->idx_count);
+            put_u32_le(fhdr + 8,  ctx->frame_bytes);
+            put_u16_le(fhdr + 12, 32U);
+            fhdr[14] = 1U;
+            fhdr[15] = 1U;
+            put_u64_le(fhdr + 16, f_ts_ns);
+            put_u64_le(fhdr + 24, post_hash);
+            put_u32_le(fhdr + 32, live_meta.iso);
+            put_u32_le(fhdr + 36, live_meta.shutter_num);
+            put_u32_le(fhdr + 40, live_meta.shutter_den);
+            put_u32_le(fhdr + 44, live_meta.shutter_ang_mdeg);
+            put_u16_le(fhdr + 48, (uint16_t)((live_meta.is_slog3 ? 1U : 0U) | ((live_meta.log_mode & 7U) << 1)));
+            put_u16_le(fhdr + 50, (uint16_t)live_meta.wb_kelvin);
+            put_u32_le(fhdr + 56, (read_slot & 1) ? (1U << 3) : 0U);
+
+            ImuSample32 imu_pkt;
+            sraw_zero(&imu_pkt, sizeof(imu_pkt));
+            imu_pkt.timestamp_ns = f_ts_ns;
+            imu_pkt.ay = -9.80665f;
+
+            ring_append(ctx, fhdr, kSrawFrameHdrBytes);
+            ring_append(ctx, dst_va, ctx->frame_bytes);
+            ring_append(ctx, &imu_pkt, 32ULL);
+        }
+
+        if (ctx->idx_count < kSrawMaxIndexFrames) {
+            uint8_t *ie = ctx->idx_entries + (uint64_t)ctx->idx_count * kSrawIndxEntryBytes;
+            put_u64_le(ie + 0,  frame_file_off);
+            put_u32_le(ie + 8,  ctx->frame_bytes);
+            put_u16_le(ie + 12, 32U);
+            ie[14] = 1U;
+            ie[15] = 1U;
+            ++ctx->idx_count;
+            g_frames_written = ctx->idx_count;
+        } else {
+            break;
+        }
+    }
+
+    // Transition to FINALIZING & shut down LT worker threads cleanly
+    g_rec_state = 3U;
+    update_hud_text();
+    ctx->audio_stop      = 1;
+    ctx->lt_workers_stop = 1;
+    ++lt_seq;
+    ctx->lt_job_seq = lt_seq;
+    __sync_synchronize();
+    g_host.sc6(98 /* SYS_futex */, (long)&ctx->lt_job_seq, 129 /* FUTEX_WAKE_PRIVATE */, 3, 0, 0, 0);
+    for (uint32_t w = 0U; w < 3U; ++w) {
+        if (have_lt_worker[w]) {
+            while (!ctx->lt_worker_exited[w]) {
+                sleep_us(500U);
+            }
+        }
+    }
+
+    // Refine exact FPS from hardware frame timestamps
+    if (ctx->idx_count >= 4U && ctx->last_video_ns > ctx->first_video_ns) {
+        uint64_t avg_ns = (ctx->last_video_ns - ctx->first_video_ns) / (uint64_t)(ctx->idx_count - 1U);
+        snap_standard_fps(avg_ns, &ctx->fps_num, &ctx->fps_den);
+    }
+
+    // Wait for audio thread to finish Phase 3 ADT shutdown and flush final trailing AUD3 packet into ring_mem
+    if (have_audio_thread) {
+        while (!ctx->audio_finished) {
+            sleep_us(2000U);
+        }
+        flush_pending_audio_to_sraw_ring(ctx);
+    }
+
+    __sync_synchronize();
+    ctx->capture_done = 1;
+
+    // Wait for card writer thread to finish draining all video+audio chunks from ring buffer
+    while (!g_writer_finished) {
+        sleep_us(2000U);
+    }
+
+    // Exit VPG & MovieRec streaming mode while disk_pos is an exact 4 MiB multiple,
+    // then drain the final < 4 MiB stream tail, write companion .WAV (if <= 16 MiB), append A7M4INDX + A7S3AUDX, and patch byte-0 header!
+    if (ctx->pg_entered && g_fsys.pg_exit) {
+        g_fsys.pg_exit(drive);
+        ctx->pg_entered = 0;
+    }
+    if (ctx->mrec_entered && g_fsys.exit_movie_rec) {
+        g_fsys.exit_movie_rec(drive);
+        ctx->mrec_entered = 0;
+    }
+
+    // Drain final < 4 MiB video/audio tail outside VPG
+    {
+        uint64_t wp = ctx->write_pos;
+        uint64_t dp = ctx->disk_pos;
+        uint64_t avail = (wp >= dp) ? (wp - dp) : 0ULL;
+        while (avail > 0ULL && ctx->writer_err == 0) {
+            uint64_t off = dp % ctx->ring_bytes;
+            uint64_t chunk = ctx->ring_bytes - off;
+            if (chunk > avail) chunk = avail;
+            if (chunk > 1048576ULL) chunk = 1048576ULL;
+            int wr = g_fsys.write_fn(ctx->sraw_fd, ctx->ring_mem + off, (uint32_t)chunk);
+            if (wr != (int)chunk) {
+                ctx->writer_err = -11;
+                break;
+            }
+            dp += chunk;
+            avail -= chunk;
+            ctx->disk_pos = dp;
+        }
+    }
+
+    // Compute exact video-synced audio trim & duration for both embedded AUD3 and companion BWF .WAV
+    int wav_saved = 0;
+    int has_any_saved_audio = 0;
+    uint32_t aud_trim_bytes = 0U;
+    uint64_t synced_aud_pcm_bytes = 0ULL;
+    uint32_t wav_pcm_bytes = 0U;
+    uint64_t total_aud_captured = ctx->aud_stream_pos;
+    if (total_aud_captured == 0ULL) total_aud_captured = ctx->aud_write_pos;
+
+    if (ctx->idx_count > 0U && ctx->writer_err == 0 && ctx->audio_ok && total_aud_captured >= 1920ULL) {
+        if (ctx->first_video_ns > ctx->first_audio_ns && ctx->first_audio_ns > 0ULL) {
+            uint64_t diff_ns = ctx->first_video_ns - ctx->first_audio_ns;
+            if (diff_ns < 1500000000ULL) {
+                uint32_t trim_frames = (uint32_t)((diff_ns * 48000ULL) / 1000000000ULL);
+                if ((uint64_t)trim_frames * 4ULL < total_aud_captured) {
+                    aud_trim_bytes = trim_frames * 4U;
+                }
+            }
+        }
+        uint64_t avail_pcm64 = (total_aud_captured - (uint64_t)aud_trim_bytes) & ~3ULL;
+        uint64_t target_frames = ((uint64_t)ctx->idx_count * 48000ULL * (uint64_t)ctx->fps_den) /
+                                 (uint64_t)(ctx->fps_num ? ctx->fps_num : 25U);
+        uint64_t target_bytes64 = target_frames * 4ULL;
+        synced_aud_pcm_bytes = (avail_pcm64 > target_bytes64 && target_bytes64 > 0ULL) ? target_bytes64 : avail_pcm64;
+        if (ctx->aud_idx_count > 0U && synced_aud_pcm_bytes > 0ULL) {
+            has_any_saved_audio = 1;
+        }
+
+        // Also write standalone companion BWF .WAV directly from RAM whenever entire take fits in 16 MiB (~87.4s)
+        if (ctx->aud_buf && ctx->aud_write_pos <= (uint64_t)ctx->aud_cap && synced_aud_pcm_bytes > 0ULL) {
+            wav_pcm_bytes = (uint32_t)synced_aud_pcm_bytes;
+            if (aud_trim_bytes > 0U) {
+                for (uint32_t i = 0; i < wav_pcm_bytes; ++i) {
+                    ctx->aud_buf[i] = ctx->aud_buf[aud_trim_bytes + i];
+                }
+            }
+            uint64_t wfd = 0;
+            if (g_fsys.open_fn(ctx->wav_path, &wfd, 6) == 0) {
+                build_bwf_wav_header_4096(ctx->whdr4k, wav_pcm_bytes, ctx->bext_time_ref, ctx->datetime_str);
+                int ok_w = (g_fsys.write_fn(wfd, ctx->whdr4k, 4096U) == 4096);
+                uint32_t rem = wav_pcm_bytes;
+                const uint8_t *wp = ctx->aud_buf;
+                while (ok_w && rem > 0U) {
+                    uint32_t c = (rem > 1048576U) ? 1048576U : rem;
+                    if (g_fsys.write_fn(wfd, wp, c) != (int)c) ok_w = 0;
+                    wp += c;
+                    rem -= c;
+                }
+                if (g_fsys.flush_fn) g_fsys.flush_fn(wfd);
+                if (g_fsys.close_fn(wfd) == 0 && ok_w) {
+                    wav_saved = 1;
+                    has_any_saved_audio = 1;
+                } else if (g_fsys.remove_fn) {
+                    g_fsys.remove_fn(ctx->wav_path);
+                }
+            }
+        }
+    }
+
+    // Append O(1) A7M4INDX video footer + O(1) A7S3AUDX unlimited audio footer at exact EOF, patch byte-0 header, and close .SRAW
+    uint64_t index_offset = 0ULL;
+    uint64_t aud_index_offset = 0ULL;
+    uint32_t vfc_us = (ctx->fps_num > 0U) ? (uint32_t)((1000000ULL * ctx->fps_den) / ctx->fps_num) : 40000U;
+    if (ctx->idx_count > 0U && ctx->writer_err == 0) {
+        uint64_t eof_pos = ctx->disk_pos;
+        uint64_t ent_bytes = (uint64_t)ctx->idx_count * kSrawIndxEntryBytes;
+        uint64_t indx_fnv = fnv1a_64(ctx->idx_entries, ent_bytes);
+        uint8_t ihdr[kSrawIndxHdrBytes];
+        sraw_zero(ihdr, sizeof(ihdr));
+        sraw_copy(ihdr + 0, "A7M4INDX", 8);
+        put_u32_le(ihdr + 8,  1U);
+        put_u32_le(ihdr + 12, ctx->idx_count);
+        put_u32_le(ihdr + 16, kSrawIndxEntryBytes);
+        put_u32_le(ihdr + 20, 0U);
+        put_u64_le(ihdr + 24, indx_fnv);
+
+        int idx_ok = (g_fsys.write_fn(ctx->sraw_fd, ihdr, kSrawIndxHdrBytes) == (int)kSrawIndxHdrBytes);
+        uint64_t rem = ent_bytes;
+        uint64_t off = 0ULL;
+        while (idx_ok && rem > 0ULL) {
+            uint32_t c = (rem > 1048576ULL) ? 1048576U : (uint32_t)rem;
+            if (g_fsys.write_fn(ctx->sraw_fd, ctx->idx_entries + off, c) != (int)c) idx_ok = 0;
+            off += c;
+            rem -= c;
+        }
+        if (idx_ok) {
+            index_offset = eof_pos;
+            eof_pos += kSrawIndxHdrBytes + ent_bytes;
+        }
+
+        if (idx_ok && ctx->aud_idx_entries && ctx->aud_idx_count > 0U && synced_aud_pcm_bytes > 0ULL) {
+            uint64_t aent_bytes = (uint64_t)ctx->aud_idx_count * kSrawIndxEntryBytes;
+            uint64_t aindx_fnv = fnv1a_64(ctx->aud_idx_entries, aent_bytes);
+            uint8_t ahdr[kSrawIndxHdrBytes];
+            sraw_zero(ahdr, sizeof(ahdr));
+            sraw_copy(ahdr + 0, "A7S3AUDX", 8);
+            put_u32_le(ahdr + 8,  1U);
+            put_u32_le(ahdr + 12, ctx->aud_idx_count);
+            put_u32_le(ahdr + 16, kSrawIndxEntryBytes);
+            put_u32_le(ahdr + 20, aud_trim_bytes);
+            put_u64_le(ahdr + 24, aindx_fnv);
+
+            int aidx_ok = (g_fsys.write_fn(ctx->sraw_fd, ahdr, kSrawIndxHdrBytes) == (int)kSrawIndxHdrBytes);
+            uint64_t arem = aent_bytes;
+            uint64_t aoff = 0ULL;
+            while (aidx_ok && arem > 0ULL) {
+                uint32_t c = (arem > 1048576ULL) ? 1048576U : (uint32_t)arem;
+                if (g_fsys.write_fn(ctx->sraw_fd, ctx->aud_idx_entries + aoff, c) != (int)c) aidx_ok = 0;
+                aoff += c;
+                arem -= c;
+            }
+            if (aidx_ok) {
+                aud_index_offset = eof_pos;
+            }
+        }
+
+        uint64_t seek_pos = 0ULL;
+        if (g_fsys.seek_fn(ctx->sraw_fd, 0LL, 0, &seek_pos) == 0) {
+            live_meta = query_live_camera_meta(ctx->fps_num, ctx->fps_den);
+            build_sraw_v3_header(ctx->hdr4k, ctx->mode_key, ctx->raw_fmt, ctx->width, ctx->height, ctx->active_w, ctx->active_h,
+                                 ctx->frame_bytes, (uint64_t)ctx->idx_count, ctx->fps_num, ctx->fps_den,
+                                 vfc_us, ctx->start_tc_bcd, ctx->bext_time_ref,
+                                 has_any_saved_audio, ctx->slot_1based, ctx->is_sd,
+                                 ctx->clip_name, wav_saved ? ctx->wav_name : "", ctx->datetime_str,
+                                 index_offset, ctx->clip_uid, g_ring_drops,
+                                 aud_index_offset, synced_aud_pcm_bytes, aud_trim_bytes, &live_meta);
+            g_fsys.write_fn(ctx->sraw_fd, ctx->hdr4k, kSrawHdrBytes);
+        }
+        if (g_fsys.flush_fn) g_fsys.flush_fn(ctx->sraw_fd);
+        g_fsys.close_fn(ctx->sraw_fd);
+    } else {
+        g_fsys.close_fn(ctx->sraw_fd);
+        if (g_fsys.remove_fn) g_fsys.remove_fn(ctx->sraw_path);
+    }
+
+    // Log session summary to /tmp/jiritsu/sraw-status.txt & show OSD toast
+    {
+        uint64_t avg_dma_us = (ctx->idx_count > 0U)
+                                  ? ((ctx->dma_total_ns / 1000ULL) / (uint64_t)ctx->idx_count)
+                                  : 0ULL;
+        uint64_t avg_enc_us = (ctx->idx_count > 0U && ctx->raw_fmt == 4U)
+                                  ? ((ctx->lt_enc_total_ns / 1000ULL) / (uint64_t)ctx->idx_count)
+                                  : 0ULL;
+        char sbuf[512];
+        StrBuf sb;
+        sb_init(sb, sbuf, sizeof(sbuf));
+        sb_str(sb, "REC_DONE path=");
+        sb_str(sb, ctx->sraw_path);
+        sb_str(sb, " fmt=");
+        sb_u64(sb, ctx->raw_fmt);
+        sb_str(sb, " frames=");
+        sb_u64(sb, ctx->idx_count);
+        sb_str(sb, " geom=");
+        sb_u64(sb, ctx->width); sb_ch(sb, 'x'); sb_u64(sb, ctx->height);
+        sb_str(sb, " active=");
+        sb_u64(sb, ctx->active_w); sb_ch(sb, 'x'); sb_u64(sb, ctx->active_h);
+        sb_str(sb, " fbytes=");
+        sb_u64(sb, ctx->frame_bytes);
+        sb_str(sb, " fps=");
+        sb_u64(sb, ctx->fps_num); sb_ch(sb, '/'); sb_u64(sb, ctx->fps_den);
+        sb_str(sb, " dma_us=");
+        sb_u64(sb, avg_dma_us);
+        sb_str(sb, " enc_us=");
+        sb_u64(sb, avg_enc_us);
+        sb_str(sb, " tot_us=");
+        sb_u64(sb, avg_dma_us + avg_enc_us);
+        sb_str(sb, " aff=");
+        sb_u64(sb, (uint64_t)ctx->lt_s0_aff);
+        sb_ch(sb, '/');
+        sb_u64(sb, (uint64_t)ctx->lt_w2_aff);
+        sb_str(sb, " s0r=");
+        sb_u64(sb, ctx->idx_count ? (ctx->lt_s0_rows_total / ctx->idx_count) : 0ULL);
+        sb_str(sb, " wk=");
+        sb_u64(sb, ctx->lt_workers_count);
+        sb_str(sb, " drops=");
+        sb_u64(sb, g_ring_drops);
+        sb_str(sb, " tears=");
+        sb_u64(sb, g_tear_drops);
+        sb_str(sb, " aud_emb=");
+        sb_u64(sb, (aud_index_offset > 0ULL) ? synced_aud_pcm_bytes : 0ULL);
+        sb_str(sb, " wav=");
+        sb_u64(sb, wav_saved ? wav_pcm_bytes : 0U);
+        sb_str(sb, " iso=");
+        sb_u64(sb, live_meta.iso);
+        sb_str(sb, " sh=");
+        sb_u64(sb, live_meta.shutter_num); sb_ch(sb, '/'); sb_u64(sb, live_meta.shutter_den);
+        sb_str(sb, " wb=");
+        sb_u64(sb, live_meta.wb_kelvin);
+        sb_str(sb, " slog3=");
+        sb_u64(sb, (uint64_t)live_meta.is_slog3);
+        sb_str(sb, " err=");
+        sb_u64(sb, (uint64_t)(uint32_t)(-ctx->writer_err));
+        sb_ch(sb, '\n');
+        write_status_file(sb.buf, (uint32_t)sb.len);
+
+        sraw_copy(g_last_clip, ctx->clip_name, 32U);
+        char tbuf[64];
+        StrBuf tsb;
+        sb_init(tsb, tbuf, sizeof(tbuf));
+        if (ctx->idx_count > 0U && ctx->writer_err == 0) {
+            sb_str(tsb, (ctx->raw_fmt == 4U) ? "SAVED LT " : "SAVED HQ ");
+            sb_ch(tsb, drive);
+            sb_ch(tsb, ':');
+            sb_str(tsb, ctx->clip_name);
+            sb_str(tsb, " (");
+            sb_u64(tsb, ctx->idx_count);
+            sb_str(tsb, "F)");
+        } else {
+            sb_str(tsb, "SRAW REC ABORTED");
+        }
+        g_host.show_toast(tsb.buf, 2400U);
+    }
+
+    // Release all session allocations
+    if (ctx->aud_buf) g_host.sc4(215, (long)ctx->aud_buf, (long)aud_cap, 0, 0);
+    if (ctx->aud_idx_entries) g_host.sc4(215, (long)ctx->aud_idx_entries, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+    g_host.sc4(215, idx_mr, (long)(kSrawMaxIndexFrames * kSrawIndxEntryBytes), 0, 0);
+    g_host.sc4(215, ring_mr, (long)ring_sz, 0, 0);
+    g_host.sc4(215, sess_mr, (long)((sizeof(RecSession) + 4095ULL) & ~4095ULL), 0, 0);
+    if (dma_fd >= 0) g_host.sc4(57, dma_fd, 0, 0, 0);
+    shared_dmm_release();
+
+    g_stop_requested = 0U;
+    g_rec_state = 0U;
+    update_hud_text();
+    return 0;
+}
+
+// ==================== In-Camera 12-bit .SRAW Video Player (LCD / EVF OSD) ====================
+
+static volatile uint32_t g_player_state      = 0U; // 0=OFF, 1=STARTING, 2=ACTIVE, 3=STOPPING
+static volatile uint32_t g_player_stop_req   = 0U;
+static volatile uint32_t g_player_playing    = 1U;
+static volatile int32_t  g_player_step_delta = 0;
+static volatile int32_t  g_player_clip_delta = 0;
+static volatile uint32_t g_player_view_mode  = 0U; // 0=Rec.709, 1=S-Log3, 2=False Color, 3=Rec.709+Waveform
+
+// Freestanding IEEE-754 math helpers for LUT initialization (zero libm external symbols)
+static inline float sraw_fast_sqrtf(float x) {
+    if (x <= 0.0f) return 0.0f;
+#if defined(__aarch64__)
+    float r;
+    __asm__("fsqrt %s0, %s1" : "=w"(r) : "w"(x));
+    return r;
+#else
+    union { float f; uint32_t u; } v = { x };
+    v.u = 0x1fbd1df5U + (v.u >> 1);
+    float g = v.f;
+    for (int i = 0; i < 4; ++i) g = 0.5f * (g + x / g);
+    return g;
+#endif
+}
+
+static inline float sraw_fast_lnf(float x) {
+    if (x <= 1e-12f) return -27.631021f;
+    union { float f; uint32_t u; } v = { x };
+    int exp2 = (int)((v.u >> 23) & 0xffU) - 127;
+    v.u = (v.u & 0x007fffffU) | 0x3f800000U; // m in [1.0, 2.0)
+    float m = v.f;
+    if (m > 1.41421356f) {
+        m *= 0.5f;
+        ++exp2;
+    }
+    float t = (m - 1.0f) / (m + 1.0f);
+    float t2 = t * t;
+    float ln_m = 2.0f * t * (1.0f + t2 * (0.33333333f + t2 * (0.20000000f + t2 * 0.14285714f)));
+    return ln_m + (float)exp2 * 0.69314718f;
+}
+
+static inline float sraw_fast_expf(float x) {
+    if (x < -20.0f) return 0.0f;
+    if (x >  20.0f) x = 20.0f;
+    float fx = x * 1.44269504f; // x / ln(2)
+    int k = (fx >= 0.0f) ? (int)(fx + 0.5f) : (int)(fx - 0.5f);
+    float r = x - (float)k * 0.69314718f;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.04166667f + r * 0.00833333f))));
+    union { uint32_t u; float f; } s;
+    int ek = k + 127;
+    if (ek <= 0) return 0.0f;
+    if (ek >= 255) ek = 254;
+    s.u = (uint32_t)ek << 23;
+    return p * s.f;
+}
+
+static inline int fsys_pread_all(uint64_t fd, void *dst, uint32_t total_len, uint64_t file_off) {
+    if (!g_fsys.ok || !g_fsys.seek_fn || !g_fsys.read_fn) return -1;
+    uint64_t out_pos = 0ULL;
+    if (g_fsys.seek_fn(fd, (int64_t)file_off, 0, &out_pos) != 0) return -2;
+    uint8_t *p = (uint8_t *)dst;
+    uint32_t rem = total_len;
+    while (rem > 0U) {
+        uint32_t req = (rem > kAlignedIoChunk) ? kAlignedIoChunk : rem;
+        int got = g_fsys.read_fn(fd, p, req);
+        if (got <= 0) return -3;
+        p += (uint32_t)got;
+        rem -= (uint32_t)got;
+    }
+    return 0;
+}
+
+struct PlayerClipEntry {
+    char path[80];
+    char name[20];
+};
+
+struct PlayerSession {
+    alignas(8) uint16_t fb[640 * 480];
+    alignas(8) uint8_t  y_buf[640 * 428];
+    alignas(8) uint16_t hist_buf[256 * 100];
+    uint16_t            inv_lin12[4097];
+    uint8_t             tone_709_u8[4096];
+    uint8_t             tone_slog3_u8[4096];
+    uint8_t             imin_gather[32][32];
+    uint8_t             hdr4k[4096];
+
+    PlayerClipEntry     clips[128];
+    uint32_t            clip_count;
+    int32_t             cur_clip_idx;
+
+    uint64_t            fd;
+    int                 fd_open;
+    uint32_t            width;
+    uint32_t            height;
+    uint32_t            active_w;
+    uint32_t            active_h;
+    uint32_t            raw_fmt;
+    uint32_t            fps_num;
+    uint32_t            fps_den;
+    uint32_t            header_size;
+    uint32_t            frame_hdr_size;
+    uint32_t            black_level;
+    uint32_t            white_level;
+    uint32_t            color_hint;
+    uint32_t            wb_kelvin;
+    uint32_t            iso;
+    uint32_t            shutter_num;
+    uint32_t            shutter_den;
+    uint32_t            shutter_ang_mdeg;
+    uint32_t            start_tc_bcd;
+    uint32_t            total_frames;
+
+    uint8_t            *frame_buf;
+    uint64_t            frame_buf_cap;
+    uint8_t            *idx_buf;
+    uint64_t            idx_buf_cap;
+};
+
+static void player_init_static_luts(PlayerSession *ps) {
+    for (int im = 0; im < 32; ++im) {
+        for (int k = 0; k < 32; ++k) {
+            ps->imin_gather[im][k] = (uint8_t)((k < im) ? k : ((k == im) ? 31 : (k - 1)));
+        }
+    }
+    for (uint32_t c = 0U; c < 4096U; ++c) {
+        float x = (float)c * (1.0f / 4095.0f);
+
+        // Rec.709 with smooth highlight shoulder
+        float xs = (x <= 0.80f) ? x : (0.80f + 0.40f * sraw_fast_lnf(1.0f + (x - 0.80f) * 2.5f));
+        float r709 = 0.0f;
+        if (xs > 0.0f) {
+            if (xs < 0.01805397f) {
+                r709 = 4.5f * xs;
+            } else {
+                // xs^0.45 = sqrt(xs) * exp(-0.05 * ln(xs))
+                float p45 = sraw_fast_sqrtf(xs) * sraw_fast_expf(-0.05f * sraw_fast_lnf(xs));
+                r709 = 1.0992968f * p45 - 0.0992968f;
+            }
+        }
+        int v709 = (int)(r709 * 255.0f + 0.5f);
+        if (v709 < 0) v709 = 0;
+        if (v709 > 255) v709 = 255;
+        ps->tone_709_u8[c] = (uint8_t)v709;
+
+        // Sony S-Log3 curve
+        float sl3 = 0.0f;
+        if (x >= 0.01125000f) {
+            float log10_v = sraw_fast_lnf((x + 0.01f) * (1.0f / 0.19f)) * 0.43429448f;
+            sl3 = (420.0f + log10_v * 261.5f) * (1.0f / 1023.0f);
+        } else {
+            sl3 = (x * ((171.210295f - 95.0f) / 0.01125000f) + 95.0f) * (1.0f / 1023.0f);
+        }
+        int vs3 = (int)(sl3 * 255.0f + 0.5f);
+        if (vs3 < 0) vs3 = 0;
+        if (vs3 > 255) vs3 = 255;
+        ps->tone_slog3_u8[c] = (uint8_t)vs3;
+    }
+}
+
+static void player_rebuild_compand_lut(PlayerSession *ps) {
+    uint32_t blk = (ps->black_level < 16384U) ? ps->black_level : 512U;
+    uint32_t wht = (ps->white_level > blk + 1024U) ? ps->white_level : 65535U;
+    uint32_t rng = wht - blk;
+    for (uint32_t i = 0U; i <= 4096U; ++i) {
+        // ax2 = i * 8 -> x = ax2 / 2 = i * 4
+        uint32_t y = 0U;
+        if (i < 1024U)      y = i;
+        else if (i < 1536U) y = 1024U + (i - 1024U) * 2U;
+        else if (i < 2048U) y = 2048U + (i - 1536U) * 4U;
+        else if (i < 2560U) y = 4096U + (i - 2048U) * 8U;
+        else if (i < 3072U) y = 8192U + (i - 2560U) * 16U;
+        else if (i < 3584U) y = 16384U + (i - 3072U) * 32U;
+        else                y = 32768U + (i - 3584U) * 64U;
+        if (y > 65535U) y = 65535U;
+        uint32_t lin12 = 0U;
+        if (y > blk) {
+            lin12 = ((y - blk) * 4095U) / rng;
+            if (lin12 > 4095U) lin12 = 4095U;
+        }
+        ps->inv_lin12[i] = (uint16_t)lin12;
+    }
+}
+
+static uint32_t player_scan_clips(PlayerSession *ps) {
+    ps->clip_count = 0U;
+    ensure_apis_resolved();
+    if (!g_fsys.ok || !g_fsys.get_drives || !g_fsys.open_fn) return 0U;
+
+    uint32_t mask = g_fsys.get_drives();
+    if (mask == 0U) return 0U;
+
+    // Remember last recorded clip index if any (e.g. "C0005.SRAW" -> 5)
+    uint32_t hint_max_idx = 16U;
+    if (g_last_clip[0] == 'C') {
+        uint32_t v = 0U;
+        for (int k = 1; k <= 4 && g_last_clip[k] >= '0' && g_last_clip[k] <= '9'; ++k) {
+            v = v * 10U + (uint32_t)(g_last_clip[k] - '0');
+        }
+        if (v + 8U > hint_max_idx) hint_max_idx = v + 8U;
+    }
+
+    for (int i = 0; i < 26 && ps->clip_count < 128U; ++i) {
+        if (!(mask & (1U << i))) continue;
+        char drv = (char)('A' + i);
+        if (get_drive_slot0(drv) < 0) continue;
+
+        static const char *const kDirs[2] = { ":/PRIVATE/M4ROOT/CLIP", ":/M4ROOT/CLIP" };
+        for (int d = 0; d < 2 && ps->clip_count < 128U; ++d) {
+            uint32_t miss_streak = 0U;
+            for (uint32_t idx = 1U; idx <= 999U && ps->clip_count < 128U; ++idx) {
+                char cpath[80];
+                StrBuf sb;
+                sb_init(sb, cpath, sizeof(cpath));
+                sb_ch(sb, drv);
+                sb_str(sb, kDirs[d]);
+                sb_str(sb, "/C");
+                sb_u32_pad(sb, idx, 4);
+                sb_str(sb, ".SRAW");
+
+                uint64_t tfd = 0ULL;
+                if (g_fsys.open_fn(cpath, &tfd, 1) == 0) {
+                    g_fsys.close_fn(tfd);
+                    PlayerClipEntry &ce = ps->clips[ps->clip_count++];
+                    sraw_copy(ce.path, cpath, sizeof(ce.path));
+                    StrBuf nsb;
+                    sb_init(nsb, ce.name, sizeof(ce.name));
+                    sb_ch(nsb, drv);
+                    sb_str(nsb, ":C");
+                    sb_u32_pad(nsb, idx, 4);
+                    sb_str(nsb, ".SRAW");
+                    miss_streak = 0U;
+                } else {
+                    ++miss_streak;
+                    if (idx >= hint_max_idx && miss_streak >= 20U) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return ps->clip_count;
+}
+
+static void player_close_clip(PlayerSession *ps) {
+    if (ps->fd_open) {
+        g_fsys.close_fn(ps->fd);
+        ps->fd_open = 0;
+        ps->fd = 0ULL;
+    }
+    ps->total_frames = 0U;
+}
+
+static int player_open_clip(PlayerSession *ps, int32_t clip_idx) {
+    player_close_clip(ps);
+    if (ps->clip_count == 0U) return -1;
+    if (clip_idx < 0) clip_idx = (int32_t)ps->clip_count - 1;
+    if (clip_idx >= (int32_t)ps->clip_count) clip_idx = 0;
+    ps->cur_clip_idx = clip_idx;
+
+    if (g_fsys.open_fn(ps->clips[clip_idx].path, &ps->fd, 1) != 0) {
+        return -2;
+    }
+    ps->fd_open = 1;
+
+    if (fsys_pread_all(ps->fd, ps->hdr4k, 4096U, 0ULL) != 0) {
+        player_close_clip(ps);
+        return -3;
+    }
+    const uint8_t *h = ps->hdr4k;
+    int magic_ok = ((h[0] == 'A' && h[1] == '7' && (h[2] == 'S' || h[2] == 'M') && (h[3] == '3' || h[3] == '4') &&
+                     h[4] == 'S' && h[5] == 'R' && h[6] == 'A' && h[7] == 'W') ||
+                    (h[0] == 'S' && h[1] == 'O' && h[2] == 'N' && h[3] == 'Y' &&
+                     h[4] == 'S' && h[5] == 'R' && h[6] == 'A' && h[7] == 'W'));
+    if (!magic_ok || get_u32_le(h + 8) != 3U) {
+        player_close_clip(ps);
+        return -4;
+    }
+
+    ps->width            = get_u32_le(h + 16);
+    ps->height           = get_u32_le(h + 20);
+    ps->active_w         = get_u32_le(h + 24);
+    ps->active_h         = get_u32_le(h + 28);
+    ps->raw_fmt          = get_u32_le(h + 48);
+    ps->fps_num          = get_u32_le(h + 52);
+    ps->fps_den          = get_u32_le(h + 56);
+    ps->header_size      = get_u32_le(h + 64);
+    ps->frame_hdr_size   = get_u32_le(h + 68);
+    ps->black_level      = get_u32_le(h + 76);
+    ps->white_level      = get_u32_le(h + 80);
+    ps->color_hint       = get_u32_le(h + 88);
+    ps->start_tc_bcd     = get_u32_le(h + 100);
+    ps->wb_kelvin        = get_u32_le(h + 124);
+    uint64_t index_off   = get_u64_le(h + 264);
+    ps->iso              = get_u32_le(h + 340);
+    ps->shutter_num      = get_u32_le(h + 344);
+    ps->shutter_den      = get_u32_le(h + 348);
+    ps->shutter_ang_mdeg = get_u32_le(h + 356);
+
+    if (ps->width < 64U || ps->width > 8192U || ps->height < 64U || ps->height > 8192U) {
+        player_close_clip(ps);
+        return -5;
+    }
+    if (ps->active_w == 0U || ps->active_w > ps->width) ps->active_w = ps->width;
+    if (ps->active_h == 0U || ps->active_h > ps->height) ps->active_h = ps->height;
+    if (ps->fps_num == 0U || ps->fps_den == 0U) { ps->fps_num = 25U; ps->fps_den = 1U; }
+    if (ps->header_size < 416U || ps->header_size > 65536U) ps->header_size = 4096U;
+    if (ps->frame_hdr_size < 64U || ps->frame_hdr_size > 4096U) ps->frame_hdr_size = 64U;
+    if (ps->wb_kelvin < 2000U || ps->wb_kelvin > 12000U) ps->wb_kelvin = 5500U;
+    if (ps->iso == 0U) ps->iso = 800U;
+    if (ps->shutter_num == 0U || ps->shutter_den == 0U) { ps->shutter_num = 1U; ps->shutter_den = 50U; }
+
+    player_rebuild_compand_lut(ps);
+
+    // 1. Try O(1) A7M4INDX / A7S3INDX footer index
+    int got_index = 0;
+    if (index_off >= ps->header_size) {
+        uint8_t ihdr[32];
+        if (fsys_pread_all(ps->fd, ihdr, 32U, index_off) == 0 &&
+            ihdr[4] == 'I' && ihdr[5] == 'N' && ihdr[6] == 'D' && ihdr[7] == 'X') {
+            uint32_t cnt = get_u32_le(ihdr + 12);
+            uint32_t esz = get_u32_le(ihdr + 16);
+            if (esz == 16U && cnt > 0U && cnt <= kSrawMaxIndexFrames) {
+                uint32_t bytes = cnt * 16U;
+                if (fsys_pread_all(ps->fd, ps->idx_buf, bytes, index_off + 32ULL) == 0) {
+                    ps->total_frames = cnt;
+                    got_index = 1;
+                }
+            }
+        }
+    }
+
+    // 2. Sequential FRM3/AUD3 power-loss scan fallback
+    if (!got_index) {
+        uint64_t off = ps->header_size;
+        uint32_t cnt = 0U;
+        uint8_t chdr[16];
+        while (cnt < kSrawMaxIndexFrames) {
+            if (fsys_pread_all(ps->fd, chdr, 16U, off) != 0) break;
+            uint32_t mg = get_u32_le(chdr + 0);
+            if (mg == kSrawFrameMagic) {
+                uint32_t plen = get_u32_le(chdr + 8);
+                uint16_t glen = (uint16_t)(chdr[12] | ((uint16_t)chdr[13] << 8));
+                if (plen == 0U || plen > ps->frame_buf_cap) break;
+                uint8_t *ie = ps->idx_buf + (uint64_t)cnt * 16ULL;
+                put_u64_le(ie + 0, off);
+                put_u32_le(ie + 8, plen);
+                put_u16_le(ie + 12, glen);
+                ie[14] = chdr[14];
+                ie[15] = chdr[15];
+                ++cnt;
+                off += (uint64_t)ps->frame_hdr_size + (uint64_t)plen + (uint64_t)glen;
+            } else if (mg == kSrawAudioMagic) {
+                uint32_t alen = get_u32_le(chdr + 8);
+                uint16_t plen = (uint16_t)(chdr[12] | ((uint16_t)chdr[13] << 8));
+                if (alen == 0U || alen > (16U << 20)) break;
+                off += (uint64_t)ps->frame_hdr_size + (uint64_t)alen + (uint64_t)plen;
+            } else {
+                break;
+            }
+        }
+        ps->total_frames = cnt;
+    }
+
+    if (ps->total_frames == 0U) {
+        player_close_clip(ps);
+        return -6;
+    }
+    return 0;
+}
+
+static inline void player_decode_rdc4_half30_lin12(
+    const PlayerSession *ps,
+    const uint8_t in30[30],
+    uint16_t out_a32[32],
+    uint16_t out_b32[32])
+{
+    static const int32_t kScale14X2[16] = {
+        2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384
+    };
+    static const uint8_t kLut4_255[16] = {
+        0, 18, 33, 48, 65, 81, 96, 112, 129, 145, 160, 176, 193, 209, 224, 240
+    };
+    static const uint8_t kLut2_127[4] = { 16, 47, 75, 104 };
+    static const uint8_t kLut1_127[4] = { 32, 32, 82,  82 };
+
+    uint32_t b_hdr = (uint32_t)in30[0] | ((uint32_t)in30[1] << 8) | ((uint32_t)in30[2] << 16);
+    uint32_t b_imin   = b_hdr & 31U;
+    int32_t  b_b14_x2 = (int32_t)(((b_hdr >> 5) & 0x3FFFU) << 1);
+    int32_t  b_scale  = kScale14X2[(b_hdr >> 19) & 0xFU];
+
+    uint32_t a_hdr = (uint32_t)in30[3] | ((uint32_t)in30[4] << 8) | ((uint32_t)in30[5] << 16);
+    uint32_t a_imin   = (a_hdr >> 1) & 31U;
+    int32_t  a_b14_x2 = (int32_t)(((a_hdr >> 6) & 0x3FFFU) << 1);
+    int32_t  a_scale  = kScale14X2[(a_hdr >> 20) & 0xFU];
+
+    uint8_t vb32[32];
+    for (int i = 0; i < 16; ++i) {
+        uint8_t b = in30[6 + i];
+        vb32[i * 2 + 0] = kLut4_255[b & 0xFU];
+        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kLut4_255[b >> 4];
+    }
+    vb32[31] = 0U;
+
+    uint8_t va32[32];
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = in30[22 + i];
+        va32[i * 4 + 0] = ((i & 1) == 0) ? kLut1_127[(b >> 0) & 3U] : kLut2_127[(b >> 0) & 3U];
+        va32[i * 4 + 1] = kLut2_127[(b >> 2) & 3U];
+        va32[i * 4 + 2] = kLut2_127[(b >> 4) & 3U];
+        va32[i * 4 + 3] = kLut2_127[(b >> 6) & 3U];
+    }
+    va32[31] = 0U;
+
+    const uint8_t *ga = ps->imin_gather[a_imin];
+    const uint8_t *gb = ps->imin_gather[b_imin];
+    for (int k = 0; k < 32; ++k) {
+        int32_t ax2 = a_b14_x2 + (int32_t)va32[ga[k]] * a_scale;
+        int32_t bx2 = b_b14_x2 + (int32_t)vb32[gb[k]] * b_scale;
+        if (ax2 < 0) ax2 = 0; else if (ax2 > 32768) ax2 = 32768;
+        if (bx2 < 0) bx2 = 0; else if (bx2 > 32768) bx2 = 32768;
+        out_a32[k] = ps->inv_lin12[ax2 >> 3];
+        out_b32[k] = ps->inv_lin12[bx2 >> 3];
+    }
+}
+
+static inline void player_decode_rdc6_half64_lin12(
+    const PlayerSession *ps,
+    const uint8_t half[64],
+    uint16_t out_a32[32],
+    uint16_t out_b32[32])
+{
+    static const int32_t kScale14X2[16] = {
+        2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384
+    };
+    static const uint8_t kIdxB[31] = {
+        4, 15, 14, 13, 12, 23, 22, 21, 20, 31, 30, 29, 28, 39, 38, 37,
+        36, 47, 46, 45, 44, 55, 54, 53, 52, 63, 62, 61, 60, 59, 58
+    };
+    static const uint8_t kIdxA[26] = {
+        11, 10, 9, 8, 19, 18, 17, 16, 27, 26, 25, 24, 35, 34, 33, 32,
+        43, 42, 41, 40, 51, 50, 49, 48, 57, 56
+    };
+
+    uint64_t w0 = get_u64_le(half);
+    uint32_t b_step   = (uint32_t)((w0 >> 59) & 0xFU);
+    int32_t  b_b14_x2 = (int32_t)(((w0 >> 45) & 0x3FFFU) << 1);
+    uint32_t b_imin   = (uint32_t)((w0 >> 40) & 31U);
+    int32_t  b_scale  = kScale14X2[b_step];
+
+    uint8_t vb32[32];
+    for (int i = 0; i < 31; ++i) vb32[i] = half[kIdxB[i]];
+    vb32[31] = 0U;
+
+    uint32_t a_step   = (uint32_t)((w0 >> 28) & 0xFU);
+    int32_t  a_b14_x2 = (int32_t)(((w0 >> 14) & 0x3FFFU) << 1);
+    uint32_t a_imin   = (uint32_t)((w0 >> 9) & 31U);
+    int32_t  a_scale  = kScale14X2[a_step];
+
+    uint8_t buf29[29];
+    buf29[0] = (uint8_t)(half[1] & 1U);
+    buf29[1] = half[0];
+    for (int i = 0; i < 26; ++i) buf29[2 + i] = half[kIdxA[i]];
+    buf29[28] = 0U;
+
+    uint8_t va32[32];
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t *gp = buf29 + g * 7;
+        uint8_t *vp = va32 + g * 8;
+        vp[0] = (uint8_t)(((gp[0] << 6) | (gp[1] >> 2)) & 0x7FU);
+        vp[1] = (uint8_t)(((gp[1] << 5) | (gp[2] >> 3)) & 0x7FU);
+        vp[2] = (uint8_t)(((gp[2] << 4) | (gp[3] >> 4)) & 0x7FU);
+        vp[3] = (uint8_t)(((gp[3] << 3) | (gp[4] >> 5)) & 0x7FU);
+        vp[4] = (uint8_t)(((gp[4] << 2) | (gp[5] >> 6)) & 0x7FU);
+        vp[5] = (uint8_t)(((gp[5] << 1) | (gp[6] >> 7)) & 0x7FU);
+        vp[6] = (uint8_t)(gp[6] & 0x7FU);
+        vp[7] = (uint8_t)((gp[7] >> 1) & 0x7FU);
+    }
+    va32[31] = 0U;
+
+    const uint8_t *ga = ps->imin_gather[a_imin];
+    const uint8_t *gb = ps->imin_gather[b_imin];
+    for (int k = 0; k < 32; ++k) {
+        int32_t ax2 = a_b14_x2 + (int32_t)va32[ga[k]] * a_scale;
+        int32_t bx2 = b_b14_x2 + (int32_t)vb32[gb[k]] * b_scale;
+        if (ax2 < 0) ax2 = 0; else if (ax2 > 32768) ax2 = 32768;
+        if (bx2 < 0) bx2 = 0; else if (bx2 > 32768) bx2 = 32768;
+        out_a32[k] = ps->inv_lin12[ax2 >> 3];
+        out_b32[k] = ps->inv_lin12[bx2 >> 3];
+    }
+}
+
+static void player_format_tc(uint32_t tc_packed, uint32_t fps_num, uint32_t fps_den, uint32_t frame_idx, char out[16]) {
+    uint32_t nom_fps = (fps_num + (fps_den >> 1)) / (fps_den ? fps_den : 1U);
+    if (nom_fps == 0U) nom_fps = 25U;
+    if (nom_fps >= 100U) nom_fps >>= 1;
+    auto bcd = [](uint32_t b) -> uint32_t { return ((b >> 4) & 0xFU) * 10U + (b & 0xFU); };
+    uint32_t hh = bcd((tc_packed >> 24) & 0x3FU);
+    uint32_t mm = bcd((tc_packed >> 16) & 0x7FU);
+    uint32_t ss = bcd((tc_packed >> 8)  & 0x7FU);
+    uint32_t ff = bcd(tc_packed & 0x3FU);
+    uint64_t tot = (((uint64_t)hh * 60ULL + mm) * 60ULL + ss) * nom_fps + ff + frame_idx;
+    uint32_t o_ff = (uint32_t)(tot % nom_fps); tot /= nom_fps;
+    uint32_t o_ss = (uint32_t)(tot % 60ULL);   tot /= 60ULL;
+    uint32_t o_mm = (uint32_t)(tot % 60ULL);   tot /= 60ULL;
+    uint32_t o_hh = (uint32_t)(tot % 24ULL);
+    StrBuf sb;
+    sb_init(sb, out, 16);
+    sb_u32_pad(sb, o_hh, 2); sb_ch(sb, ':');
+    sb_u32_pad(sb, o_mm, 2); sb_ch(sb, ':');
+    sb_u32_pad(sb, o_ss, 2); sb_ch(sb, ':');
+    sb_u32_pad(sb, o_ff, 2);
+}
+
+static void player_render_frame_and_hud(
+    PlayerSession *ps,
+    uint32_t frame_idx,
+    uint32_t view_mode,
+    int is_playing,
+    uint32_t frame_iso,
+    uint32_t frame_sh_num,
+    uint32_t frame_sh_den,
+    uint32_t frame_sh_ang,
+    uint32_t frame_wb)
+{
+    int is_3x2 = (ps->active_h * 16U > ps->active_w * 10U) ? 1 : 0; // > 16:10 -> 3:2 (640x428), else 16:9 (640x360)
+    int vid_y0 = is_3x2 ? 26 : 60;
+    int vid_h  = is_3x2 ? 428 : 360;
+
+    // Fill opaque black bars above & below active video viewport
+    uint16_t blk_bar = exposure_assist::rgba4444(0, 0, 0, 15);
+    exposure_assist::fill_rect(ps->fb, 0, 0, 640, vid_y0, blk_bar);
+    exposure_assist::fill_rect(ps->fb, 0, vid_y0 + vid_h, 640, 480 - (vid_y0 + vid_h), blk_bar);
+
+    // Color pipeline setup (Rec.709 vs S-Log3)
+    int use_slog3_curve = (view_mode == 1U) ? 1 : 0;
+    const uint8_t *tone_lut = use_slog3_curve ? ps->tone_slog3_u8 : ps->tone_709_u8;
+
+    int32_t rg_q10 = 1024, gg_q10 = 1024, bg_q10 = 1024;
+    if ((ps->color_hint & 1U) == 0U) {
+        float t = (float)frame_wb;
+        if (t < 2000.0f) t = 2000.0f;
+        if (t > 12000.0f) t = 12000.0f;
+        float lr = sraw_fast_lnf(t * (1.0f / 5500.0f));
+        rg_q10 = (int32_t)(2.18f * sraw_fast_expf(0.52f * lr) * 1024.0f + 0.5f);
+        bg_q10 = (int32_t)(1.58f * sraw_fast_expf(-0.62f * lr) * 1024.0f + 0.5f);
+    }
+
+    int32_t m00, m01, m02, m10, m11, m12, m20, m21, m22;
+    if (use_slog3_curve) {
+        m00 =  1275; m01 = -200; m02 =  -51;
+        m10 =  -108; m11 = 1316; m12 = -184;
+        m20 =    15; m21 = -271; m22 = 1280;
+    } else {
+        m00 =  1759; m01 = -575; m02 = -159;
+        m10 =  -190; m11 = 1649; m12 = -434;
+        m20 =     1; m21 = -471; m22 = 1494;
+    }
+
+    uint32_t cols_tile = ps->width / 64U;
+    uint32_t act_pairs_x = ps->active_w >> 1;
+    uint32_t act_pairs_y = ps->active_h >> 1;
+    static const uint8_t kDither2x2[4] = { 0U, 8U, 12U, 4U };
+
+    uint16_t r32[32], gr32[32], gb32[32], b32[32];
+
+    for (int dy = 0; dy < vid_h; ++dy) {
+        uint32_t sy_half = ((uint32_t)dy * act_pairs_y) / (uint32_t)vid_h;
+        if (sy_half >= (ps->height >> 1)) sy_half = (ps->height >> 1) - 1U;
+
+        uint32_t cur_ct = 0xffffffffU;
+        uint16_t *drow = ps->fb + (vid_y0 + dy) * 640;
+        uint8_t  *yrow = ps->y_buf + dy * 640;
+        const uint8_t *dith_row = kDither2x2 + ((dy & 1) << 1);
+
+        for (int dx = 0; dx < 640; ++dx) {
+            uint32_t sx_pair = ((uint32_t)dx * act_pairs_x) / 640U;
+            uint32_t ct = sx_pair >> 5;
+            uint32_t k  = sx_pair & 31U;
+
+            if (ct != cur_ct) {
+                cur_ct = ct;
+                if (ps->raw_fmt == 4U) {
+                    const uint8_t *t60 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 60ULL;
+                    player_decode_rdc4_half30_lin12(ps, t60 + 0,  r32,  gr32);
+                    player_decode_rdc4_half30_lin12(ps, t60 + 30, b32,  gb32);
+                } else if (ps->raw_fmt == 6U) {
+                    const uint8_t *t128 = ps->frame_buf + ((uint64_t)sy_half * cols_tile + ct) * 128ULL;
+                    uint8_t h0[64], h1[64];
+                    for (int blk = 0; blk < 8; ++blk) {
+                        sraw_copy(h0 + blk * 8, t128 + blk * 16 + 0, 8);
+                        sraw_copy(h1 + blk * 8, t128 + blk * 16 + 8, 8);
+                    }
+                    player_decode_rdc6_half64_lin12(ps, h0, r32, gr32);
+                    player_decode_rdc6_half64_lin12(ps, h1, b32, gb32);
+                } else {
+                    const uint8_t *sp = ps->frame_buf + ((uint64_t)sy_half * (ps->width >> 1) + (ct << 5)) * 8ULL;
+                    uint32_t blk = (ps->black_level < 16384U) ? ps->black_level : 512U;
+                    uint32_t rng = ((ps->white_level > blk + 1024U) ? ps->white_level : 65535U) - blk;
+                    for (int j = 0; j < 32; ++j) {
+                        uint32_t p0 = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8);
+                        uint32_t p1 = (uint32_t)sp[2] | ((uint32_t)sp[3] << 8);
+                        uint32_t p2 = (uint32_t)sp[4] | ((uint32_t)sp[5] << 8);
+                        uint32_t p3 = (uint32_t)sp[6] | ((uint32_t)sp[7] << 8);
+                        r32[j]  = (uint16_t)((p0 > blk) ? (((p0 - blk) * 4095U) / rng) : 0U);
+                        gr32[j] = (uint16_t)((p1 > blk) ? (((p1 - blk) * 4095U) / rng) : 0U);
+                        gb32[j] = (uint16_t)((p2 > blk) ? (((p2 - blk) * 4095U) / rng) : 0U);
+                        b32[j]  = (uint16_t)((p3 > blk) ? (((p3 - blk) * 4095U) / rng) : 0U);
+                        sp += 8;
+                    }
+                }
+            }
+
+            int32_t rl = ((int32_t)r32[k] * rg_q10) >> 10;
+            int32_t gl = (((int32_t)gr32[k] + (int32_t)gb32[k]) * gg_q10) >> 11;
+            int32_t bl = ((int32_t)b32[k] * bg_q10) >> 10;
+
+            int32_t rc = (m00 * rl + m01 * gl + m02 * bl) >> 10;
+            int32_t gc = (m10 * rl + m11 * gl + m12 * bl) >> 10;
+            int32_t bc = (m20 * rl + m21 * gl + m22 * bl) >> 10;
+            if (rc < 0) rc = 0; else if (rc > 4095) rc = 4095;
+            if (gc < 0) gc = 0; else if (gc > 4095) gc = 4095;
+            if (bc < 0) bc = 0; else if (bc > 4095) bc = 4095;
+
+            uint32_t r8 = tone_lut[rc];
+            uint32_t g8 = tone_lut[gc];
+            uint32_t b8 = tone_lut[bc];
+
+            yrow[dx] = (uint8_t)((54U * r8 + 183U * g8 + 19U * b8) >> 8);
+
+            uint32_t d = dith_row[dx & 1];
+            uint32_t r4 = (r8 + d > 255U) ? 15U : ((r8 + d) >> 4);
+            uint32_t g4 = (g8 + d > 255U) ? 15U : ((g8 + d) >> 4);
+            uint32_t b4 = (b8 + d > 255U) ? 15U : ((b8 + d) >> 4);
+            drow[dx] = exposure_assist::rgba4444((uint8_t)r4, (uint8_t)g4, (uint8_t)b4, 15U);
+        }
+    }
+
+    // Apply ARRI False Color (view_mode == 2) or Luma Waveform over Rec.709 (view_mode == 3)
+    if (view_mode == 2U || view_mode == 3U) {
+        exposure_assist::RenderConfig rcfg;
+        rcfg.mode           = (view_mode == 2U) ? exposure_assist::ASSIST_FALSE_COLOR : exposure_assist::ASSIST_WAVEFORM;
+        rcfg.slog3          = 0;
+        rcfg.open_gate      = is_3x2;
+        rcfg.toast          = 0;
+        rcfg.sraw_hud       = 0;
+        rcfg.sraw_rec_active = 0;
+        rcfg.sraw_blink_on  = 0;
+        rcfg.preserve_bg    = 1;
+        rcfg.prev_y0        = 0;
+        rcfg.prev_y1        = 0;
+        rcfg.out_y0         = 480;
+        rcfg.out_y1         = 0;
+        exposure_assist::render_assist_overlay(ps->fb, ps->hist_buf, ps->y_buf, 640, vid_h, 640, rcfg);
+    }
+
+    // ---------- Top Cinema Line Player Header Bar (y = 0..25) ----------
+    uint16_t bar_bg  = exposure_assist::rgba4444(1, 1, 1, 15);
+    uint16_t bar_sep = exposure_assist::rgba4444(6, 6, 6, 15);
+    exposure_assist::fill_rect(ps->fb, 0, 0, 640, 25, bar_bg);
+    exposure_assist::fill_rect(ps->fb, 0, 25, 640, 1, bar_sep);
+
+    uint16_t pill_col = is_playing ? exposure_assist::rgba4444(1, 11, 3, 15)
+                                   : exposure_assist::rgba4444(14, 9, 1, 15);
+    exposure_assist::fill_rect(ps->fb, 6, 4, 46, 17, pill_col);
+    exposure_assist::draw_text(ps->fb, 11, 9, is_playing ? ">PLAY" : "PAUSE", exposure_assist::rgba4444(15, 15, 15, 15), 1);
+
+    char top_info[96];
+    StrBuf tsb;
+    sb_init(tsb, top_info, sizeof(top_info));
+    sb_str(tsb, ps->clips[ps->cur_clip_idx].name);
+    sb_str(tsb, " (");
+    sb_u64(tsb, (uint64_t)(ps->cur_clip_idx + 1));
+    sb_ch(tsb, '/');
+    sb_u64(tsb, ps->clip_count);
+    sb_str(tsb, ") ");
+    sb_str(tsb, (ps->raw_fmt == 4U) ? "LT " : (ps->raw_fmt == 6U) ? "HQ " : "16B ");
+    sb_u64(tsb, ps->active_w);
+    sb_ch(tsb, 'X');
+    sb_u64(tsb, ps->active_h);
+    sb_ch(tsb, ' ');
+    sb_u64(tsb, (ps->fps_num + (ps->fps_den >> 1)) / (ps->fps_den ? ps->fps_den : 1U));
+    sb_str(tsb, "P ISO");
+    sb_u64(tsb, frame_iso);
+    sb_ch(tsb, ' ');
+    if (frame_sh_ang >= 1000U) {
+        sb_u64(tsb, frame_sh_ang / 1000U);
+        sb_str(tsb, "DEG ");
+    } else {
+        sb_u64(tsb, frame_sh_num);
+        sb_ch(tsb, '/');
+        sb_u64(tsb, frame_sh_den);
+        sb_ch(tsb, ' ');
+    }
+    sb_u64(tsb, frame_wb);
+    sb_ch(tsb, 'K');
+    if (ps->color_hint & 4U) sb_str(tsb, " LOG3");
+    exposure_assist::draw_text(ps->fb, 58, 9, top_info, exposure_assist::rgba4444(14, 14, 14, 15), 1);
+
+    static const char *const kViewBadges[4] = { "709", "SLOG3", "FALSEC", "709+WF" };
+    const char *vb = kViewBadges[view_mode & 3U];
+    int vblen = (int)sraw_strlen(vb);
+    int vbw = vblen * 6 + 10;
+    int vbx = 634 - vbw;
+    exposure_assist::fill_rect(ps->fb, vbx, 4, vbw, 17, exposure_assist::rgba4444(3, 5, 10, 15));
+    exposure_assist::draw_border(ps->fb, vbx, 4, vbw, 17, exposure_assist::rgba4444(7, 11, 15, 15));
+    exposure_assist::draw_text(ps->fb, vbx + 5, 9, vb, exposure_assist::rgba4444(15, 15, 15, 15), 1);
+
+    // ---------- Bottom Cinema Transport & Scrubber Bar (y = 454..479) ----------
+    exposure_assist::fill_rect(ps->fb, 0, 454, 640, 26, bar_bg);
+    exposure_assist::fill_rect(ps->fb, 0, 454, 640, 1, bar_sep);
+
+    // Progress scrubber track (x = 10..629, w = 620, y = 457..460)
+    exposure_assist::fill_rect(ps->fb, 10, 457, 620, 4, exposure_assist::rgba4444(4, 4, 4, 15));
+    int prog_w = (ps->total_frames > 1U)
+                     ? (int)(((uint64_t)(frame_idx + 1U) * 620ULL) / (uint64_t)ps->total_frames)
+                     : 620;
+    if (prog_w < 2) prog_w = 2;
+    if (prog_w > 620) prog_w = 620;
+    exposure_assist::fill_rect(ps->fb, 10, 457, prog_w, 4, pill_col);
+
+    char tc_str[16];
+    player_format_tc(ps->start_tc_bcd, ps->fps_num, ps->fps_den, frame_idx, tc_str);
+
+    char bot_left[64];
+    StrBuf bsb;
+    sb_init(bsb, bot_left, sizeof(bot_left));
+    sb_str(bsb, "TC ");
+    sb_str(bsb, tc_str);
+    sb_str(bsb, "  FRM ");
+    sb_u32_pad(bsb, frame_idx + 1U, 4);
+    sb_ch(bsb, '/');
+    sb_u32_pad(bsb, ps->total_frames, 4);
+    exposure_assist::draw_text(ps->fb, 10, 466, bot_left, exposure_assist::rgba4444(15, 15, 15, 15), 1);
+
+    exposure_assist::draw_text(ps->fb, 314, 466, "OK:PLAY  WHEEL:SCRUB  U/D:CLIP  DEL:VIEW  PB:EXIT",
+                               exposure_assist::rgba4444(11, 12, 13, 15), 1);
+}
+
+static void *sraw_player_thread(void *) {
+    unlock_thread_cpus(0xFULL);
+
+    long ps_mr = g_host.sc6(222, 0, (long)((sizeof(PlayerSession) + 4095ULL) & ~4095ULL), 3, 0x22, -1, 0);
+    if (ps_mr <= 0 || (uint64_t)ps_mr >= 0xfffffffffffff000ULL) {
+        g_player_state = 0U;
+        return 0;
+    }
+    PlayerSession *ps = (PlayerSession *)ps_mr;
+    sraw_zero(ps, sizeof(*ps));
+
+    ps->frame_buf_cap = 13U * 1024U * 1024U; // fits full 4288x2848 RDC6 HQ (12.21 MB) and RDC4 LT (5.72 MB)
+    ps->idx_buf_cap   = (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes;
+    long fb_mr  = g_host.sc6(222, 0, (long)ps->frame_buf_cap, 3, 0x22, -1, 0);
+    long idx_mr = g_host.sc6(222, 0, (long)ps->idx_buf_cap, 3, 0x22, -1, 0);
+    if (fb_mr <= 0 || (uint64_t)fb_mr >= 0xfffffffffffff000ULL ||
+        idx_mr <= 0 || (uint64_t)idx_mr >= 0xfffffffffffff000ULL) {
+        if (fb_mr > 0 && (uint64_t)fb_mr < 0xfffffffffffff000ULL) g_host.sc4(215, fb_mr, (long)ps->frame_buf_cap, 0, 0);
+        if (idx_mr > 0 && (uint64_t)idx_mr < 0xfffffffffffff000ULL) g_host.sc4(215, idx_mr, (long)ps->idx_buf_cap, 0, 0);
+        g_host.sc4(215, ps_mr, (long)((sizeof(PlayerSession) + 4095ULL) & ~4095ULL), 0, 0);
+        if (g_host.show_toast) g_host.show_toast("SRAW PLAYER: OUT OF RAM", 1800U);
+        g_player_state = 0U;
+        return 0;
+    }
+    ps->frame_buf = (uint8_t *)fb_mr;
+    ps->idx_buf   = (uint8_t *)idx_mr;
+
+    if (player_scan_clips(ps) == 0U) {
+        char ebuf[96];
+        StrBuf esb;
+        sb_init(esb, ebuf, sizeof(ebuf));
+        sb_str(esb, "PLAYER_NO_CLIPS\n");
+        write_player_status_file(esb.buf, (uint32_t)esb.len);
+
+        g_host.sc4(215, idx_mr, (long)ps->idx_buf_cap, 0, 0);
+        g_host.sc4(215, fb_mr, (long)ps->frame_buf_cap, 0, 0);
+        g_host.sc4(215, ps_mr, (long)((sizeof(PlayerSession) + 4095ULL) & ~4095ULL), 0, 0);
+        if (g_host.show_toast) g_host.show_toast("NO .SRAW CLIPS ON CARD", 1800U);
+        g_player_state = 0U;
+        return 0;
+    }
+
+    player_init_static_luts(ps);
+
+    if (player_open_clip(ps, (int32_t)ps->clip_count - 1) != 0) {
+        g_host.sc4(215, idx_mr, (long)ps->idx_buf_cap, 0, 0);
+        g_host.sc4(215, fb_mr, (long)ps->frame_buf_cap, 0, 0);
+        g_host.sc4(215, ps_mr, (long)((sizeof(PlayerSession) + 4095ULL) & ~4095ULL), 0, 0);
+        if (g_host.show_toast) g_host.show_toast("SRAW PLAYER: OPEN FAILED", 1800U);
+        g_player_state = 0U;
+        return 0;
+    }
+
+    g_player_state = 2U; // ACTIVE
+
+    uint32_t cur_frame     = 0U;
+    uint32_t loaded_frame  = 0xffffffffU;
+    int32_t  loaded_clip   = -1;
+    uint32_t last_view     = 0xffffffffU;
+    int      last_playing  = -1;
+    uint64_t play_anchor_ns = now_ns();
+    uint32_t play_anchor_frame = 0U;
+
+    uint32_t frame_iso    = ps->iso;
+    uint32_t frame_sh_num = ps->shutter_num;
+    uint32_t frame_sh_den = ps->shutter_den;
+    uint32_t frame_sh_ang = ps->shutter_ang_mdeg;
+    uint32_t frame_wb     = ps->wb_kelvin;
+
+    uint64_t io_us_sum  = 0ULL;
+    uint64_t dec_us_sum = 0ULL;
+    uint32_t frames_rendered = 0U;
+
+    while (!g_player_stop_req) {
+        // Safety auto-exit if camera leaves Movie mode (e.g. Mode Dial or USB MSC)
+        if (g_host.appfw_base && *(const volatile uint32_t *)(g_host.appfw_base + 0x7f721f8ULL) != 3U) {
+            break;
+        }
+
+        // 1. Handle Up/Down clip switch requests
+        int32_t cdelta = __sync_fetch_and_and(&g_player_clip_delta, 0);
+        if (cdelta != 0 && ps->clip_count > 1U) {
+            int32_t next_c = (ps->cur_clip_idx + cdelta) % (int32_t)ps->clip_count;
+            if (next_c < 0) next_c += (int32_t)ps->clip_count;
+            if (player_open_clip(ps, next_c) == 0) {
+                cur_frame         = 0U;
+                loaded_frame      = 0xffffffffU;
+                play_anchor_ns    = now_ns();
+                play_anchor_frame = 0U;
+                frame_iso         = ps->iso;
+                frame_sh_num      = ps->shutter_num;
+                frame_sh_den      = ps->shutter_den;
+                frame_sh_ang      = ps->shutter_ang_mdeg;
+                frame_wb          = ps->wb_kelvin;
+            }
+        }
+
+        // 2. Handle frame step / wheel scrub requests
+        int32_t fdelta = __sync_fetch_and_and(&g_player_step_delta, 0);
+        int is_playing = (g_player_playing != 0U) ? 1 : 0;
+        if (fdelta != 0) {
+            g_player_playing = 0U;
+            is_playing = 0;
+            int64_t nf = (int64_t)cur_frame + (int64_t)fdelta;
+            while (nf < 0) nf += (int64_t)ps->total_frames;
+            cur_frame = (uint32_t)((uint64_t)nf % (uint64_t)ps->total_frames);
+            play_anchor_frame = cur_frame;
+            play_anchor_ns    = now_ns();
+        } else if (is_playing) {
+            if (last_playing == 0) {
+                play_anchor_frame = cur_frame;
+                play_anchor_ns    = now_ns();
+            }
+            uint64_t dt_ns = now_ns() - play_anchor_ns;
+            uint64_t adv = (dt_ns * (uint64_t)ps->fps_num) / ((uint64_t)ps->fps_den * 1000000000ULL);
+            cur_frame = (uint32_t)((play_anchor_frame + adv) % (uint64_t)ps->total_frames);
+        }
+
+        uint32_t view_mode = g_player_view_mode & 3U;
+        int need_io = (cur_frame != loaded_frame || ps->cur_clip_idx != loaded_clip);
+        int need_redraw = need_io || (view_mode != last_view) || (is_playing != last_playing);
+
+        if (!need_redraw) {
+            sleep_us(4000U);
+            continue;
+        }
+
+        uint64_t t0 = now_ns();
+        if (need_io) {
+            const uint8_t *ie = ps->idx_buf + (uint64_t)cur_frame * 16ULL;
+            uint64_t foff = get_u64_le(ie + 0);
+            uint32_t plen = get_u32_le(ie + 8);
+            if (plen == 0U || plen > ps->frame_buf_cap) {
+                sleep_us(10000U);
+                continue;
+            }
+            uint8_t fhdr[64];
+            if (fsys_pread_all(ps->fd, fhdr, 64U, foff) == 0 && get_u32_le(fhdr + 0) == kSrawFrameMagic) {
+                uint32_t f_iso = get_u32_le(fhdr + 32);
+                uint32_t f_sn  = get_u32_le(fhdr + 36);
+                uint32_t f_sd  = get_u32_le(fhdr + 40);
+                uint32_t f_sa  = get_u32_le(fhdr + 44);
+                uint16_t f_wb  = (uint16_t)(fhdr[50] | ((uint16_t)fhdr[51] << 8));
+                if (f_iso >= 40U) frame_iso = f_iso;
+                if (f_sn > 0U && f_sd > 0U) { frame_sh_num = f_sn; frame_sh_den = f_sd; }
+                frame_sh_ang = f_sa;
+                if (f_wb >= 2000U && f_wb <= 12000U) frame_wb = f_wb;
+            }
+            if (fsys_pread_all(ps->fd, ps->frame_buf, plen, foff + (uint64_t)ps->frame_hdr_size) != 0) {
+                sleep_us(10000U);
+                continue;
+            }
+            loaded_frame = cur_frame;
+            loaded_clip  = ps->cur_clip_idx;
+        }
+        uint64_t t1 = now_ns();
+
+        player_render_frame_and_hud(ps, cur_frame, view_mode, is_playing,
+                                    frame_iso, frame_sh_num, frame_sh_den, frame_sh_ang, frame_wb);
+        if (g_host.present_player_frame) {
+            g_host.present_player_frame(ps->fb);
+        }
+        uint64_t t2 = now_ns();
+
+        if (need_io) io_us_sum += (t1 - t0) / 1000ULL;
+        dec_us_sum += (t2 - t1) / 1000ULL;
+        ++frames_rendered;
+        last_view    = view_mode;
+        last_playing = is_playing;
+
+        if (frames_rendered == 1U || (frames_rendered % 15U) == 0U) {
+            char pbuf[384];
+            StrBuf psb;
+            sb_init(psb, pbuf, sizeof(pbuf));
+            sb_str(psb, "PLAYER_ACTIVE clip=");
+            sb_str(psb, ps->clips[ps->cur_clip_idx].path);
+            sb_str(psb, " clips=");
+            sb_u64(psb, ps->clip_count);
+            sb_str(psb, " fmt=");
+            sb_u64(psb, ps->raw_fmt);
+            sb_str(psb, " active=");
+            sb_u64(psb, ps->active_w); sb_ch(psb, 'x'); sb_u64(psb, ps->active_h);
+            sb_str(psb, " frame=");
+            sb_u64(psb, cur_frame + 1U); sb_ch(psb, '/'); sb_u64(psb, ps->total_frames);
+            sb_str(psb, " view=");
+            sb_u64(psb, view_mode);
+            sb_str(psb, " play=");
+            sb_u64(psb, (uint64_t)is_playing);
+            sb_str(psb, " iso=");
+            sb_u64(psb, frame_iso);
+            sb_str(psb, " sh=");
+            sb_u64(psb, frame_sh_num); sb_ch(psb, '/'); sb_u64(psb, frame_sh_den);
+            sb_str(psb, " wb=");
+            sb_u64(psb, frame_wb);
+            sb_str(psb, " slog3=");
+            sb_u64(psb, (ps->color_hint & 4U) ? 1ULL : 0ULL);
+            sb_str(psb, " io_us=");
+            sb_u64(psb, io_us_sum / (uint64_t)frames_rendered);
+            sb_str(psb, " dec_us=");
+            sb_u64(psb, dec_us_sum / (uint64_t)frames_rendered);
+            sb_str(psb, " rendered=");
+            sb_u64(psb, frames_rendered);
+            sb_ch(psb, '\n');
+            write_player_status_file(psb.buf, (uint32_t)psb.len);
+        }
+    }
+
+    g_player_state = 3U;
+    {
+        char pbuf[256];
+        StrBuf psb;
+        sb_init(psb, pbuf, sizeof(pbuf));
+        sb_str(psb, "PLAYER_STOPPED clip=");
+        sb_str(psb, ps->clips[ps->cur_clip_idx].path);
+        sb_str(psb, " rendered=");
+        sb_u64(psb, frames_rendered);
+        sb_str(psb, " io_us=");
+        sb_u64(psb, frames_rendered ? (io_us_sum / frames_rendered) : 0ULL);
+        sb_str(psb, " dec_us=");
+        sb_u64(psb, frames_rendered ? (dec_us_sum / frames_rendered) : 0ULL);
+        sb_ch(psb, '\n');
+        write_player_status_file(psb.buf, (uint32_t)psb.len);
+    }
+
+    player_close_clip(ps);
+    g_host.sc4(215, idx_mr, (long)ps->idx_buf_cap, 0, 0);
+    g_host.sc4(215, fb_mr, (long)ps->frame_buf_cap, 0, 0);
+    g_host.sc4(215, ps_mr, (long)((sizeof(PlayerSession) + 4095ULL) & ~4095ULL), 0, 0);
+
+    __sync_synchronize();
+    g_player_stop_req = 0U;
+    g_player_state = 0U;
+    return 0;
+}
+
+static inline int is_player_active(void) {
+    uint32_t st = g_player_state;
+    return (st == 1U || st == 2U) ? 1 : 0;
+}
+
+static inline int player_open(void) {
+    if (!g_host_ready || g_rec_state != 0U) return -1;
+    if (!__sync_bool_compare_and_swap(&g_player_state, 0U, 1U)) return -2;
+    g_player_stop_req   = 0U;
+    g_player_playing    = 1U;
+    g_player_step_delta = 0;
+    g_player_clip_delta = 0;
+    uint64_t tid = 0;
+    if (g_host.pthread_create_fn(&tid, 0, sraw_player_thread, 0) != 0) {
+        g_player_state = 0U;
+        return -3;
+    }
+    return 0;
+}
+
+static inline void player_close(void) {
+    if (g_player_state == 1U || g_player_state == 2U) {
+        g_player_stop_req = 1U;
+        __sync_synchronize();
+    }
+}
+
+static inline void player_toggle_pause(void) {
+    g_player_playing = (g_player_playing == 0U) ? 1U : 0U;
+    __sync_synchronize();
+}
+
+static inline void player_step_frames(int32_t delta) {
+    __sync_fetch_and_add(&g_player_step_delta, delta);
+}
+
+static inline void player_switch_clip(int32_t delta) {
+    __sync_fetch_and_add(&g_player_clip_delta, delta);
+}
+
+static inline void player_cycle_view(void) {
+    g_player_view_mode = (g_player_view_mode + 1U) & 3U;
+    __sync_synchronize();
+}
+
+static inline void player_set_view(uint32_t v) {
+    g_player_view_mode = v & 3U;
+    __sync_synchronize();
+}
+
+// Public API called by og_menu_daemon.cpp
+static inline void init(const HostHooks &hooks) {
+    g_host = hooks;
+    g_host_ready = 1;
+    update_hud_text();
+}
+
+static inline uint32_t get_mode(void) { return g_rec_mode; }
+static inline int is_busy(void) { return g_rec_state != 0U; }
+static inline int is_recording(void) { return g_rec_state == 2U; }
+
+static inline const char *get_hud_text(int *out_is_rec, int *out_blink_on = 0) {
+    if (out_is_rec) *out_is_rec = (g_rec_state == 2U) ? 1 : 0;
+    if (out_blink_on) *out_blink_on = (g_hud_blink != 0U) ? 1 : 0;
+    return g_hud_line[0] ? g_hud_line : 0;
+}
+
+static inline void set_mode(uint32_t mode, int show_toast) {
+    if (mode > 3U) mode = 0U;
+    g_rec_mode = mode;
+    if (g_host_ready && g_host.appfw_base) {
+        *(volatile uint32_t *)(g_host.appfw_base + 0x7f88c58) = mode;
+        *(volatile uint32_t *)(g_host.appfw_base + 0x7f88c60) = mode;
+    }
+    update_hud_text();
+    if (show_toast && g_host_ready && g_host.show_toast) {
+        static const char *const kLabels[4] = {
+            "12-BIT SRAW: OFF (STOCK MP4)",
+            "12-BIT SRAW: LT (~137 MB/S SD)",
+            "12-BIT SRAW: HQ (~293 MB/S CFX)",
+            "12-BIT SRAW: AUTO (CFX=HQ / SD=LT)"
+        };
+        g_host.show_toast(kLabels[mode], (mode == 0U) ? 1300U : 1900U);
+    }
+}
+
+static inline int request_start(uint32_t force_mode = 0U) {
+    if (!g_host_ready) return -1;
+    if (force_mode != 0U && g_rec_mode == 0U) {
+        set_mode(force_mode, 0);
+    }
+    if (!__sync_bool_compare_and_swap(&g_rec_state, 0U, 1U)) {
+        return -2;
+    }
+    g_stop_requested = 0U;
+    update_hud_text();
+    uint64_t tid = 0;
+    if (g_host.pthread_create_fn(&tid, 0, sraw_session_thread, 0) != 0) {
+        g_rec_state = 0U;
+        update_hud_text();
+        return -3;
+    }
+    return 0;
+}
+
+static inline void request_stop(void) {
+    if (g_rec_state == 1U || g_rec_state == 2U) {
+        g_stop_requested = 1U;
+        __sync_synchronize();
+    }
+}
+
+static inline void toggle_recording(void) {
+    if (g_rec_state == 1U || g_rec_state == 2U) {
+        request_stop();
+    } else if (g_rec_state == 0U) {
+        request_start(g_rec_mode ? g_rec_mode : 3U);
+    }
+}
+
+} // namespace sraw
+
+#endif

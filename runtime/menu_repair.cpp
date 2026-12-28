@@ -225,10 +225,42 @@ static void apply_uxc_patches_to_buf(uint8_t *buf, int do_mprotect) {
         replace_uxc_buf_at(buf, 0x0c1d8, 82, "Launches classic 1993 DOOM (E1M1: Hangar) with music & sound effects.", do_mprotect);
         replace_uxc_buf_at(buf, 0x0c230, 68, "Exits DOOM overlay and returns to normal camera display.", do_mprotect);
         replace_uxc_buf_at(buf, 0x0c27c, 60, "Launches classic 1993 DOOM (E1M1: Hangar) on camera screen.", do_mprotect);
+        // Exposure Assist menu (leaf 0x43e) & native Custom Key (0x59e / 0x5b4)
+        replace_uxc_buf_at(buf, 0x09344, 23, "\xee\x99\xa4" "Exposure Assist", do_mprotect);
+        replace_uxc_buf_at(buf, 0x1d164, 13, "False Color", do_mprotect);
+        replace_uxc_buf_at(buf, 0x1d178, 26, "Waveform", do_mprotect);
+        replace_uxc_buf_at(buf, 0x1d198, 51, "FC + Waveform", do_mprotect);
+        replace_uxc_buf_at(buf, 0x092a8, 64, "Turns off False Color and Luma Waveform exposure tools.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x092f0, 78, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x1d1d0, 98, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x22074, 17, "Exposure Assist", do_mprotect);
+        replace_uxc_buf_at(buf, 0x21f70, 74, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.", do_mprotect);
+        // 12-bit SRAW Video menu (repurposed Video Light Mode leaf 0x476 @ 0x58610f8, oid 0xdc0..0xdc3)
+        replace_uxc_buf_at(buf, 0x05fe0, 20, "12-bit SRAW Video", do_mprotect);
+        replace_uxc_buf_at(buf, 0x061ac, 12, "Off (MP4)", do_mprotect);
+        replace_uxc_buf_at(buf, 0x061bc, 12, "SRAW LT", do_mprotect);
+        replace_uxc_buf_at(buf, 0x061cc, 16, "SRAW HQ", do_mprotect);
+        replace_uxc_buf_at(buf, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x060dc, 92, "12-bit SRAW LT (~128 MB/s): full 4240x2832 Open Gate RAW for regular SD cards.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x0613c, 108, "12-bit SRAW HQ (~293 MB/s): 1:1 hardware RDC6 12-bit Bayer for CFexpress Type A cards.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD card.", do_mprotect);
     } else if (lang == 0x0f && buf[0x15a38] == 0x34 && buf[0x15a39] == 0x65) {
         replace_uxc_buf_at(buf, 0x15a3f, 28, "1993 DOOM (E1M1)", do_mprotect);
         replace_uxc_buf_at(buf, 0x15a63, 28, "1993 DOOM (E1M1)", do_mprotect);
         replace_uxc_buf_at(buf, 0x3b750, 34, "Open Gate 3:2 Recording", do_mprotect);
+        replace_uxc_buf_at(buf, 0x10360, 32, "\xee\x99\xa4" "Exposure Assist", do_mprotect);
+        replace_uxc_buf_at(buf, 0x345f8, 26, "False Color", do_mprotect);
+        replace_uxc_buf_at(buf, 0x34618, 51, "Waveform", do_mprotect);
+        replace_uxc_buf_at(buf, 0x34650, 99, "FC + Waveform", do_mprotect);
+        replace_uxc_buf_at(buf, 0x1024c, 134, "Turns off False Color and Luma Waveform exposure tools.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x102d8, 129, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x346b8, 209, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x3d440, 32, "Exposure Assist", do_mprotect);
+        replace_uxc_buf_at(buf, 0x3d228, 158, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.", do_mprotect);
+        replace_uxc_buf_at(buf, 0x0a2e0, 32, "12-bit SRAW Video", do_mprotect);
+        replace_uxc_buf_at(buf, 0x0a614, 28, "Off (MP4)", do_mprotect);
+        replace_uxc_buf_at(buf, 0x0a634, 28, "SRAW LT", do_mprotect);
+        replace_uxc_buf_at(buf, 0x0a654, 20, "SRAW HQ", do_mprotect);
     }
 }
 static int g_pfd[2] = {-1, -1};
@@ -245,9 +277,11 @@ static void try_patch_uxc_cand(uint64_t cand) {
     uint8_t hdr[16];
     if (safe_read_mem(cand, hdr, 16) &&
         hdr[0] == 0x75 && hdr[1] == 0x78 && hdr[2] == 0x63 && hdr[3] == 0x07 &&
-        hdr[10] == 0xe3 && hdr[11] == 0x00 &&
-        safe_read_mem(cand + 0x21100, hdr, 16)) {
-        apply_uxc_patches_to_buf(reinterpret_cast<uint8_t *>(cand), 1);
+        hdr[10] == 0xe3 && hdr[11] == 0x00) {
+        uint32_t probe_off = (hdr[8] == 0x0f) ? 0x3d500U : 0x22100U;
+        if (safe_read_mem(cand + probe_off, hdr, 16)) {
+            apply_uxc_patches_to_buf(reinterpret_cast<uint8_t *>(cand), 1);
+        }
     }
 }
 static void try_patch_bank_obj(uint64_t bank_obj) {
@@ -341,6 +375,10 @@ static void copy14(uint64_t destination, uint64_t source) {
     for (int i = 0; i < 14; ++i)
         *reinterpret_cast<volatile uint8_t *>(destination + i) = *reinterpret_cast<volatile uint8_t *>(source + i);
 }
+static void copy280(uint64_t destination, uint64_t source) {
+    for (int i = 0; i < 280; ++i)
+        *reinterpret_cast<volatile uint8_t *>(destination + i) = *reinterpret_cast<volatile uint8_t *>(source + i);
+}
 static void stage(char code) {
     char message[] = "STAGE 0\n";
     message[6] = code;
@@ -353,14 +391,23 @@ static void patch_custom_tree(uint64_t base, uint64_t node, int depth) {
     /* Tree at appFw + 0x75ab168 is keyed by intId:
      *   0x501 = Var. Shutter Select (rawId 0x517)
      *   0x157 = Var. Shutter Set.   (rawId 0x15a)
+     *   0x52d = Base ISO Switch     (rawId 0x543)
      *   0x574 = Home / BIG6         (rawId 0x58a)
+     *   0x59e = Exposure Assist     (rawId 0x5b4, repurposed Unique ID Display)
      * NOTE: Do NOT unlock 0x502 (Anti-flicker Tv Scan); keeping 0x502 zero ensures
      * Var. Shutter Set. opens the manual frequency screen (scr0061_0101). */
-    if (key == 0x501 || key == 0x157 || key == 0x574) {
+    if (key == 0x501 || key == 0x157 || key == 0x52d || key == 0x574 || key == 0x59e) {
         uint64_t vec_beg = *reinterpret_cast<volatile uint64_t *>(node + 0x28);
         uint64_t vec_end = *reinterpret_cast<volatile uint64_t *>(node + 0x30);
         if (vec_beg > 0x10000UL && vec_end >= vec_beg && (vec_end - vec_beg) == 280UL) {
-            copy14(vec_beg + 0x54, key == 0x574 ? (base + 0x3f0ed6c) : (vec_beg + 0x46));
+            if (key == 0x59e) {
+                copy280(vec_beg, base + 0x3ec2908); // Match Zebra/Peaking assignability across all buttons & modes
+            } else {
+                uint64_t src = (key == 0x574) ? (base + 0x3f0ed6c)
+                             : (key == 0x52d) ? (base + 0x3f1a5dc)
+                             : (vec_beg + 0x46);
+                copy14(vec_beg + 0x54, src);
+            }
         }
     }
     patch_custom_tree(base, *reinterpret_cast<volatile uint64_t *>(node + 0x10), depth + 1);
@@ -527,6 +574,9 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
             writable(base, 0x3f0ee88, 3);
             copy14(base + 0x3f0ee88, base + 0x3f0ed6c);
             sc4(226, (base + 0x3f0ee88) & ~0xfffUL, 0x1000, 1, 0);
+            writable_range(base, 0x3e9e1ac, 280, 3);
+            copy280(base + 0x3e9e1ac, base + 0x3ec2908);
+            writable_range(base, 0x3e9e1ac, 280, 1);
             stage('2');
             /* Patch runtime multimap tree at appFw + 0x75ab168 (root ptr at +0x75ab178) */
             patch_custom_tree(base, *reinterpret_cast<volatile uint64_t *>(base + 0x75ab178), 0);
@@ -718,6 +768,47 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
             unlock_opt_range(base, 0x3f8d038, 16);
             unlock_cap_zero(base, cap_sink, 0x55223a8, 17, 0x7f84cd4, 0x0001ffffU);
 
+            // Unlock Exposure Assist menu leaf (lid 0x43e @ 0x5863548 in Setup -> Display Option)
+            // with 4 options (Off, False Color, Waveform, FC + Waveform) by patching the 4 unused
+            // hidden option structs (oid 0x31d..0x320 @ 0x3f825b8..0x3f82738) IN PLACE so Sony's
+            // boot-time g_opt_map RB-tree, flat_opt_table, and leaf->opt_ptr all point to the exact
+            // same 4 structs, plus native Custom Key (rawId 0x5b4 @ 0x58c17e0).
+            {
+                uint64_t opt_base = base + 0x3f825b8UL;
+                const uint32_t assist_uxc[4] = {0x0200a00fU, 0x021c6c6dU, 0x021c6c6eU, 0x021c6c70U};
+                writable_range(base, 0x3f825b8, 0x200, 7);
+                for (uint32_t k = 0; k < 4; ++k) {
+                    uint8_t *dst = reinterpret_cast<uint8_t *>(opt_base + k * 0x80UL);
+                    const uint8_t *src = reinterpret_cast<const uint8_t *>(base + 0x3f8ed38);
+                    for (uint32_t j = 0; j < 0x80U; ++j) dst[j] = src[j];
+                    *reinterpret_cast<uint32_t *>(dst + 0x00) = 0x31dU + k;
+                    *reinterpret_cast<uint32_t *>(dst + 0x04) = 0x31dU + k;
+                    *reinterpret_cast<uint32_t *>(dst + 0x08) = assist_uxc[k];
+                    *reinterpret_cast<uint32_t *>(dst + 0x10) = (k == 0) ? 0x021c63c7U : 0x021c63c8U;
+                    *reinterpret_cast<uint32_t *>(dst + 0x34) = k;
+                    *reinterpret_cast<uint32_t *>(dst + 0x74) = 0x001202daU + k;
+                    for (int m = 0; m < 20; ++m)
+                        *reinterpret_cast<uint16_t *>(dst + 0x44 + m * 2) = 1;
+                }
+                writable_range(base, 0x3e2e050, 0x20, 3);
+                for (uint32_t k = 0; k < 4; ++k)
+                    *reinterpret_cast<volatile uint32_t *>(base + 0x3e2e054 + k * 8) = 0x042bU;
+                writable_range(base, 0x3e2e050, 0x20, 1);
+                writable_range(base, 0x504bf20, 0x40, 3);
+                for (uint32_t k = 0; k < 4; ++k)
+                    *reinterpret_cast<volatile uint64_t *>(base + 0x504bf20 + k * 0x10) = opt_base + k * 0x80UL;
+                writable_range(base, 0x5079e58, 0x20, 3);
+                for (uint32_t k = 0; k < 4; ++k)
+                    *reinterpret_cast<volatile uint64_t *>(base + 0x5079e58 + k * 8) = base + 0x1bdf304;
+                unlock_leaf_clean(base, 0x5863548, 1, 1);
+                *reinterpret_cast<volatile uint32_t *>(base + 0x5863548 + 0x0c) = 0x021c6c72U;
+                *reinterpret_cast<volatile uint32_t *>(base + 0x5863548 + 0x54) = 4U;
+                *reinterpret_cast<volatile uint64_t *>(base + 0x5863548 + 0x58) = opt_base;
+                if (*reinterpret_cast<volatile uint32_t *>(base + 0x7f88688) > 3U)
+                    *reinterpret_cast<volatile uint32_t *>(base + 0x7f88688) = 0U;
+            }
+            unlock_leaf_clean(base, 0x58c17e0, 1, 1); // Exposure Assist native Custom Key (rawId 0x5b4)
+
             const uint32_t still_log_pointers[] = {0x550f058, 0x550f068, 0x550f070, 0x550f078, 0x550f080};
             for (uint32_t ptr : still_log_pointers) {
                 writable(base, ptr, 3);
@@ -727,7 +818,7 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
 
             // Capability tables for newly unlocked Cinema Line / Alpha 1 / FX3 features
             unlock_cap_zero(base, cap_sink, 0x54fdf28, 3, 0x7f83514, 0x00000003U); // Embed LUT File (On / Off)
-            unlock_cap_table(base, 0x5502e18, 4, 0x7f88c74); // Video Light Mode
+            unlock_cap_zero(base, cap_sink, 0x5502e18, 4, 0x7f88c74, 0x0000000fU); // 12-bit SRAW Video (Off / Slot 1 / Slot 2 / Auto)
             unlock_cap_table(base, 0x55144c8, 7, 0x7f888b4); // 4ch Audio Monitoring
             unlock_cap_table(base, 0x54fab30, 2, 0x7f88bd4); // 4ch Audio Output
             unlock_cap_table(base, 0x552bed0, 2, 0x7f88734); // Display File Name
@@ -776,8 +867,12 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
             reinterpret_cast<uint8_t *>(base + 0x7597ea8 + 0x15a * 0x18)[3] = 0;
             leaf_cache_entry(base, 0x517, 0);
             reinterpret_cast<uint8_t *>(base + 0x7597ea8 + 0x517 * 0x18)[3] = 0;
+            leaf_cache_entry(base, 0x543, 0);
+            reinterpret_cast<uint8_t *>(base + 0x7597ea8 + 0x543 * 0x18)[3] = 0;
             leaf_cache_entry(base, 0x58a, 0);
             reinterpret_cast<uint8_t *>(base + 0x7597ea8 + 0x58a * 0x18)[3] = 0;
+            leaf_cache_entry(base, 0x5b4, 0);
+            reinterpret_cast<uint8_t *>(base + 0x7597ea8 + 0x5b4 * 0x18)[3] = 0;
             leaf_cache_entry(base, 0x09a, base + 0x75564e0 + 0x241 * 0x18);
             leaf_cache_entry(base, 0x09c, base + 0x75564e0 + 0x244 * 0x18);
             leaf_cache_entry(base, 0x09e, base + 0x75564e0 + 0x24c * 0x18);
@@ -851,6 +946,8 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
             activate_leaf_and_opts(base, 0x1c8, 0x74f, 20);  // Exposure Index (Base ISO 12800)
             activate_leaf_and_opts(base, 0x1b9, 0x607, 2);   // Shutter Mode (Speed / Angle)
             activate_leaf_and_opts(base, 0x1bb, 0x652, 29);  // Angle (64F..2F, 360.0..5.6)
+            activate_leaf_and_opts(base, 0x43e, 0x31d, 4);   // Exposure Assist (Off / False Color / Waveform / FC + Waveform)
+            activate_leaf_and_opts(base, 0x476, 0xdc0, 4);   // 12-bit SRAW Video (Off / Slot 1 / Slot 2 / Auto)
             for (uint32_t oid = 0x5c7; oid <= 0x5d6; ++oid)  // All 16 Aspect Markers on stock lid 0x1a4
                 activate_cache_entry(base, 0x75564e0, oid, 0, 0);
             // Ensure duplicate Aspect Marker leaf (0x1a5) stays hidden

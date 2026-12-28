@@ -43,8 +43,8 @@ runtime/big6_key_hook.so: runtime/big6_key_hook.cpp runtime/big6_key_hook.s
 runtime/og_menu_loader.so: runtime/og_menu_loader.cpp
 	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@
 
-runtime/og_menu_daemon_v15.so: runtime/og_menu_daemon.cpp runtime/cp_og_patches.h runtime/og_2560_patches.h
-	$(CLANGXX) $(CXXFLAGS) -fno-builtin -Wl,-soname,libOgMenuDaemon.so -Wl,-init,_init -Wl,--unresolved-symbols=ignore-all $< -o $@
+runtime/og_menu_daemon_v15.so: runtime/og_menu_daemon.cpp runtime/cp_og_patches.h runtime/og_2560_patches.h runtime/exposure_assist_core.h runtime/sraw_recorder.h
+	$(CLANGXX) $(CXXFLAGS) -ffreestanding -fno-builtin -Wl,-init,_init -Wl,--unresolved-symbols=ignore-all $< -o $@
 
 runtime/og_3840x2560_patch.so: runtime/og_3840x2560_patch.cpp runtime/og_2560_patches.h
 	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@

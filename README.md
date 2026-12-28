@@ -1,6 +1,6 @@
 # a7s3-plus
 
-**Full-Sensor 3:2 Open Gate Video, Cinema Menu Unlocks & Classic 1993 DOOM for Sony A7S III (`ILCE-7SM3`, Firmware `5.01`)**
+**Full-Sensor 3:2 Open Gate Video, 12-bit Compressed Bayer `.SRAW` Recording + In-Camera `.SRAW` Player + Premiere Pro Importer (`Source Settings…` Live Metal Preview, RGB Waveform & 3D LUT), Gyroflow `.gcsv` Export, NEON Hardware Exposure Assist, Cinema Menu Unlocks & 1993 DOOM for Sony A7S III (`ILCE-7SM3`, Firmware `5.01`)**
 
 ![Full-Sensor 3:2 Open Gate Signal Chain](docs/media/hero-sensor-3x2.svg)
 
@@ -32,7 +32,26 @@
    - **Variable Shutter (Fine Anti-Flicker Decimal Shutter) in Movie Mode:** unlocks `Var. Shutter` / `Var. Shutter Set.` menu items, `Custom Key Setting` bindings (`Var. Shutter Select` / `Var. Shutter Set.`), live decimal `60.0` readout (suppressing the duplicate RTOS OSD), and fine rear-wheel stepping during video shooting.
    - **FX3 BIG6 Cinema Home Screen:** unlocks `"Home"` in `Custom Key Setting` (NVRAM `0x0b70`) and includes `big6_key_hook.so` (`0x114 -> 0x187`) so pressing the assigned Custom Key (or swiping down) opens BIG6 immediately.
    - **Anti-Dust Shutter When Power OFF & 24.00p Modal Bypass:** unlocks hidden body features and suppresses confirmation popups when switching DCI/UHD frame rates.
-4. **Bonus Easter Egg: Playable 1993 DOOM (`E1M1`) on Bionz XR**
+4. **Full-VSync Hardware OSD Exposure Assist (`ARRI False Color` & `Luma Waveform`)**
+   - Injects a live **`Exposure Assist`** menu item (`Off` / `ARRI False Color` / `Luma Waveform` / `False Color + Waveform`) directly inside Sony's native camera menu.
+   - Maps shared `DMM 0x192` as Write-Back Cached DRAM (`/dev/mem` without `O_SYNC` + explicit `dc civac` invalidation) and processes `640 × 360` UYVY Live View frames through hand-vectorized **ARM64 NEON SIMD** ARRI False Color and Luma Waveform kernels (`RND = 4.04 ms` False Color, `11.07 ms` simultaneous False Color + Waveform).
+   - Uses a lock-free **triple-buffered VSync presenter** (`hook_fbrm_swap`) with **per-64B-cacheline dirty `dc cvac` D-cache flushing** (`WO = 29/30` steady-state write-only updates) to sustain **31.7+ FPS** (100% of 30p Live View VSync, `2.6×` faster than early uncached overlays) with zero MENU ghosting and calibrated **S-Log3 / Cine EI** vs **Rec.709 / PP Off** IRE curves.
+5. **In-Camera 12-bit Compressed Bayer RAW Video Recording (`.SRAW` v3 + 48 kHz BWF `.WAV`, CFexpress & Regular SD Cards)**
+   - Captures hardware **BIONZ XR `RDC6` 12-bit block-compressed RGGB Bayer** (`128 B` per `64 × 2` tile, `1 byte/pixel`, `4288 × 2848` physical / **`4240 × 2832` active Open Gate `3:2`**, or `4240 × 2392` `16:9`) directly from `CP CAMLV` dual ping-pong DDR rings (`0x0119c1e8`, stride `136`) with zero CP firmware code modifications.
+   - **Dual Quality Modes (`SRAW LT` / `SRAW HQ` / `Auto`):**
+     - **`SRAW LT` (`RDC4`, `60 B` per `64 × 2` tile, `2.13:1` visually lossless `~62.9 dB` S-Log3 PSNR / `70.6 dB` full 4-bit Green):** 4-core **ARM64 NEON** (`CPU 0..3` lock-free work-stealing) compressed-domain Bayer transcoder recording continuous, zero-drop full-resolution **`4240 × 2832` Open Gate `3:2` 12-bit RAW at `~137 MB/s`** (`23.976p`) / `~143 MB/s` (`25p`, `tot_us = 36.0 ms < 40.0 ms`, `drops = 0`, `tears = 0`) — or `4240 × 2392` `16:9` at `~116 MB/s` — directly onto regular UHS-II **SD cards**!
+     - **`SRAW HQ` (`RDC6`, `128 B` per `64 × 2` tile, `~293 MB/s` @ 24p Open Gate):** bit-exact `1:1` hardware BIONZ XR `RDC6` capture for **CFexpress Type A** cards.
+     - **`Auto`:** automatically inspects Sony's `mpr` slot table and selects **`SRAW HQ`** on CFexpress Type A cards and **`SRAW LT`** on SD cards.
+   - **Zero-Tear Dual-Slot VSYNC Capture + Pre-Faulted 64 MiB Ring + 4 MiB VPG Card Writer + Cinema Line REC HUD:** verifies `256 B` FNV-1a head stability before and after full-frame PCIe DMA, pre-faults anonymous RAM pages during arming for zero minor page-fault stalls, renders a `< 0.1 ms` Cinema Line `SRAW REC` top tally bar + pulsing tally badge (`REC LT 4.2K MM:SS MB/S 48K 0-DRP`), and streams `4 MiB`-aligned chunks directly via `libInfraFsys.so` (`Fsys_EnterMovieRec` + `Fsys_PGEnter`) with `O(1)` `A7M4INDX` + `A7S3AUDX` footer indices and `FRM3` + `AUD3` power-loss recovery.
+   - **Unlimited Streaming 48 kHz 16-bit Stereo Audio (`AUD3` + Companion BWF `.WAV`):** captures uncompressed PCM audio via Sony's `ADT` dataflow router (`0x827F0741`) into a lock-free `16 MiB` circular SPSC ring and interleaves `AUD3` packets directly inside the single sequential `.SRAW` `4 MiB` VPG stream (`+0.13%` bitrate, zero extra SD-card seeks, continuous audio up to **45+ minutes** per take even across sudden power loss), while also writing a sample-aligned EBU Tech 3285 `bext` Broadcast `.WAV` companion file on stop for takes up to `87s`.
+   - **Live Camera Exposure Metadata & Hardware-Timed IMU Telemetry:** embeds real live **ISO / Cine EI**, **Shutter Speed & Shutter Angle**, **White Balance Kelvin**, **S-Log3** color state (`color_hint`), and per-frame hardware-timestamped **IMU telemetry** inside `.SRAW` v3 headers & `FRM3` packets for CinemaDNG EXIF tags and **Gyroflow v1.3 `.gcsv`** export.
+   - **In-Camera 12-bit `.SRAW` Video Player (`SRAW Playback`):** pressing physical **`PLAYBACK`** in Movie mode while `12-bit SRAW Video` is enabled opens a full-screen real-time `.SRAW` video player (`SRAW LT` `RDC4`, `SRAW HQ` `RDC6`, and `RAW16`) directly on the A7S III LCD/EVF with Play/Pause (`OK` / `REC`), frame-by-frame & jog-wheel scrubbing (`Left`/`Right` / Control Dial), clip switching (`Up`/`Down`), and 4 live monitoring modes on `Delete` (`Rec.709`, `S-Log3`, `ARRI False Color`, and `Rec.709 + Luma Waveform`).
+6. **Native macOS Universal Adobe Premiere Pro `.SRAW` Importer (`premiere/SRAWImporter.bundle` v1.2.0), CinemaDNG 1.4 & Gyroflow `.gcsv` Exporter**
+   - Universal (`arm64 + x86_64`) C++/Objective-C++ MediaCore Importer plugin for Adobe Premiere Pro & After Effects (`premiere/`), verified live on **Adobe Premiere Pro `27.0`**, shipped as a prebuilt certificate-free ad-hoc macOS Universal `.pkg` installer (`premiere/installer/`) and reproducible from source (`premiere/build_pkg.sh`).
+   - **Interactive `Source Settings…` v1.2.0 RAW Grading Studio & Apple Metal GPU Compute:** right-click any `.SRAW` clip in Premiere Pro → **`Source Settings…`** for a live **60 FPS Apple Metal RAW frame preview**, **RGB phosphor broadcast waveform scope**, **interactive clip frame scrubber**, **`.cube` 3D LUT loader & intensity slider (`0–100%`, hardware `MTLTextureType3D` `RGBA16Float` trilinear sampling on Metal GPU + CPU GCD fallback)**, **Color Space (`Auto`, `Sony S-Log3 / S-Gamut3.Cine`, `Rec.709 Soft-Shoulder`, `Linear Rec.709`)**, **Exposure (`±6.0 EV` in linear 12-bit RAW)**, **White Balance (`As Shot` or custom `2000–12000 K` + `Tint`)**, and **Channel-Correlated Highlight Recovery (`0–100%`)**.
+   - Decodes 12-bit **`RDC4` (`SRAW LT`)**, **`RDC6` (`SRAW HQ`)**, and 16-bit `RAW16` `.SRAW` clips directly on the timeline in **32-bit floating-point** (`BGRA_4444_32f` / `BGRA_4444_32f_Linear` preserving `>1.0f` superwhite highlight headroom) with automatic optical-black cropping (`4288 × 2848 -> 4240 × 2832` Open Gate `3:2`), **Malvar-He-Cutler 5×5** demosaicing, fast `1/2` & `1/4` proxy playback modes, SMPTE ST 12-3 BCD Timecode, Reel metadata, and seamless playback of both unlimited embedded `AUD3` audio and companion Broadcast `.WAV` files.
+   - **Lossless CinemaDNG 1.4 (with EXIF ISO/Shutter), BWF `.WAV` & Gyroflow `.gcsv` CLI/GUI Exporter (`sraw_tool`):** converts `.SRAW` clips into uncompressed 16-bit RGGB **CinemaDNG 1.4** frame sequences + synced Broadcast `.WAV` for **DaVinci Resolve**, **Adobe Camera Raw**, and **After Effects**, and exports **Gyroflow v1.3 `.gcsv`** motion logs (`--export-gcsv`).
+7. **Bonus Easter Egg: Playable 1993 DOOM (`E1M1`) on Bionz XR**
    - Hidden inside **`MENU → Setup → Display Option → 1993 DOOM (E1M1)`**.
    - Renders directly into Sony's `FBRM` hardware OSD framebuffer with physical camera buttons/wheels mapped to movement, strafing, weapon switching, and fire.
 
@@ -131,6 +150,45 @@ python3 tools/opengate_mp4_tool.py tag-3x2 C0001.MP4 -o C0001_3x2.MP4
 python3 tools/opengate_mp4_tool.py ffmpeg-cmd C0001.MP4
 ```
 
+### Adobe Premiere Pro 12-bit `.SRAW` Importer (`SRAWImporter.bundle`)
+
+**Option A — Prebuilt Ad-Hoc Universal macOS Installer (`arm64` + `x86_64`, no Apple Developer account or SDK required):**
+
+An ad-hoc signed Universal `.pkg` installer is included in [`premiere/installer/`](premiere/installer/) (zero personal certificates, installs directly into `/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWImporter.bundle`):
+
+```bash
+# Strips macOS download quarantine and runs the system .pkg installer
+./premiere/installer/install_macos.command
+
+# Or install the ad-hoc .pkg directly via macOS installer CLI
+xattr -dr com.apple.quarantine premiere/installer/SRAWImporter-1.2.0-macOS-Universal-adhoc.pkg 2>/dev/null || true
+sudo installer -pkg premiere/installer/SRAWImporter-1.2.0-macOS-Universal-adhoc.pkg -target /
+```
+
+**Option B — Build `SRAWImporter.bundle` & the `.pkg` Installer Yourself from Source:**
+
+Download the free **Adobe Premiere Pro C++ SDK** from Adobe Developer Console and copy `Examples/Headers` to `premiere/sdk/Headers` (or export `PR_SDK_HEADERS="/path/to/Premiere Pro C++ SDK/Examples/Headers"`):
+
+```bash
+# Build Universal (arm64 + x86_64) ad-hoc signed SRAWImporter.bundle + sraw_tool CLI & run ASan/ABI self-tests
+python3 premiere/build_premiere_plugin.py
+
+# Build and install directly from source into /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore
+sudo python3 premiere/build_premiere_plugin.py --install
+
+# Rebuild the Universal ad-hoc .pkg installer in premiere/installer/
+bash premiere/build_pkg.sh
+
+# Inspect any 12-bit .SRAW clip, export a Rec.709 PPM frame, extract full BWF WAV, export Gyroflow v1.3 .gcsv, or convert to lossless CinemaDNG 1.4 (Resolve / ACR)
+./premiere/build/sraw_tool --info C0001.SRAW
+./premiere/build/sraw_tool --export-ppm C0001.SRAW 0 frame0.ppm
+./premiere/build/sraw_tool --extract-wav C0001.SRAW C0001_full.wav
+./premiere/build/sraw_tool --export-gcsv C0001.SRAW C0001.gcsv
+./premiere/build/sraw_tool --export-dng C0001.SRAW ./C0001_CDNG
+```
+
+> **Tip:** In Premiere Pro, right-click any `.SRAW` clip → **`Source Settings…`** for a live **60 FPS Metal RAW preview**, **RGB phosphor broadcast waveform**, **clip frame scrubber**, **`.cube` 3D LUT loader (`0–100%` blend)**, **Rec.709 / Sony S-Log3 / Linear** color space, **±6 EV RAW Exposure**, **Kelvin / Tint White Balance**, **Highlight Recovery**, and **Apple Metal GPU** acceleration (you can also drop an empty `<clip>.SRAW.slog3` sidecar file next to a clip for automatic S-Log3 default).
+
 ---
 
 ## Developer & Research Bench
@@ -165,6 +223,10 @@ Static Backup NVRAM property definitions (`116` verified `BKID_APP_*` records) a
 | **Cine EI / Cine EI Quick / Base ISO `800 & 12800` / Embed LUT** | **Working (Needs More Field Testing)** | Full Log Shooting stack unlocked with native `VDF CMD 0x0134` (`vdf_set_ei_gain`), exact FX3 `±2 EV` EI ranges, 6 ISO-wheel EI stepper hooks, and `Embed LUT File`; live RAM hooks verified across cold reboot. |
 | **16-Ratio Aspect Markers (`9:16`, `4:5`, `2.39:1`, …)** | **Working** | All 16 ratios unlocked on stock `Aspect Marker` leaf `0x1a4` with duplicate leaf `0x1a5` kept hidden. |
 | **Movie Variable Shutter, BIG6 Home Screen & Power-Off Shutter Unlock** | **Working** | Menu items, Custom Key Setting (`Var. Shutter Select/Set.`, `Home/BIG6`), `C1` → BIG6 key hook, decimal `60.0` readout & rear-wheel stepping. |
+| **Hardware OSD Exposure Assist (`ARRI False Color` & `Luma Waveform`)** | **Working (`31.7+ FPS`)** | Cached-DRAM `DMM 0x192` + `640 × 360` ARM64 NEON + triple-buffered VSync presenter + per-64B-cacheline dirty `dc cvac` flush (`DMA = 5.1 ms`, `RND = 4.0 ms` False Color / `11.1 ms` FC+WFM, zero MENU ghosting, calibrated S-Log3 vs Rec.709 luma). |
+| **In-Camera 12-bit Compressed Bayer `.SRAW` v3 + Live Metadata + Unlimited 48 kHz Audio** | **Working (`SRAW LT` SD & `SRAW HQ` CFexpress)** | Captures `4288 × 2848` (`active 4240 × 2832` Open Gate `3:2`) or `4288 × 2408` (`active 4240 × 2392` `16:9`) 12-bit Bayer from `CP CAMLV` dual ping-pong DDR rings (`0x0119c1e8`) + live ISO/Cine EI, Shutter/Angle, WB Kelvin, S-Log3 & hardware-timed IMU packets + unlimited embedded `AUD3` 48 kHz Stereo PCM audio (and companion BWF `.WAV`) + live Cinema Line `SRAW REC` top tally HUD. **`SRAW LT` (`RDC4`, `60 B/tile`, `~137 MB/s @ 23.976p` / `~143 MB/s @ 25p`, `~62.9 dB` S-Log3 PSNR)** records continuous zero-drop Open Gate 12-bit RAW onto regular UHS-II SD cards; **`SRAW HQ` (`RDC6`, `128 B/tile`, `~293 MB/s`)** records `1:1` hardware RDC6 onto CFexpress Type A; **`Auto`** picks HQ/LT by card type. |
+| **In-Camera 12-bit `.SRAW` Video Player (`SRAW Playback`)** | **Working** | Pressing **`PLAYBACK`** in Movie mode when `12-bit SRAW Video != Off` opens a full-screen real-time `.SRAW` player (`RDC4`, `RDC6`, `RAW16`) on LCD/EVF with Play/Pause (`OK`/`REC`), frame/wheel scrubbing, clip switching (`Up`/`Down`), and 4 monitoring modes on `Delete` (`Rec.709`, `S-Log3`, `ARRI False Color`, `Rec.709 + Luma Waveform`). |
+| **Adobe Premiere Pro `.SRAW` Importer v1.2.0 (`SRAWImporter.bundle`), CinemaDNG & Gyroflow Exporter** | **Working (Verified on Premiere 27.0, Ad-Hoc Universal `.pkg`)** | Universal macOS MediaCore bundle (`arm64 + x86_64`) with interactive **`Source Settings…` v1.2.0** (live 60 FPS Metal preview, RGB broadcast waveform scope, frame scrubber, `.cube` 3D LUT loader, `S-Log3 / S-Gamut3.Cine`, `Rec.709`, `Linear`, `±6 EV` RAW Exposure, `Kelvin / Tint` WB, Highlight Recovery), **Apple Metal GPU Compute** Malvar-He-Cutler 5×5 + `MTLTextureType3D` 3D LUT (`BGRA_4444_32f`), `1/2` & `1/4` proxy decode, SMPTE TC, embedded `AUD3` + `.WAV` audio, **Gyroflow v1.3 `.gcsv`** export (`--export-gcsv`), and lossless **CinemaDNG 1.4** export (`--export-dng`) with EXIF ISO/Shutter for DaVinci Resolve / ACR. |
 | **1993 DOOM (`MENU → Setup → Display Option`)** | **Working** | Playable on LCD/EVF with physical controls. |
 | **Persistence Across Power Off & Battery Pull (`--persist`)** | **Working (Optional)** | Cold-boot verified (`INIT_V26_CINEMA_LINE`) using an atomic single-FIFO reconfigure (`sequence_set_movie_format` + `sequence_restart_ee` + `sequence_change_hdmi_resolution`) followed by a synchronized post-EE `3:2` viewport refresh — opens directly into clean unsquished `3:2` Live View with zero cold-boot or Playback → Movie glitches. Preserves `0.5s` WBI2 fast boot; protected by Auto-Disarm (`boot_tries >= 2`), SD-card `NO_MOD` kill-switch, and clean USB coexistence. Default mode remains 100% volatile RAM. |
 | **High Frame Rates (`100p / 120p`) & S&Q** | **Partial / Untested** | Sensor timing tables (`DrvParam_10`) are tuned for full-sensor readout (`24p / 25p / 30p / 50p / 60p`); switching to `100p/120p` or S&Q may fall back to 16:9 or require toggling Open Gate Off first. |

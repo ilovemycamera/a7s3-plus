@@ -44,6 +44,7 @@ from stand import complete, read_file, write_file, unmount_pmhome, run_script, L
 from pmca.commands.usb import senserShellCommand
 
 ENABLE_PERSISTENT = '--persistent' in sys.argv
+FORCE_RELOAD = '--reload' in sys.argv
 pos_args = [a for a in sys.argv[1:] if not a.startswith('--')]
 ARG = pos_args[0] if pos_args else 'doom'
 if ARG == 'all':
@@ -127,10 +128,10 @@ def load_one_so(camera, so_path: Path, wait_s: float = 2.5):
 def ensure_base_loaded(camera):
     ram_chk = run_script(
         camera,
-        'grep -q og_menu_daemon /proc/*/maps 2>/dev/null && cat /tmp_wbshd/menu_repair_ram.ok 2>/dev/null || true',
+        'P=$(pidof im.elf); [ -n "$P" ] && grep -q menu_repair /proc/$P/maps 2>/dev/null && cat /tmp_wbshd/menu_repair_ram.ok 2>/dev/null || true',
         wait=0.8,
     ).strip()
-    if ram_chk == '1' and ARG not in ('base', 'og_menu', 'dci4k', 'dci3_rec', 'modee011_rec', 'mode5020_rec', 'sethd', 'fhd6', 'fhd6_rec'):
+    if ram_chk == '1' and ARG not in ('base', 'dci4k', 'dci3_rec', 'modee011_rec', 'mode5020_rec', 'sethd', 'fhd6', 'fhd6_rec'):
         print('Base modules already armed in RAM (/proc/*/maps + /tmp_wbshd/menu_repair_ram.ok), skipping reload')
         return
     if ARG in ('dci4k', 'dci3_rec', 'modee011_rec', 'mode5020_rec'):
@@ -159,9 +160,9 @@ def upload_chunked_gz(camera, gz_path: Path, remote_target: str, expected_size: 
             print(f'{remote_target} already present ({expected_size} bytes), skipping upload')
             return
     data = gz_path.read_bytes()
-    chunk_sz = 65536
+    chunk_sz = 24576  # < 32KB SenserChunkSize so USB-C Smart Hubs never stall on multi-frame ZLP transfers
     chunks = [data[i:i + chunk_sz] for i in range(0, len(data), chunk_sz)]
-    print(f'Uploading {gz_path.name} ({len(data)} bytes in {len(chunks)} chunks of 64KB)...')
+    print(f'Uploading {gz_path.name} ({len(data)} bytes in {len(chunks)} chunks of 24KB)...')
     for idx, ch in enumerate(chunks):
         res = write_file(camera, f'/tmp/jiritsu/gzpart_{idx:03d}', ch)
         if res != b'\x00\x00\x00\x00':
@@ -175,6 +176,24 @@ def upload_chunked_gz(camera, gz_path: Path, remote_target: str, expected_size: 
     print(f'Unpacked -> {out}')
 
 
+def upload_bytes_24k_gz(camera, raw_bytes: bytes, remote_target: str):
+    import gzip
+    gz_d = gzip.compress(raw_bytes, compresslevel=6)
+    chunk_sz = 24576
+    chunks = [gz_d[i:i + chunk_sz] for i in range(0, len(gz_d), chunk_sz)]
+    for idx, ch in enumerate(chunks):
+        res = write_file(camera, f'/tmp/jiritsu/dpart_{idx:03d}', ch)
+        if res != b'\x00\x00\x00\x00':
+            raise RuntimeError(f'daemon chunk {idx} write failed: {res.hex()}')
+    run_script(
+        camera,
+        f'rm -f {remote_target}; cat /tmp/jiritsu/dpart_* | /bin/busybox gunzip -c > {remote_target}; '
+        f'rm -f /tmp/jiritsu/dpart_*; chmod 755 {remote_target}',
+        wait=1.2,
+    )
+    return b'\x00\x00\x00\x00'
+
+
 def runner(camera):
     global ran_ok
     complete(camera)
@@ -184,6 +203,65 @@ def runner(camera):
     bt_log = (read_file(camera, '/proc/snsc_boot_time') or b'').decode('utf-8', 'replace').strip()
     print(f'=== BOOT DIAG: pp_log={pp_log!r} cb_once={cb_once!r} ===\n{bt_log[:600]}\n=== END BOOT DIAG ===')
     write_file(camera, '/tmp/jiritsu/reset_bk.sh', RESET_BK_SH.encode('ascii'))
+
+    def install_persistent_mode():
+        from check_coldboot import COLDBOOT_DIAG_SCRIPT, save_coldboot_report
+        for dst_name, src_name in (
+            ('libcinema_preload.so', 'persistent_preload_v2.so'),
+            ('a7s3_wake_inject', 'a7s3_wake_inject'),
+            ('libcinema_worker.so', 'libcinema_worker.so'),
+            ('libcinema.so', 'persistent_preload.so'),
+            ('libjit_warm.so', 'libjit_warm.so'),
+            ('menu_repair.so', 'menu_repair.so'),
+            ('high_res_display.so', 'high_res_display_v10.so'),
+            ('big6_key_hook.so', 'big6_key_hook.so'),
+            ('og_menu_daemon.so', 'og_menu_daemon_v15.so'),
+        ):
+            p_bytes = (ROOT / 'runtime' / src_name).read_bytes()
+            if len(p_bytes) > 24576:
+                upload_bytes_24k_gz(camera, p_bytes, '/tmp/jiritsu/stage_' + dst_name)
+            else:
+                write_file(camera, '/tmp/jiritsu/stage_' + dst_name, p_bytes)
+            print(f'Staged /tmp/jiritsu/stage_{dst_name} ({len(p_bytes)} bytes)')
+        preload_cmd = (
+            'rm -f /setting/mode/persist_dryrun; '
+            'printf "0\\n" > /setting/mode/boot_tries; '
+            'PID=$(pidof im.elf); '
+            'if [ -n "$PID" ] && grep -q og_menu_daemon /proc/$PID/maps 2>/dev/null; then : > /tmp_wbshd/.a7s3_armed; fi; '
+            'printf "/setting/mode/libcinema_preload.so\\n" > /etc/ld.so.preload && chmod 644 /etc/ld.so.preload /setting/mode/boot_tries; '
+            if ENABLE_PERSISTENT
+            else 'rm -f /etc/ld.so.preload; '
+        )
+        df_out = run_script(
+            camera,
+            'mkdir -p /setting/mode; '
+            'rm -f /etc/ld.so.preload 2>/dev/null; '
+            'rm -f /tmp/adj.elf /tmp/cinema-preload.active /tmp/inj.txt /tmp/ipc.txt /tmp/ipc0f.txt /tmp/jdata.bin /tmp/jiritsumode /tmp/jit_inject.so /tmp/jpath.bin /tmp/libcinema.so /tmp/menu_repair_ram.ok /tmp/out.txt /tmp/persistent-preload.log /tmp/start_out.txt /tmp/uipc_stat_kernel.txt 2>/dev/null; '
+            'rmdir /tmp/a6_mnt /tmp/lib /tmp/log 2>/dev/null; '
+            'chmod 777 /setting/mode 2>/dev/null; '
+            'chmod 666 /setting/mode/* 2>/dev/null; '
+            'rm -f /setting/mode/c3_high_res_hook.so /setting/mode/jit_inject.so /tmp/jiritsu/setting/mode/* 2>/dev/null; '
+            'rmdir /tmp/jiritsu/setting/mode /tmp/jiritsu/setting /tmp/jiritsu/etc 2>/dev/null; '
+            'for f in libcinema_preload.so a7s3_wake_inject libcinema_worker.so libcinema.so libjit_warm.so menu_repair.so high_res_display.so big6_key_hook.so og_menu_daemon.so; do '
+            'rm -f /setting/mode/$f; '
+            'cp /tmp/jiritsu/stage_$f /setting/mode/$f; '
+            'chmod 755 /setting/mode/$f; '
+            'rm -f /tmp/jiritsu/stage_$f; '
+            'done; '
+            'cp /setting/mode/libcinema.so /setting/libcinema.so 2>/dev/null; '
+            + preload_cmd +
+            ': > /setting/mode/preload; '
+            'printf "3\\n" > /setting/mode/dmode; '
+            'chmod 644 /setting/mode/preload /setting/mode/dmode; '
+            '/bin/busybox sync; '
+            'ls -la /setting/mode/ /tmp/jiritsu/doom_a7s3_v17.so /tmp/jiritsu/doom1.wad 2>&1; '
+            'cat /setting/mode/dmode /setting/mode/preload /etc/ld.so.preload 2>&1',
+            wait=2.5,
+        ).strip()
+        print(f'=== PERSISTENT PRELOAD & STORAGE ===\n{df_out}')
+        cb_diag = run_script(camera, COLDBOOT_DIAG_SCRIPT, wait=2.5)
+        save_coldboot_report(cb_diag)
+
     if ARG in ('doom', 'doom_log', 'doom_show', 'doom_hide', 'doom_mode0', 'doom_mode1', 'doom_mode2', 'doom_mode3'):
         if ARG in ('doom_show', 'doom_hide'):
             cmd_ch = 'v' if ARG == 'doom_show' else 'h'
@@ -246,7 +324,7 @@ def runner(camera):
         daemon_path = ROOT / 'runtime' / 'og_menu_daemon_v15.so'
         loader_path = ROOT / 'runtime' / 'og_menu_loader.so'
         if 'NOT_LOADED' in og_loaded and daemon_path.exists() and loader_path.exists():
-            write_file(camera, '/tmp/jiritsu/og_menu_daemon_v15.so', daemon_path.read_bytes())
+            upload_bytes_24k_gz(camera, daemon_path.read_bytes(), '/tmp/jiritsu/og_menu_daemon_v15.so')
             write_file(camera, '/tmp/jiritsu/og-menu-loader.txt', b'PENDING\n')
             write_file(camera, '/tmp/jiritsu/og-menu-daemon.txt', b'PENDING\n')
             load_one_so(camera, loader_path, 3.5)
@@ -254,54 +332,6 @@ def runner(camera):
             print(f'=== OG MENU DAEMON ===\n{dmn_out}')
         else:
             print('og_menu_daemon_v15.so already running in RAM, skipping reload')
-        def install_persistent_mode():
-            from check_coldboot import COLDBOOT_DIAG_SCRIPT, save_coldboot_report
-            for dst_name, src_name in (
-                ('libcinema.so', 'persistent_preload.so'),
-                ('libjit_warm.so', 'libjit_warm.so'),
-                ('menu_repair.so', 'menu_repair.so'),
-                ('high_res_display.so', 'high_res_display_v10.so'),
-                ('og_menu_daemon.so', 'og_menu_daemon_v15.so'),
-            ):
-                p_bytes = (ROOT / 'runtime' / src_name).read_bytes()
-                write_file(camera, '/tmp/jiritsu/stage_' + dst_name, p_bytes)
-                print(f'Staged /tmp/jiritsu/stage_{dst_name} ({len(p_bytes)} bytes)')
-            preload_cmd = (
-                'if ! grep -qa pam_tally /setting/mode/libcinema.so 2>/dev/null; then '
-                'printf "/setting/mode/libcinema.so\\n" > /etc/ld.so.preload && chmod 644 /etc/ld.so.preload; '
-                'else rm -f /etc/ld.so.preload; fi; '
-                if ENABLE_PERSISTENT
-                else 'rm -f /etc/ld.so.preload; '
-            )
-            df_out = run_script(
-                camera,
-                'mkdir -p /setting/mode; '
-                'rm -f /etc/ld.so.preload 2>/dev/null; '
-                'rm -f /tmp/adj.elf /tmp/cinema-preload.active /tmp/inj.txt /tmp/ipc.txt /tmp/ipc0f.txt /tmp/jdata.bin /tmp/jiritsumode /tmp/jit_inject.so /tmp/jpath.bin /tmp/libcinema.so /tmp/menu_repair_ram.ok /tmp/out.txt /tmp/persistent-preload.log /tmp/start_out.txt /tmp/uipc_stat_kernel.txt 2>/dev/null; '
-                'rmdir /tmp/a6_mnt /tmp/lib /tmp/log 2>/dev/null; '
-                'chmod 777 /setting/mode 2>/dev/null; '
-                'chmod 666 /setting/mode/* 2>/dev/null; '
-                'rm -f /setting/mode/c3_high_res_hook.so /setting/mode/jit_inject.so /tmp/jiritsu/setting/mode/* 2>/dev/null; '
-                'rmdir /tmp/jiritsu/setting/mode /tmp/jiritsu/setting /tmp/jiritsu/etc 2>/dev/null; '
-                'for f in libcinema.so libjit_warm.so menu_repair.so high_res_display.so og_menu_daemon.so; do '
-                'rm -f /setting/mode/$f; '
-                'cp /tmp/jiritsu/stage_$f /setting/mode/$f; '
-                'chmod 755 /setting/mode/$f; '
-                'rm -f /tmp/jiritsu/stage_$f; '
-                'done; '
-                'cp /setting/mode/libcinema.so /setting/libcinema.so 2>/dev/null; '
-                + preload_cmd +
-                ': > /setting/mode/preload; '
-                'printf "3\\n" > /setting/mode/dmode; '
-                'chmod 644 /setting/mode/preload /setting/mode/dmode; '
-                '/bin/busybox sync; '
-                'ls -la /setting/mode/ /tmp/jiritsu/doom_a7s3_v17.so /tmp/jiritsu/doom1.wad 2>&1; '
-                'cat /setting/mode/dmode /setting/mode/preload /etc/ld.so.preload 2>&1',
-                wait=2.5,
-            ).strip()
-            print(f'=== PERSISTENT PRELOAD & STORAGE ===\n{df_out}')
-            cb_diag = run_script(camera, COLDBOOT_DIAG_SCRIPT, wait=2.5)
-            save_coldboot_report(cb_diag)
 
         if 'LOADED' in v17_loaded and 'NOT_LOADED' not in v17_loaded:
             install_persistent_mode()
@@ -352,21 +382,39 @@ def runner(camera):
         prev_vdf = (read_file(camera, '/tmp/jiritsu/vdf-log.txt') or b'').decode('ascii', 'replace').strip()
         print(f'=== PREV OG MENU DAEMON LOG ===\n{prev_dmn}')
         print(f'=== PREV VDF LOG ===\n{prev_vdf}')
-        run_script(camera, 'rm -f /tmp/menu_repair_ram.ok /tmp_wbshd/menu_repair_ram.ok', wait=0.5)
+        if not FORCE_RELOAD:
+            run_script(camera, 'rm -f /tmp/menu_repair_ram.ok /tmp_wbshd/menu_repair_ram.ok', wait=0.5)
         ensure_base_loaded(camera)
+        og_loaded = run_script(
+            camera,
+            'P=$(pidof im.elf); [ -n "$P" ] && grep -q og_menu_daemon /proc/$P/maps 2>/dev/null && echo LOADED || echo NOT_LOADED',
+            wait=1.0,
+        ).strip()
         daemon_path = ROOT / 'runtime' / 'og_menu_daemon_v15.so'
         loader_path = ROOT / 'runtime' / 'og_menu_loader.so'
-        res_d = write_file(camera, '/tmp/jiritsu/og_menu_daemon_v15.so', daemon_path.read_bytes())
-        print(f'Uploaded og_menu_daemon_v15.so ({daemon_path.stat().st_size} bytes) -> {res_d.hex()}')
-        write_file(camera, '/tmp/jiritsu/og-menu-loader.txt', b'PENDING\n')
-        write_file(camera, '/tmp/jiritsu/og-menu-daemon.txt', b'PENDING\n')
-        load_one_so(camera, loader_path, 4.5)
-        ldr_out = (read_file(camera, '/tmp/jiritsu/og-menu-loader.txt') or b'').decode('ascii', 'replace').strip()
-        dmn_out = (read_file(camera, '/tmp/jiritsu/og-menu-daemon.txt') or b'').decode('ascii', 'replace').strip()
-        vdf_out = (read_file(camera, '/tmp/jiritsu/vdf-log.txt') or b'').decode('ascii', 'replace').strip()
-        print(f'og-menu-loader.txt: {ldr_out}')
-        print(f'=== OG MENU DAEMON ===\n{dmn_out}')
-        print(f'=== VDF LOG ===\n{vdf_out}')
+        if 'NOT_LOADED' in og_loaded or FORCE_RELOAD:
+            target_remote = (
+                f'/tmp/jiritsu/og_menu_daemon_hot_{int(time.time()) % 100000}.so'
+                if FORCE_RELOAD
+                else '/tmp/jiritsu/og_menu_daemon_v15.so'
+            )
+            run_script(camera, 'rm -f /tmp/jiritsu/og_menu_daemon_hot_*.so /tmp/jiritsu/og_menu_daemon_v2.so /tmp/jiritsu/og_menu_daemon_v3.so /tmp/jiritsu/og_menu_daemon_v4.so /tmp/jiritsu/og_menu_daemon_v5.so /tmp/jiritsu/og_menu_daemon_v6.so /tmp/jiritsu/og_menu_daemon_v7.so /tmp/jiritsu/og_menu_daemon_v8.so /tmp/jiritsu/og_menu_daemon_v9.so /tmp/jiritsu/og_menu_daemon_v10.so /tmp/jiritsu/og_menu_daemon_v11.so /tmp/jiritsu/og_menu_daemon_v12.so /tmp/jiritsu/og_menu_daemon_v13.so /tmp/jiritsu/og_menu_daemon_v14.so', wait=0.8)
+            res_d = upload_bytes_24k_gz(camera, daemon_path.read_bytes(), target_remote)
+            write_file(camera, '/tmp/jiritsu/og_daemon_path', (target_remote + '\n').encode('ascii'))
+            print(f'Uploaded {daemon_path.name} -> {target_remote} ({daemon_path.stat().st_size} bytes) -> {res_d.hex()}')
+            write_file(camera, '/tmp/jiritsu/og-menu-loader.txt', b'PENDING\n')
+            write_file(camera, '/tmp/jiritsu/og-menu-daemon.txt', b'PENDING\n')
+            load_one_so(camera, loader_path, 4.5)
+            ldr_out = (read_file(camera, '/tmp/jiritsu/og-menu-loader.txt') or b'').decode('ascii', 'replace').strip()
+            dmn_out = (read_file(camera, '/tmp/jiritsu/og-menu-daemon.txt') or b'').decode('ascii', 'replace').strip()
+            vdf_out = (read_file(camera, '/tmp/jiritsu/vdf-log.txt') or b'').decode('ascii', 'replace').strip()
+            print(f'og-menu-loader.txt: {ldr_out}')
+            print(f'=== OG MENU DAEMON ===\n{dmn_out}')
+            print(f'=== VDF LOG ===\n{vdf_out}')
+        else:
+            print('og_menu_daemon_v15.so already running in RAM, skipping reload')
+        if ENABLE_PERSISTENT:
+            install_persistent_mode()
         ran_ok = True
         return
     if ARG in ('cp_status', 'cp_apply', 'cp_restore'):
@@ -466,16 +514,19 @@ if __name__ == '__main__':
                 else:
                     print(f'Attempt {attempt} exception: {e}')
                     try:
-                        d = usb.core.find(idVendor=0x054c)
-                        if d:
-                            try:
-                                d.ctrl_transfer(usb.util.CTRL_OUT | usb.util.CTRL_TYPE_VENDOR | usb.util.CTRL_RECIPIENT_OTHER, 1, 0xc800, 0x2855, b'')
-                            except Exception:
-                                pass
-                            try:
-                                d.reset()
-                            except Exception:
-                                pass
+                        for pid in (0x0336, 0x0d16):
+                            d = usb.core.find(idVendor=0x054c, idProduct=pid)
+                            if d:
+                                if pid == 0x0336:
+                                    try:
+                                        d.ctrl_transfer(usb.util.CTRL_OUT | usb.util.CTRL_TYPE_VENDOR | usb.util.CTRL_RECIPIENT_OTHER, 1, 0xc800, 0x2855, b'')
+                                    except Exception:
+                                        pass
+                                try:
+                                    d.reset()
+                                except Exception:
+                                    pass
+                                break
                     except Exception:
                         pass
                     print('Waiting 4.0s before next attempt...')
