@@ -3346,12 +3346,19 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
     sc4(226, (long)(assist_ck_slot & ~0xfffULL), 4096, 3, 0);
     *(void **)assist_ck_slot = (void *)hooked_assist_custom_key_cb;
 
+    volatile uint32_t *guard_ptr = (volatile uint32_t *)(g_appfw_base + 0x7f83494);
+    uint32_t prev_tok = *guard_ptr;
+    bool had_prev_daemon = (prev_tok >= 0x4f474d00U && prev_tok < 0x4f474effU);
+    uint32_t prev_sraw_mode = had_prev_daemon ? *(volatile uint32_t *)(g_appfw_base + 0x7f88c58) : 0U;
+    if (prev_sraw_mode > 3U) prev_sraw_mode = 0U;
+    g_daemon_token = had_prev_daemon ? (prev_tok + 1U) : 0x4f474d32U;
+    *guard_ptr = g_daemon_token;
+    __sync_synchronize();
+
     // Hook 12-bit SRAW Video menu leaf (repurposed Video Light Mode @ 0x58610f8, setter +0x88 = 0x5861180)
     uint64_t sraw_menu_slot = g_appfw_base + 0x5861180;
     sc4(226, (long)(sraw_menu_slot & ~0xfffULL), 4096, 3, 0);
     *(void **)sraw_menu_slot = (void *)hooked_sraw_menu_cb;
-    *(volatile uint32_t *)(g_appfw_base + 0x7f88c58) = 0U;
-    *(volatile uint32_t *)(g_appfw_base + 0x7f88c60) = 0U;
 
     {
         sraw::HostHooks sh;
@@ -3376,6 +3383,9 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
         sh.appfw_base           = g_appfw_base;
         sh.mpr_base             = g_mpr_base;
         sraw::init(sh);
+        if (sraw::get_mode() == 0U && prev_sraw_mode > 0U) {
+            sraw::set_mode(prev_sraw_mode, 0, 1);
+        }
     }
 
     g_assist_mode = 0U;
@@ -3407,12 +3417,6 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
     if (ptr2 > 0x10000ULL) {
         *(volatile uint32_t *)ptr2 = 0U;
     }
-
-    volatile uint32_t *guard_ptr = (volatile uint32_t *)(g_appfw_base + 0x7f83494);
-    uint32_t prev_tok = *guard_ptr;
-    g_daemon_token = (prev_tok >= 0x4f474d00U && prev_tok < 0x4f474effU) ? (prev_tok + 1U) : 0x4f474d32U;
-    *guard_ptr = g_daemon_token;
-    __sync_synchronize();
 
     // Hook libObj.so GRM_screenGetOffBitmap (0x0f46dc) for pre-draw zero-ghosting cleanup and
     // FBRM::Swap (0x0f3e14) for synchronous zero-flicker Exposure Assist compositing.

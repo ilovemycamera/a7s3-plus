@@ -491,6 +491,7 @@ static volatile uint32_t g_mpr_mrec_active         = 0U;
 static volatile uint32_t g_mpr_pg_active           = 0U;
 static volatile uint32_t g_mpr_mp4_active          = 0U;
 static volatile uint64_t g_mpr_mp4_fd              = 0ULL;
+static volatile uint32_t g_mpr_stream_is_rsv       = 0U;
 static volatile uint64_t g_mpr_preopened_fd        = 0ULL;
 static volatile uint32_t g_mpr_has_preopened_fd    = 0U;
 static volatile char     g_mpr_last_drive          = 'A';
@@ -555,14 +556,17 @@ static void log_mpr_event(const char *tag, uint64_t v1, uint64_t v2, const char 
 static int parse_main_clip_mp4_path(const char *path,
                                     char out_sraw[128], char out_wav[128],
                                     char out_clip_name[48], char out_wav_name[48],
-                                    char *out_drive, int *out_is_sd) {
+                                    char *out_drive, int *out_is_sd, int *out_is_rsv) {
     if (!path) return 0;
     uint32_t len = sraw_strlen(path);
     if (len < 9U || len >= 120U) return 0;
-    if (path[len - 4U] != '.' ||
-        ascii_upper(path[len - 3U]) != 'M' ||
-        ascii_upper(path[len - 2U]) != 'P' ||
-        path[len - 1U] != '4') {
+    if (path[len - 4U] != '.') return 0;
+    char e1 = ascii_upper(path[len - 3U]);
+    char e2 = ascii_upper(path[len - 2U]);
+    char e3 = ascii_upper(path[len - 1U]);
+    int is_rsv = (e1 == 'R' && e2 == 'S' && e3 == 'V') ? 1 : 0;
+    int is_mp4 = (e1 == 'M' && e2 == 'P' && e3 == '4') ? 1 : 0;
+    if (!is_rsv && !is_mp4) {
         return 0;
     }
     // Match ONLY main movie clips inside /CLIP/ (never /SUB/ proxy clips!)
@@ -594,8 +598,9 @@ static int parse_main_clip_mp4_path(const char *path,
     sraw_copy(out_wav_name, path + base_pos, base_stem_len);
     sraw_copy(out_wav_name + base_stem_len, ".WAV", 5U);
 
-    *out_drive = drv;
-    *out_is_sd = is_sd;
+    *out_drive  = drv;
+    *out_is_sd  = is_sd;
+    *out_is_rsv = is_rsv;
     return 1;
 }
 
@@ -604,7 +609,9 @@ static uint64_t hook_mpr_fsys_enter_movie_rec(uint64_t a0, uint64_t a1, uint64_t
     ensure_apis_resolved();
     char drv = ascii_upper((char)(a0 & 0xffU));
     if (drv >= 'A' && drv <= 'Z') g_mpr_last_drive = drv;
-    g_mpr_mrec_active = 1U;
+    g_mpr_mrec_active   = 1U;
+    g_mpr_mp4_active    = 0U;
+    g_mpr_stream_is_rsv = 0U;
     __sync_synchronize();
     uint64_t rc = ((FsysRaw8Fn)g_fsys.enter_movie_rec)(a0, a1, a2, a3, a4, a5, a6, a7);
     log_mpr_event("MREC_ENTER", a0 & 0xffU, rc);
@@ -631,18 +638,23 @@ static uint64_t hook_mpr_fsys_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64
     uint64_t *fd_out = (a1 > 0x10000ULL) ? (uint64_t *)a1 : 0;
     uint32_t flags   = (uint32_t)a2;
 
-    if (path && (str_contains_ci(path, "CLIP") || str_contains_ci(path, ".MP4"))) {
+    if (path && (str_contains_ci(path, "CLIP") || str_contains_ci(path, ".MP4") || str_contains_ci(path, ".RSV"))) {
         log_mpr_event("MPR_OPEN", flags, rc, path);
     }
 
-    if ((int)rc == 0 && path && fd_out && (flags & 6U) != 0U && !g_mpr_mp4_active) {
+    // Sony libmpr.so streams XAVC video into /CLIP/Cxxxx.RSV (flags=0x86) and opens/closes a 0-byte
+    // reservation /CLIP/Cxxxx.MP4 (flags=0x0e) immediately at recording start before renaming .RSV -> .MP4 at PG_EXIT.
+    // Trigger on the primary .RSV stream (or .MP4 fallback) while MovieRec/PG is active, and ignore placeholder .MP4 opens/closes!
+    if ((int)rc == 0 && path && fd_out && (flags & 6U) != 0U &&
+        (g_mpr_mrec_active != 0U || g_mpr_pg_active != 0U) && !g_mpr_mp4_active) {
         char sraw_p[128], wav_p[128], cname[48], wname[48];
         char drv = 'A';
-        int is_sd = 1;
-        if (parse_main_clip_mp4_path(path, sraw_p, wav_p, cname, wname, &drv, &is_sd)) {
-            g_mpr_mp4_fd    = *fd_out;
-            g_mpr_mp4_drive = drv;
-            g_mpr_mp4_is_sd = is_sd;
+        int is_sd = 1, is_rsv = 0;
+        if (parse_main_clip_mp4_path(path, sraw_p, wav_p, cname, wname, &drv, &is_sd, &is_rsv)) {
+            g_mpr_mp4_fd        = *fd_out;
+            g_mpr_stream_is_rsv = is_rsv ? 1U : 0U;
+            g_mpr_mp4_drive     = drv;
+            g_mpr_mp4_is_sd     = is_sd;
             sraw_copy(g_mpr_target_sraw_path, sraw_p, sizeof(g_mpr_target_sraw_path));
             sraw_copy(g_mpr_target_wav_path,  wav_p,  sizeof(g_mpr_target_wav_path));
             sraw_copy(g_mpr_target_clip_name, cname,  sizeof(g_mpr_target_clip_name));
@@ -679,6 +691,8 @@ static uint64_t hook_mpr_fsys_open(uint64_t a0, uint64_t a1, uint64_t a2, uint64
 static uint64_t hook_mpr_fsys_pg_exit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                       uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
     ensure_apis_resolved();
+    g_mpr_mp4_active = 0U;
+    __sync_synchronize();
     if (is_recording_simultaneous()) {
         request_stop();
         uint64_t dl = now_ns() + 2800000000ULL;
@@ -696,8 +710,10 @@ static uint64_t hook_mpr_fsys_pg_exit(uint64_t a0, uint64_t a1, uint64_t a2, uin
 static uint64_t hook_mpr_fsys_close(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
     ensure_apis_resolved();
-    int was_target_mp4 = (g_mpr_mp4_active != 0U && a0 == g_mpr_mp4_fd) ? 1 : 0;
-    if (was_target_mp4) {
+    int was_target_stream = (g_mpr_mp4_active != 0U && a0 == g_mpr_mp4_fd) ? 1 : 0;
+    // Never abort simultaneous SRAW while VPG streaming (g_mpr_pg_active) is still active:
+    // libmpr.so closes placeholder .MP4 FDs at take start and calls Fsys_PGExit at actual take end.
+    if (was_target_stream && g_mpr_pg_active == 0U) {
         g_mpr_mp4_active = 0U;
         __sync_synchronize();
         if (is_recording_simultaneous()) {
@@ -705,8 +721,8 @@ static uint64_t hook_mpr_fsys_close(uint64_t a0, uint64_t a1, uint64_t a2, uint6
         }
     }
     uint64_t rc = ((FsysRaw8Fn)g_fsys.close_fn)(a0, a1, a2, a3, a4, a5, a6, a7);
-    if (was_target_mp4) {
-        log_mpr_event("CLOSE_MP4", (uint32_t)a0, rc);
+    if (was_target_stream) {
+        log_mpr_event(g_mpr_stream_is_rsv ? "CLOSE_RSV" : "CLOSE_MP4", (uint32_t)a0, rc);
     }
     return rc;
 }
@@ -4721,11 +4737,62 @@ static inline void player_set_view(uint32_t v) {
     __sync_synchronize();
 }
 
+static inline void save_persisted_rec_mode(uint32_t mode) {
+    if (!g_host_ready || mode > 3U) return;
+    char buf[2];
+    buf[0] = (char)('0' + mode);
+    buf[1] = '\n';
+    long fd = g_host.sc4(56, -100, (long)"/tmp/jiritsu/sraw_mode.cfg", 1 | 64 | 512, 0644);
+    if (fd >= 0) {
+        g_host.sc4(64, fd, (long)buf, 2, 0);
+        g_host.sc4(57, fd, 0, 0, 0);
+    }
+    // Also persist across Power OFF / battery pulls ONLY when Persistence v2 (/setting/mode) is installed
+    long pchk = g_host.sc4(56, -100, (long)"/setting/mode/og_menu_daemon.so", 0, 0);
+    if (pchk >= 0) {
+        g_host.sc4(57, pchk, 0, 0, 0);
+        long pfd = g_host.sc4(56, -100, (long)"/setting/mode/sraw_mode.cfg", 1 | 64 | 512, 0644);
+        if (pfd >= 0) {
+            g_host.sc4(64, pfd, (long)buf, 2, 0);
+            g_host.sc4(57, pfd, 0, 0, 0);
+        }
+    }
+}
+
+static inline uint32_t load_persisted_rec_mode(void) {
+    if (!g_host_ready) return 0U;
+    static const char *const kPaths[2] = {
+        "/tmp/jiritsu/sraw_mode.cfg",
+        "/setting/mode/sraw_mode.cfg"
+    };
+    for (int i = 0; i < 2; ++i) {
+        long fd = g_host.sc4(56, -100, (long)kPaths[i], 0, 0);
+        if (fd >= 0) {
+            char ch = 0;
+            long n = g_host.sc4(63, fd, (long)&ch, 1, 0);
+            g_host.sc4(57, fd, 0, 0, 0);
+            if (n == 1 && ch >= '0' && ch <= '3') {
+                return (uint32_t)(ch - '0');
+            }
+        }
+    }
+    return 0U;
+}
+
 // Public API called by og_menu_daemon.cpp
 static inline void init(const HostHooks &hooks) {
     g_host = hooks;
     g_host_ready = 1;
     init_rdc5_fast_luts();
+    uint32_t saved_mode = load_persisted_rec_mode();
+    g_rec_mode = saved_mode;
+    if (saved_mode > 0U) {
+        save_persisted_rec_mode(saved_mode); // Sync /tmp/jiritsu -> /setting/mode when persistent mode is armed
+    }
+    if (g_host.appfw_base) {
+        *(volatile uint32_t *)(g_host.appfw_base + 0x7f88c58) = saved_mode;
+        *(volatile uint32_t *)(g_host.appfw_base + 0x7f88c60) = saved_mode;
+    }
     install_mpr_fsys_hooks();
     update_hud_text();
 }
@@ -4751,12 +4818,15 @@ static inline const char *get_hud_text(int *out_is_rec, int *out_blink_on = 0) {
     return g_hud_line[0] ? g_hud_line : 0;
 }
 
-static inline void set_mode(uint32_t mode, int show_toast) {
+static inline void set_mode(uint32_t mode, int show_toast, int persist_cfg = 1) {
     if (mode > 3U) mode = 0U;
     g_rec_mode = mode;
     if (g_host_ready && g_host.appfw_base) {
         *(volatile uint32_t *)(g_host.appfw_base + 0x7f88c58) = mode;
         *(volatile uint32_t *)(g_host.appfw_base + 0x7f88c60) = mode;
+    }
+    if (persist_cfg) {
+        save_persisted_rec_mode(mode);
     }
     update_hud_text();
     if (show_toast && g_host_ready && g_host.show_toast) {
