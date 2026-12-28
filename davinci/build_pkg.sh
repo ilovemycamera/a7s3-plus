@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 BUNDLE_ID="org.a7s3plus.resolve.SRAWStudio"
 PKG_ID="org.a7s3plus.resolve.SRAWStudio.pkg"
 MIN_MACOS="${MIN_MACOS:-13.0}"
@@ -45,7 +45,7 @@ verify_macho_universal() {
 
     for arch in arm64 x86_64; do
         local minos
-        minos="$(otool -arch "$arch" -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos /{print $2; exit}')"
+        minos="$(otool -arch "$arch" -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos / && !p{print $2; p=1}')"
         if [ -z "$minos" ]; then
             echo "error: missing LC_BUILD_VERSION minos for $arch in $label" >&2
             exit 1
@@ -254,6 +254,7 @@ else
         "$FINAL_PKG"
 fi
 
+rm -f "$OUT_DIR"/SRAWStudio-Resolve-1.2.0-macOS-Universal-adhoc.pkg* 2>/dev/null || true
 xattr -cr "$FINAL_PKG" 2>/dev/null || true
 PKG_SHA="$(shasum -a 256 "$FINAL_PKG" | awk '{print $1}')"
 printf '%s  %s\n' "$PKG_SHA" "$PKG_BASENAME" > "${FINAL_PKG}.sha256"

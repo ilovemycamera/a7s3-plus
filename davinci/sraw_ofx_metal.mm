@@ -43,11 +43,23 @@ static constexpr float kMtxSensorToSGamut3Cine[9] = {
      0.0150000f, -0.2650000f,  1.2500000f
 };
 
+static constexpr float kMtxSensorPostWbToSGamut3Cine[9] = {
+     1.2200000f, -0.1700000f, -0.0500000f,
+    -0.0900000f,  1.2500000f, -0.1600000f,
+     0.0100000f, -0.2400000f,  1.2300000f
+};
+
 // Calibrated Sony IMX510 Sensor Linear -> Rec.709 (D65)
 static constexpr float kMtxSensorToRec709[9] = {
      1.7180000f, -0.5620000f, -0.1550000f,
     -0.1860000f,  1.6100000f, -0.4240000f,
      0.0010000f, -0.4600000f,  1.4590000f
+};
+
+static constexpr float kMtxSensorPostWbToRec709[9] = {
+     1.5200000f, -0.4100000f, -0.1100000f,
+    -0.1600000f,  1.3800000f, -0.2200000f,
+    -0.0200000f, -0.3800000f,  1.4000000f
 };
 
 // Exact CIE 1931 D65 chromaticity transform:
@@ -90,7 +102,7 @@ static inline float linear_to_acescct(float L) {
     return (std::log2(L) + 9.72f) / 17.52f;
 }
 
-static inline float apply_transfer_cpu(float x, ResolveColorScience cs) {
+static inline float apply_transfer_cpu(float x, ResolveColorScience cs, bool wb_pre = false) {
     switch (cs) {
         case CS_DAVINCI_WG_INTERMEDIATE:
             return linear_to_davinci_intermediate(std::max(-0.007f, x));
@@ -99,7 +111,7 @@ static inline float apply_transfer_cpu(float x, ResolveColorScience cs) {
         case CS_ACESCCT_AP1:
             return linear_to_acescct(std::max(0.0f, x));
         case CS_REC709_SOFT:
-            return sraw::linear_to_rec709_soft(x);
+            return wb_pre ? sraw::linear_to_scinetone(x) : sraw::linear_to_rec709_soft(x);
         case CS_LINEAR_SGAMUT3_CINE:
         default:
             return std::max(0.0f, x);
@@ -289,6 +301,14 @@ inline float linear_to_acescct(float L) {
     return (log2(L) + 9.72f) / 17.52f;
 }
 
+inline float linear_to_scinetone(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float compressed = (x * (1.0f + 0.14f * x)) / (1.0f + 0.86f * x);
+    float g = (compressed < 0.0180539685f) ? (4.5f * compressed)
+                                           : (1.0992968268f * pow(compressed, 0.45f) - 0.0992968268f);
+    return (g <= 1.0f) ? (g * g * (3.0f - 2.0f * g) * 0.20f + g * 0.80f) : g;
+}
+
 inline float linear_to_rec709_soft(float x) {
     if (x <= 0.0f) return 0.0f;
     float xs = (x <= 0.80f) ? x : (0.80f + 0.40f * log(1.0f + (x - 0.80f) / 0.40f));
@@ -296,11 +316,11 @@ inline float linear_to_rec709_soft(float x) {
     return 1.0992968268f * pow(xs, 0.45f) - 0.0992968268f;
 }
 
-inline float apply_oetf(float x, uint cs) {
+inline float apply_oetf(float x, uint cs, bool wb_pre) {
     if (cs == 0u) return linear_to_davinci_intermediate(max(-0.007f, x));
     if (cs == 1u) return linear_to_slog3(max(0.0f, x));
     if (cs == 2u) return linear_to_acescct(max(0.0f, x));
-    if (cs == 3u) return linear_to_rec709_soft(x);
+    if (cs == 3u) return wb_pre ? linear_to_scinetone(x) : linear_to_rec709_soft(x);
     return max(0.0f, x);
 }
 
@@ -371,10 +391,11 @@ kernel void SrawResolveDebayerKernel(
     float g = p.m10 * r_lin + p.m11 * g_lin + p.m12 * b_lin;
     float b = p.m20 * r_lin + p.m21 * g_lin + p.m22 * b_lin;
 
+    bool wb_pre = ((p.flags & 8u) != 0u);
     float3 rgb = float3(
-        apply_oetf(r, p.color_science),
-        apply_oetf(g, p.color_science),
-        apply_oetf(b, p.color_science));
+        apply_oetf(r, p.color_science, wb_pre),
+        apply_oetf(g, p.color_science, wb_pre),
+        apply_oetf(b, p.color_science, wb_pre));
 
     rgb = apply_lut3d(rgb, p, lut_tex, lut_samp);
     dst_rgba[gid.y * p.dst_w + gid.x] = float4(rgb, 1.0f);
@@ -572,26 +593,33 @@ void compute_resolve_color_matrix_and_gains(
         bg /= tint_g;
     }
 
+    float base_iso = static_cast<float>((p.clip_iso >= 50U && p.clip_iso <= 409600U) ? p.clip_iso : 800U);
+    float iso_gain = (p.target_iso >= 50U && p.target_iso <= 409600U) ? (static_cast<float>(p.target_iso) / base_iso) : 1.0f;
+    float sensor_headroom = p.wb_premultiplied ? sraw::kSonySensorBaseLinearScale : 1.0f;
+
     out_rg       = rg;
     out_gg       = gg;
     out_bg       = bg;
-    out_exp_gain = std::exp2(std::clamp(p.exposure_ev, -6.0f, 6.0f));
+    out_exp_gain = sensor_headroom * iso_gain * std::exp2(std::clamp(p.exposure_ev, -6.0f, 6.0f));
     out_hl_rec   = std::clamp(p.highlight_rec, 0.0f, 1.0f);
+
+    const float *sg3_mtx = p.wb_premultiplied ? kMtxSensorPostWbToSGamut3Cine : kMtxSensorToSGamut3Cine;
+    const float *r709_mtx = p.wb_premultiplied ? kMtxSensorPostWbToRec709 : kMtxSensorToRec709;
 
     switch (p.color_science) {
         case CS_DAVINCI_WG_INTERMEDIATE:
-            mul3x3(kMtxSGamut3CineToDaVinciWG, kMtxSensorToSGamut3Cine, out_matrix);
+            mul3x3(kMtxSGamut3CineToDaVinciWG, sg3_mtx, out_matrix);
             break;
         case CS_ACESCCT_AP1:
-            mul3x3(kMtxSGamut3CineToACESAP1, kMtxSensorToSGamut3Cine, out_matrix);
+            mul3x3(kMtxSGamut3CineToACESAP1, sg3_mtx, out_matrix);
             break;
         case CS_REC709_SOFT:
-            std::memcpy(out_matrix, kMtxSensorToRec709, sizeof(kMtxSensorToRec709));
+            std::memcpy(out_matrix, r709_mtx, 9 * sizeof(float));
             break;
         case CS_SLOG3_SGAMUT3_CINE:
         case CS_LINEAR_SGAMUT3_CINE:
         default:
-            std::memcpy(out_matrix, kMtxSensorToSGamut3Cine, sizeof(kMtxSensorToSGamut3Cine));
+            std::memcpy(out_matrix, sg3_mtx, 9 * sizeof(float));
             break;
     }
 }
@@ -628,7 +656,7 @@ bool render_bayer_to_ofx_metal(
         gp.dst_w         = params.dst_w;
         gp.dst_h         = params.dst_h;
         gp.color_science = static_cast<uint32_t>(params.color_science);
-        gp.flags         = (params.flip_vertical ? 0U : 1U) | (ft.is_1to1 ? 2U : 0U);
+        gp.flags         = (params.flip_vertical ? 0U : 1U) | (ft.is_1to1 ? 2U : 0U) | (params.wb_premultiplied ? 8U : 0U);
         gp.black_level   = static_cast<float>(params.black_level);
         gp.inv_range     = 1.0f / std::max(1.0f, static_cast<float>(params.white_level) - static_cast<float>(params.black_level));
         gp.rg            = rg;
@@ -834,9 +862,9 @@ void render_bayer_to_ofx_cpu_window(
             float g = mtx[3] * r_lin + mtx[4] * g_lin + mtx[5] * b_lin;
             float b = mtx[6] * r_lin + mtx[7] * g_lin + mtx[8] * b_lin;
 
-            r = apply_transfer_cpu(r, params.color_science);
-            g = apply_transfer_cpu(g, params.color_science);
-            b = apply_transfer_cpu(b, params.color_science);
+            r = apply_transfer_cpu(r, params.color_science, params.wb_premultiplied);
+            g = apply_transfer_cpu(g, params.color_science, params.wb_premultiplied);
+            b = apply_transfer_cpu(b, params.color_science, params.wb_premultiplied);
 
             if (lut && lut_mix > 0.0f) {
                 lut->sample_trilinear(r, g, b, lut_mix, r, g, b);

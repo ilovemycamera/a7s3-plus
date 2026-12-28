@@ -1,30 +1,25 @@
 #!/bin/bash
 # Builds an anonymous ad-hoc signed macOS Universal (arm64 + x86_64) .pkg installer
-# for SRAWImporter.bundle (macOS 13.0+, Adobe Premiere Pro, After Effects & Media Encoder).
+# for the Sony 12-bit SRAW Premiere Pro & After Effects Suite v1.3.0 (macOS 13.0+):
+#   1) /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWImporter.bundle
+#   2) /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWSourceSettings.plugin
+#      (Dockable Effect Controls -> Source tab: ISO, Eyedropper Kelvin/Tint WB, EV, S-Cinetone/S-Log3/Rec.709, 3D LUT)
+#   3) /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWControls.plugin
+#      (Video Effects -> Sony SRAW -> Sony SRAW Controls: 32-bit float timeline grading effect)
 #
 # By default, produces a 100% certificate-free ad-hoc installer in:
-#   premiere/installer/SRAWImporter-1.2.0-macOS-Universal-adhoc.pkg
+#   premiere/installer/SRAWImporter-1.3.0-macOS-Universal-adhoc.pkg
 #   premiere/installer/install_macos.command
-#
-# Installs system-wide to:
-#   /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWImporter.bundle
-#
-# Optional environment overrides (for users building locally):
-#   PR_SDK_HEADERS          Path to Adobe Premiere Pro C++ SDK Examples/Headers
-#   MIN_MACOS=13.0          Minimum macOS deployment target
-#   OUT_DIR                 Output directory (default: <repo>/premiere/installer)
-#   SIGN_APP_IDENTITY       Optional codesign identity (default: "-" ad-hoc)
-#   SIGN_INSTALLER_IDENTITY Optional productsign identity (default: ad-hoc unsigned pkg)
-#   NOTARY_PROFILE          Optional notarytool Keychain profile
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="1.2.0"
-BUNDLE_ID="org.a7s3plus.premiere.SRAWImporter"
+VERSION="1.3.0"
+IMPORTER_ID="org.a7s3plus.premiere.SRAWImporter"
+SRCFX_ID="org.a7s3plus.premiere.SRAWSourceSettings"
+CTRLFX_ID="org.a7s3plus.premiere.SRAWControls"
 PKG_ID="org.a7s3plus.premiere.SRAWImporter.pkg"
-BUNDLE_NAME="SRAWImporter.bundle"
 MIN_MACOS="${MIN_MACOS:-13.0}"
 
 SIGN_APP_IDENTITY="${SIGN_APP_IDENTITY:--}"
@@ -42,37 +37,6 @@ fi
 STAGE_DIR="${STAGE_DIR:-$SCRIPT_DIR/build/pkg-stage-${VERSION}}"
 FINAL_PKG="$OUT_DIR/$PKG_BASENAME"
 
-resolve_pr_sdk_headers() {
-    if [ -n "${PR_SDK_HEADERS:-}" ] && [ -f "$PR_SDK_HEADERS/PrSDKImport.h" ]; then
-        (cd "$PR_SDK_HEADERS" && pwd)
-        return 0
-    fi
-    local cand
-    for cand in \
-        "$SCRIPT_DIR/sdk/Headers" \
-        "$SCRIPT_DIR/sdk/Examples/Headers"; do
-        if [ -f "$cand/PrSDKImport.h" ]; then
-            (cd "$cand" && pwd)
-            return 0
-        fi
-    done
-
-    local search_root found
-    for search_root in "$HOME/Developer" "$HOME/Downloads" "$HOME/Documents"; do
-        if [ -d "$search_root" ]; then
-            found="$(find "$search_root" -maxdepth 8 -path "*Premiere Pro * C++ SDK/Examples/Headers/PrSDKImport.h" -print -quit 2>/dev/null || true)"
-            if [ -n "$found" ]; then
-                dirname "$found"
-                return 0
-            fi
-        fi
-    done
-
-    echo "error: Adobe Premiere Pro C++ SDK Examples/Headers (PrSDKImport.h) not found." >&2
-    echo "       Copy Examples/Headers into premiere/sdk/Headers or set PR_SDK_HEADERS=/path/to/Examples/Headers" >&2
-    exit 1
-}
-
 verify_macho_universal() {
     local bin="$1"
     local label
@@ -86,7 +50,7 @@ verify_macho_universal() {
 
     for arch in arm64 x86_64; do
         local minos
-        minos="$(otool -arch "$arch" -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos /{print $2; exit}')"
+        minos="$(otool -arch "$arch" -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos / && !p{print $2; p=1}')"
         if [ -z "$minos" ]; then
             echo "error: missing LC_BUILD_VERSION minos for $arch in $label" >&2
             exit 1
@@ -111,130 +75,46 @@ verify_macho_universal() {
     done
 }
 
-PR_HEADERS="$(resolve_pr_sdk_headers)"
-echo "==> Preparing SRAWImporter ${VERSION} Universal build (mode=$([ "$SIGN_APP_IDENTITY" = "-" ] && echo "ad-hoc" || echo "custom-sign"), minOS=${MIN_MACOS})"
-
-PLUGIN="$STAGE_DIR/$BUNDLE_NAME"
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR" "$OUT_DIR" \
-         "$PLUGIN/Contents/MacOS" \
-         "$PLUGIN/Contents/Resources"
+mkdir -p "$STAGE_DIR" "$OUT_DIR"
 
-SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-COMMON_FLAGS=(
-    xcrun clang++ -std=c++17 -O3 -fobjc-arc
-    -mmacosx-version-min="$MIN_MACOS"
-    -isysroot "$SDKROOT"
-    -Wall -Wextra -Wno-deprecated-declarations -Wno-unused-parameter -Wno-reorder-ctor
-    "-ffile-prefix-map=$REPO_ROOT=."
-    "-ffile-prefix-map=$PR_HEADERS=/prsdk"
-    "-ffile-prefix-map=$STAGE_DIR=/stage"
-    "-ffile-prefix-map=$HOME=/builder"
-    -DPRMAC_ENV=1 -DMAC_ENV=1
-    -I "$PR_HEADERS"
-    -I "$SCRIPT_DIR"
-    -framework CoreFoundation
-    -framework CoreGraphics
-    -framework Foundation
-    -framework AppKit
-    -framework Metal
-)
+echo "==> Building Universal SRAWImporter ${VERSION} suite & running ASan/Metal/Premiere ABI self-tests"
+python3 "$SCRIPT_DIR/build_premiere_plugin.py" --out "$STAGE_DIR/compile"
 
-echo "==> Compiling Universal (arm64 + x86_64) SRAWImporter.bundle"
-"${COMMON_FLAGS[@]}" \
-    -arch arm64 -arch x86_64 \
-    -bundle -fvisibility=hidden \
-    "$SCRIPT_DIR/sraw_importer.cpp" \
-    "$SCRIPT_DIR/sraw_metal_ui.mm" \
-    -o "$PLUGIN/Contents/MacOS/SRAWImporter"
-
-strip -x "$PLUGIN/Contents/MacOS/SRAWImporter"
-chmod 0755 "$PLUGIN/Contents/MacOS/SRAWImporter"
-nm -arch arm64 -gU "$PLUGIN/Contents/MacOS/SRAWImporter" | grep -q "_xImportEntry"
-nm -arch x86_64 -gU "$PLUGIN/Contents/MacOS/SRAWImporter" | grep -q "_xImportEntry"
-
-echo "==> Compiling Universal sraw_tool verifier"
-"${COMMON_FLAGS[@]}" \
-    -DSRAW_CLI_TOOL=1 \
-    -arch arm64 -arch x86_64 \
-    "$SCRIPT_DIR/sraw_tool.cpp" \
-    "$SCRIPT_DIR/sraw_metal_ui.mm" \
-    -o "$STAGE_DIR/sraw_tool"
-
-echo "==> Writing Info.plist, PkgInfo, and PiPL resource (Rez)"
-cat > "$PLUGIN/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>English</string>
-	<key>CFBundleExecutable</key>
-	<string>SRAWImporter</string>
-	<key>CFBundleIdentifier</key>
-	<string>${BUNDLE_ID}</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>SRAWImporter</string>
-	<key>CFBundlePackageType</key>
-	<string>BNDL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>${VERSION}</string>
-	<key>CFBundleSignature</key>
-	<string>????</string>
-	<key>CFBundleSupportedPlatforms</key>
-	<array>
-		<string>MacOSX</string>
-	</array>
-	<key>CFBundleVersion</key>
-	<string>${VERSION}</string>
-	<key>CSResourcesFileMapped</key>
-	<true/>
-	<key>LSMinimumSystemVersion</key>
-	<string>${MIN_MACOS}</string>
-</dict>
-</plist>
-EOF
-printf 'BNDL????' > "$PLUGIN/Contents/PkgInfo"
-
-cat > "$STAGE_DIR/SRAWImporter.r" <<'REZ'
-type 'IMPT' {
-    longint;
-};
-resource 'IMPT' (1000) {
-    0x53524157 /* 'SRAW' */
-};
-REZ
-xcrun Rez -useDF "$STAGE_DIR/SRAWImporter.r" -o "$PLUGIN/Contents/Resources/SRAWImporter.rsrc"
+IMP_BUNDLE="$STAGE_DIR/compile/SRAWImporter.bundle"
+SRCFX_BUNDLE="$STAGE_DIR/compile/SRAWSourceSettings.plugin"
+CTRLFX_BUNDLE="$STAGE_DIR/compile/SRAWControls.plugin"
+TOOL_BIN="$STAGE_DIR/compile/sraw_tool"
 
 echo "==> Preflight-checking Universal Mach-O binaries (arch, minOS, system dylibs only)"
-verify_macho_universal "$PLUGIN/Contents/MacOS/SRAWImporter"
-verify_macho_universal "$STAGE_DIR/sraw_tool"
+verify_macho_universal "$IMP_BUNDLE/Contents/MacOS/SRAWImporter"
+verify_macho_universal "$SRCFX_BUNDLE/Contents/MacOS/SRAWSourceSettings"
+verify_macho_universal "$CTRLFX_BUNDLE/Contents/MacOS/SRAWControls"
+verify_macho_universal "$TOOL_BIN"
 
-xattr -cr "$PLUGIN" 2>/dev/null || true
-if [ "$SIGN_APP_IDENTITY" = "-" ]; then
-    echo "==> Applying certificate-free ad-hoc code signature to Universal SRAWImporter.bundle"
-    codesign --force --sign - --identifier "$BUNDLE_ID" "$PLUGIN/Contents/MacOS/SRAWImporter"
-    codesign --force --sign - --identifier "$BUNDLE_ID" "$PLUGIN"
-else
-    echo "==> Signing SRAWImporter.bundle with custom identity"
-    codesign --force --sign "$SIGN_APP_IDENTITY" --timestamp --options runtime "$PLUGIN/Contents/MacOS/SRAWImporter"
-    codesign --force --sign "$SIGN_APP_IDENTITY" --timestamp --options runtime "$PLUGIN"
-fi
-codesign --verify --deep --strict --verbose=2 "$PLUGIN"
+xattr -cr "$IMP_BUNDLE" "$SRCFX_BUNDLE" "$CTRLFX_BUNDLE" 2>/dev/null || true
+sign_one() {
+    local bpath="$1"
+    local ename="$2"
+    local bid="$3"
+    if [ "$SIGN_APP_IDENTITY" = "-" ]; then
+        codesign --force --sign - --identifier "$bid" "$bpath/Contents/MacOS/$ename"
+        codesign --force --sign - --identifier "$bid" "$bpath"
+    else
+        codesign --force --sign "$SIGN_APP_IDENTITY" --timestamp --options runtime "$bpath/Contents/MacOS/$ename"
+        codesign --force --sign "$SIGN_APP_IDENTITY" --timestamp --options runtime "$bpath"
+    fi
+    codesign --verify --deep --strict --verbose=2 "$bpath"
+}
 
-echo "==> Smoke-testing Universal SRAWImporter.bundle (codec + 3D LUT + Metal GPU + Premiere ABI)"
-"$STAGE_DIR/sraw_tool" --self-test
-"$STAGE_DIR/sraw_tool" --make-test-lt "$STAGE_DIR/verify_lt.sraw" 6 4288 2848
-"$STAGE_DIR/sraw_tool" --test-plugin "$PLUGIN/Contents/MacOS/SRAWImporter" "$STAGE_DIR/verify_lt.sraw"
+sign_one "$IMP_BUNDLE" "SRAWImporter" "$IMPORTER_ID"
+sign_one "$SRCFX_BUNDLE" "SRAWSourceSettings" "$SRCFX_ID"
+sign_one "$CTRLFX_BUNDLE" "SRAWControls" "$CTRLFX_ID"
 
-if [ "$SIGN_APP_IDENTITY" != "-" ] && [ -n "$NOTARY_PROFILE" ]; then
-    NOTARY_ZIP="$STAGE_DIR/SRAWImporter-${VERSION}-bundle-notary.zip"
-    ditto -c -k --keepParent "$PLUGIN" "$NOTARY_ZIP"
-    xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
-    xcrun stapler staple "$PLUGIN" || true
-fi
+echo "==> Smoke-testing Universal SRAWImporter.bundle on RDC5 LTv2 + RDC4 LT + RDC6 HQ"
+"$TOOL_BIN" --self-test
+"$TOOL_BIN" --make-test-lt "$STAGE_DIR/verify_lt.sraw" 6 4288 2848
+"$TOOL_BIN" --test-plugin "$IMP_BUNDLE/Contents/MacOS/SRAWImporter" "$STAGE_DIR/verify_lt.sraw"
 
 echo "==> Staging .pkg payload and postinstall verification scripts"
 PKGROOT="$STAGE_DIR/pkgroot"
@@ -243,39 +123,52 @@ RESOURCES="$STAGE_DIR/resources"
 DEST_REL="Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"
 mkdir -p "$PKGROOT/$DEST_REL" "$SCRIPTS" "$RESOURCES"
 
-ditto "$PLUGIN" "$PKGROOT/$DEST_REL/$BUNDLE_NAME"
+ditto "$IMP_BUNDLE" "$PKGROOT/$DEST_REL/SRAWImporter.bundle"
+ditto "$SRCFX_BUNDLE" "$PKGROOT/$DEST_REL/SRAWSourceSettings.plugin"
+ditto "$CTRLFX_BUNDLE" "$PKGROOT/$DEST_REL/SRAWControls.plugin"
 
 (
-    cd "$PKGROOT/$DEST_REL/$BUNDLE_NAME"
-    find . -type f | LC_ALL=C sort | while IFS= read -r rel; do
-        shasum -a 256 "${rel#./}"
+    cd "$PKGROOT/$DEST_REL"
+    find SRAWImporter.bundle SRAWSourceSettings.plugin SRAWControls.plugin -type f | LC_ALL=C sort | while IFS= read -r rel; do
+        shasum -a 256 "$rel"
     done
-) > "$SCRIPTS/plugin.sha256"
+) > "$SCRIPTS/plugins.sha256"
 
-cat > "$SCRIPTS/preinstall" <<EOF
+cat > "$SCRIPTS/preinstall" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 DEST_DIR="/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"
-mkdir -p "\$DEST_DIR"
-rm -rf "\$DEST_DIR/${BUNDLE_NAME}"
+mkdir -p "$DEST_DIR"
+rm -rf "$DEST_DIR/SRAWImporter.bundle" \
+       "$DEST_DIR/SRAWSourceSettings.plugin" \
+       "$DEST_DIR/SRAWControls.plugin"
+for dup in "$DEST_DIR"/*/SRAWImporter.bundle; do
+    if [ -e "$dup" ]; then
+        rm -rf "$dup" 2>/dev/null || true
+    fi
+done
 exit 0
 EOF
 chmod 0755 "$SCRIPTS/preinstall"
 
-cat > "$SCRIPTS/postinstall" <<EOF
+cat > "$SCRIPTS/postinstall" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-PLUGIN_DEST="/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/${BUNDLE_NAME}"
-SCRIPT_DIR="\$(cd "\$(dirname "\$0")" && pwd)"
-chown -R root:wheel "\$PLUGIN_DEST"
-chmod -R u+rwX,go+rX,go-w "\$PLUGIN_DEST"
-xattr -dr com.apple.quarantine "\$PLUGIN_DEST" 2>/dev/null || true
-/usr/bin/touch "\$PLUGIN_DEST"
+DEST_DIR="/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+for b in SRAWImporter.bundle SRAWSourceSettings.plugin SRAWControls.plugin; do
+    chown -R root:wheel "$DEST_DIR/$b"
+    chmod -R u+rwX,go+rX,go-w "$DEST_DIR/$b"
+    xattr -dr com.apple.quarantine "$DEST_DIR/$b" 2>/dev/null || true
+    /usr/bin/touch "$DEST_DIR/$b"
+done
 (
-    cd "\$PLUGIN_DEST"
-    /usr/bin/shasum -a 256 -c "\$SCRIPT_DIR/plugin.sha256" >/dev/null
+    cd "$DEST_DIR"
+    /usr/bin/shasum -a 256 -c "$SCRIPT_DIR/plugins.sha256" >/dev/null
 )
-/usr/bin/codesign --verify --deep --strict "\$PLUGIN_DEST"
+for b in SRAWImporter.bundle SRAWSourceSettings.plugin SRAWControls.plugin; do
+    /usr/bin/codesign --verify --deep --strict "$DEST_DIR/$b"
+done
 exit 0
 EOF
 chmod 0755 "$SCRIPTS/postinstall"
@@ -297,6 +190,30 @@ cat > "$COMP_PLIST" <<'PLIST'
 		<string>upgrade</string>
 		<key>RootRelativeBundlePath</key>
 		<string>Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWImporter.bundle</string>
+	</dict>
+	<dict>
+		<key>BundleHasStrictIdentifier</key>
+		<false/>
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<key>BundleIsVersionChecked</key>
+		<false/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+		<key>RootRelativeBundlePath</key>
+		<string>Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWSourceSettings.plugin</string>
+	</dict>
+	<dict>
+		<key>BundleHasStrictIdentifier</key>
+		<false/>
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<key>BundleIsVersionChecked</key>
+		<false/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+		<key>RootRelativeBundlePath</key>
+		<string>Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWControls.plugin</string>
 	</dict>
 </array>
 </plist>
@@ -324,14 +241,14 @@ ul { padding-left: 18px; }
 code { background: #f2f2f4; padding: 1px 4px; border-radius: 3px; }
 </style></head>
 <body>
-<h1>a7s3-plus 12-bit SRAW Importer ${VERSION} for Adobe Premiere Pro</h1>
-<p>Installs <b>SRAWImporter.bundle</b> (Universal Apple Silicon &amp; Intel, ad-hoc signed) for native 12-bit <code>.SRAW</code> (SRAW LT &amp; SRAW HQ) timeline editing in Adobe Premiere Pro, After Effects, and Media Encoder:</p>
+<h1>a7s3-plus 12-bit SRAW Suite ${VERSION} for Adobe Premiere Pro &amp; After Effects</h1>
+<p>Installs Universal (<code>arm64</code> + <code>x86_64</code>, ad-hoc signed) native 12-bit <code>.SRAW</code> (SRAW LT v2 <code>RDC5</code>, clean <code>RDC4</code>, and SRAW HQ <code>RDC6</code>) editing &amp; grading plugins:</p>
 <ul>
-  <li><b>Apple Metal GPU Compute</b> 32-bit float Malvar-He-Cutler demosaicing &amp; highlight recovery</li>
-  <li><b>Interactive Source Settings</b> with 60 FPS Metal preview, RGB phosphor waveform scope, Exposure EV, Kelvin/Tint WB, and <code>.cube</code> 3D LUT loader</li>
-  <li><b>Unlimited 48 kHz Stereo Audio</b> (embedded AUD3 stream &amp; Broadcast WAV) + SMPTE Timecode</li>
+  <li><b>SRAWImporter.bundle</b>: Apple Metal GPU 32-bit float Malvar-He-Cutler 5&times;5 demosaicing, calibrated Sony IMX510 <b>S-Cinetone</b> / <b>S-Log3</b> / <b>Rec.709</b> color science, SMPTE Timecode, and synced 48 kHz audio (companion <code>.MP4</code> LPCM, <code>.WAV</code>, and embedded <code>AUD3</code>).</li>
+  <li><b>SRAWSourceSettings.plugin</b>: Native dockable <b>Effect Controls &rarr; Source</b> tab for pre-debayer 12-bit RAW <b>ISO</b>, <b>1-Click Eyedropper White Balance (Kelvin &amp; Tint)</b>, <b>Exposure EV</b>, <b>Highlight Recovery</b>, <b>Contrast / Saturation</b>, <b>.cube 3D LUT</b>, and live RGB Waveform scope.</li>
+  <li><b>SRAWControls.plugin</b>: Real-time 32-bit float timeline grading effect (<i>Effects &rarr; Video Effects &rarr; Sony SRAW &rarr; Sony SRAW Controls</i>).</li>
 </ul>
-<p>Destination: <code>/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWImporter.bundle</code></p>
+<p>Destination: <code>/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/</code></p>
 </body>
 </html>
 EOF
@@ -346,11 +263,11 @@ ol { padding-left: 18px; }
 code { background: #f2f2f4; padding: 1px 4px; border-radius: 3px; }
 </style></head>
 <body>
-<h1>SRAWImporter ${VERSION} Installed Successfully</h1>
+<h1>SRAWImporter ${VERSION} Suite Installed Successfully</h1>
 <ol>
   <li>Restart <b>Adobe Premiere Pro</b> if it is currently open.</li>
-  <li>Import any 12-bit <code>.SRAW</code> clip directly onto your timeline.</li>
-  <li>Right-click the clip and choose <b>Source Settings...</b> to adjust RAW Exposure, Kelvin/Tint, Highlight Recovery, S-Log3 / Rec.709, and <code>.cube</code> 3D LUTs with live Metal waveform scopes.</li>
+  <li>Import any 12-bit <code>.SRAW</code> clip onto your timeline (companion <code>.MP4</code> / <code>.WAV</code> 48 kHz audio links automatically).</li>
+  <li>Open the <b>Effect Controls</b> panel and click the <b>Source</b> tab at the top to adjust 12-bit RAW <b>ISO</b>, <b>White Balance Eyedropper / Kelvin / Tint</b>, <b>Exposure EV</b>, <b>Sony S-Cinetone / S-Log3</b>, and <b>.cube 3D LUTs</b> in real time!</li>
 </ol>
 </body>
 </html>
@@ -360,7 +277,7 @@ DIST_XML="$STAGE_DIR/Distribution.xml"
 cat > "$DIST_XML" <<EOF
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <installer-gui-script minSpecVersion="2">
-    <title>a7s3-plus 12-bit SRAW Importer ${VERSION} - Adobe Premiere Pro</title>
+    <title>a7s3-plus 12-bit SRAW Suite ${VERSION} - Adobe Premiere Pro</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="true" hostArchitectures="arm64,x86_64" rootVolumeOnly="true"/>
@@ -400,6 +317,7 @@ else
         "$FINAL_PKG"
 fi
 
+rm -f "$OUT_DIR"/SRAWImporter-1.2.0-macOS-Universal-adhoc.pkg* 2>/dev/null || true
 xattr -cr "$FINAL_PKG" 2>/dev/null || true
 PKG_SHA="$(shasum -a 256 "$FINAL_PKG" | awk '{print $1}')"
 printf '%s  %s\n' "$PKG_SHA" "$PKG_BASENAME" > "${FINAL_PKG}.sha256"
@@ -411,10 +329,10 @@ if [ "$SIGN_APP_IDENTITY" = "-" ]; then
 set -euo pipefail
 DIR="\$(cd "\$(dirname "\$0")" && pwd)"
 PKG="\$DIR/${PKG_BASENAME}"
-echo "=== Installing a7s3-plus SRAWImporter ${VERSION} (Universal macOS ad-hoc .pkg) ==="
+echo "=== Installing a7s3-plus SRAWImporter ${VERSION} Suite (Universal macOS ad-hoc .pkg) ==="
 xattr -dr com.apple.quarantine "\$PKG" 2>/dev/null || true
 sudo /usr/sbin/installer -pkg "\$PKG" -target /
-echo "=== Done! Restart Adobe Premiere Pro to use SRAWImporter ${VERSION}. ==="
+echo "=== Done! Restart Adobe Premiere Pro to use SRAWImporter ${VERSION} & Effect Controls Source Settings. ==="
 EOF
     chmod 0755 "$HELPER"
 fi

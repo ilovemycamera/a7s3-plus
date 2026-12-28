@@ -34,7 +34,7 @@
 #define kPluginDescription "Decode and grade Sony 12-bit .SRAW (SRAW LT / SRAW HQ) directly on Apple Metal GPU in DaVinci Wide Gamut, S-Log3, ACEScct, or Rec.709 with .cube 3D LUT support."
 #define kPluginIdentifier  "org.a7s3plus.resolve.SRAWReader"
 #define kPluginVersionMaj  1
-#define kPluginVersionMin  2
+#define kPluginVersionMin  3
 
 namespace {
 
@@ -142,6 +142,7 @@ static std::shared_ptr<const DecodedBayerFrame> get_or_decode_bayer_frame(
 
 static std::string format_clip_summary(const sraw::ClipInfo &ci) {
     const char *fmt_name = (ci.raw_fmt == 4U) ? "RDC4-LT 12-bit"
+                         : (ci.raw_fmt == 5U) ? "RDC5-LTv2 12-bit"
                          : (ci.raw_fmt == 6U) ? "RDC6-HQ 12-bit"
                          : "RAW16";
     double fps = (ci.fps_den > 0) ? (static_cast<double>(ci.fps_num) / static_cast<double>(ci.fps_den)) : 24.0;
@@ -286,6 +287,7 @@ public:
         m_LoopClip          = fetchBooleanParam("loopClip");
 
         m_ColorScience      = fetchChoiceParam("colorScience");
+        m_IsoPreset         = fetchChoiceParam("isoPreset");
         m_ExposureEV        = fetchDoubleParam("exposureEV");
         m_WbMode            = fetchChoiceParam("wbMode");
         m_WbKelvin          = fetchDoubleParam("wbKelvin");
@@ -358,11 +360,12 @@ public:
         std::string sraw_path;
         m_SrawPath->getValueAtTime(args.time, sraw_path);
 
-        int cs_idx = 0, framing_idx = 0, wb_mode = 0, frame_offset = 0;
+        int cs_idx = 0, framing_idx = 0, wb_mode = 0, frame_offset = 0, iso_idx = 0;
         m_ColorScience->getValueAtTime(args.time, cs_idx);
         m_FramingMode->getValueAtTime(args.time, framing_idx);
         m_WbMode->getValueAtTime(args.time, wb_mode);
         m_FrameOffset->getValueAtTime(args.time, frame_offset);
+        if (m_IsoPreset) m_IsoPreset->getValueAtTime(args.time, iso_idx);
 
         bool loop_clip = false, flip_vert = false;
         m_LoopClip->getValueAtTime(args.time, loop_clip);
@@ -378,9 +381,13 @@ public:
         std::string lut_path;
         m_LutPath->getValueAtTime(args.time, lut_path);
 
+        static constexpr uint32_t kIsoSteps[] = {
+            0U, 80U, 100U, 160U, 200U, 320U, 400U, 640U, 800U, 1250U, 1600U, 2500U, 3200U, 6400U, 12800U, 25600U, 51200U, 102400U
+        };
         sraw_ofx::OfxRenderParams rp{};
         rp.color_science  = static_cast<sraw_ofx::ResolveColorScience>(std::clamp(cs_idx, 0, 4));
         rp.framing        = static_cast<sraw_ofx::FramingMode>(std::clamp(framing_idx, 0, 2));
+        rp.target_iso     = (iso_idx >= 0 && iso_idx < static_cast<int>(sizeof(kIsoSteps) / sizeof(kIsoSteps[0]))) ? kIsoSteps[iso_idx] : 0U;
         rp.exposure_ev    = static_cast<float>(exp_ev);
         rp.use_as_shot_wb = (wb_mode == 0);
         rp.wb_kelvin      = static_cast<float>(wb_k);
@@ -414,6 +421,7 @@ public:
                 rp.black_level      = clip->info.black_level;
                 rp.white_level      = clip->info.white_level;
                 rp.clip_wb_kelvin   = decoded->wb_kelvin;
+                rp.clip_iso         = decoded->iso ? decoded->iso : (clip->info.iso ? clip->info.iso : 800U);
                 rp.wb_premultiplied = decoded->wb_premult;
                 rp.cache_key        = decoded->cache_key;
 
@@ -468,6 +476,7 @@ private:
     OFX::BooleanParam  *m_LoopClip          = nullptr;
 
     OFX::ChoiceParam   *m_ColorScience      = nullptr;
+    OFX::ChoiceParam   *m_IsoPreset         = nullptr;
     OFX::DoubleParam   *m_ExposureEV        = nullptr;
     OFX::ChoiceParam   *m_WbMode            = nullptr;
     OFX::DoubleParam   *m_WbKelvin          = nullptr;
@@ -600,10 +609,26 @@ public:
             p->appendOption("DaVinci Wide Gamut / DaVinci Intermediate");
             p->appendOption("Sony S-Log3 / S-Gamut3.Cine");
             p->appendOption("ACEScct / AP1");
-            p->appendOption("Rec.709 (Cinema Soft-Shoulder)");
+            p->appendOption("Sony S-Cinetone (Filmic Rec.709)");
             p->appendOption("Linear (Scene-Referred S-Gamut3.Cine)");
             p->setDefault(0);
             p->setAnimates(false);
+            p->setParent(*grpColor);
+            page->addChild(*p);
+        }
+        {
+            OFX::ChoiceParamDescriptor *p = desc.defineChoiceParam("isoPreset");
+            p->setLabels("ISO", "ISO", "ISO");
+            p->setHint("Re-expose 12-bit RAW to a target ISO relative to the camera's recorded ISO");
+            const char *isoLabels[] = {
+                "As Shot (Camera Metadata)",
+                "ISO 80", "ISO 100", "ISO 160", "ISO 200", "ISO 320", "ISO 400",
+                "ISO 640 (Base Normal)", "ISO 800 (Base S-Log3)",
+                "ISO 1250", "ISO 1600", "ISO 2500", "ISO 3200", "ISO 6400",
+                "ISO 12800 (High Base)", "ISO 25600", "ISO 51200", "ISO 102400"
+            };
+            for (const char *lbl : isoLabels) p->appendOption(lbl);
+            p->setDefault(0);
             p->setParent(*grpColor);
             page->addChild(*p);
         }

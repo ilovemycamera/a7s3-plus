@@ -35,19 +35,23 @@ static constexpr uint32_t kMaxHeaderBytes = 65536U;
 static constexpr uint32_t kDefaultFrameHdrBytes = 64U;
 
 enum ColorOutputMode : uint32_t {
-    COLOR_REC709_SCENE = 0, // Rec.709 color + soft shoulder, preserves >1.0f superwhites in 32f
-    COLOR_SLOG3_SGAMUT3_CINE = 1, // Sony S-Log3 / S-Gamut3.Cine for LUT / Cine EI grading
-    COLOR_LINEAR_REC709 = 2, // Linear scene-referred Rec.709 primaries (for BGRA_4444_32f_Linear)
+    COLOR_REC709_SCENE = 0,       // Sony S-Cinetone inspired Filmic Rec.709 (smooth highlight roll-off)
+    COLOR_SLOG3_SGAMUT3_CINE = 1, // Sony S-Log3 / S-Gamut3.Cine (18% gray = 41% IRE) for LUT / Cine EI grading
+    COLOR_LINEAR_REC709 = 2,      // Linear scene-referred Rec.709 primaries (32-bit float)
+    COLOR_REC709_STD = 3,         // Standard ITU-R BT.709 OETF with soft highlight knee
 };
 
+// Sony IMX510 12-bit ADC full-well to scene-linear normalization (18% middle gray = 0.050 ADC -> 0.18 scene linear = +4.32 EV headroom)
+static constexpr float kSonySensorBaseLinearScale = 3.60f;
+
 // Persistent per-clip RAW Source Settings stored inside Premiere Pro projects (.prproj).
-// Version 2 (320 bytes) is layout-compatible with Version 1 (first 64 bytes) and adds .cube 3D LUT support.
+// Version 2 (320 bytes) is layout-compatible with Version 1 (first 64 bytes) and adds ISO, Contrast, Saturation & .cube 3D LUT support.
 static constexpr int32_t kRawSettingsV1Bytes = 64;
 
 struct RawDecodeSettings {
     uint32_t magic              = kPrefsMagicSRWP;
     uint32_t version            = 2U;
-    uint32_t color_space        = 0U;      // 0 = Auto (Rec.709 / S-Log3), 1 = Rec.709 Scene, 2 = S-Log3 / S-Gamut3.Cine, 3 = Linear Rec.709
+    uint32_t color_space        = 0U;      // 0 = Auto (S-Cinetone / S-Log3), 1 = Sony S-Cinetone, 2 = S-Log3 / S-Gamut3.Cine, 3 = Linear Rec.709, 4 = Rec.709 Standard
     float    exposure_ev        = 0.0f;    // -6.0 .. +6.0 EV (12-bit linear RAW exposure gain)
     float    wb_kelvin          = 5500.0f; // 2000 .. 12000 K
     float    wb_tint            = 0.0f;    // -100 .. +100 (Green <-> Magenta)
@@ -58,7 +62,9 @@ struct RawDecodeSettings {
     float    lut_intensity      = 1.0f;    // 0.0 .. 1.0 (3D LUT blend intensity)
     uint32_t lut_enabled        = 0U;      // 1 = Apply .cube 3D LUT when lut_path[0] != '\0'
     uint32_t preview_frame      = 0U;      // Last scrubbed preview frame inside Source Settings
-    uint32_t reserved[3]        = {0, 0, 0};
+    uint32_t target_iso         = 0U;      // 0 = As Shot ISO, or 80 .. 102400 (true RAW ISO gain = target_iso / clip.iso)
+    float    contrast           = 0.0f;    // -100.0 .. +100.0 (pivot around middle gray)
+    float    saturation         = 0.0f;    // -100.0 .. +100.0 (luma-preserving chroma gain)
     char     lut_path[256]      = {0};     // Optional UTF-8 path to .cube 3D LUT file (v2+)
 };
 static_assert(sizeof(RawDecodeSettings) == 320, "RawDecodeSettings v2 must remain 320 bytes");
@@ -104,11 +110,19 @@ static inline bool unpack_raw_settings(
         out.lut_intensity = 1.0f;
         out.lut_enabled   = 0U;
         out.preview_frame = 0U;
+        out.target_iso    = 0U;
+        out.contrast      = 0.0f;
+        out.saturation    = 0.0f;
         std::memset(out.lut_path, 0, sizeof(out.lut_path));
     } else {
         out.lut_path[sizeof(out.lut_path) - 1] = '\0';
         if (!std::isfinite(out.lut_intensity)) out.lut_intensity = 1.0f;
         out.lut_intensity = std::clamp(out.lut_intensity, 0.0f, 1.0f);
+        if (out.target_iso > 409600U) out.target_iso = 0U;
+        if (!std::isfinite(out.contrast)) out.contrast = 0.0f;
+        if (!std::isfinite(out.saturation)) out.saturation = 0.0f;
+        out.contrast   = std::clamp(out.contrast, -100.0f, 100.0f);
+        out.saturation = std::clamp(out.saturation, -100.0f, 100.0f);
     }
     return true;
 }
@@ -339,6 +353,24 @@ struct WavInfo {
     uint64_t    total_frames = 0;
 };
 
+struct Mp4PcmChunk {
+    uint64_t file_offset = 0;
+    uint64_t start_frame = 0;
+    uint32_t frame_count = 0;
+};
+
+struct Mp4AudioInfo {
+    bool                     valid           = false;
+    std::string              path;
+    uint32_t                 sample_rate     = 48000;
+    uint16_t                 channels        = 2;
+    uint16_t                 bits_per_sample = 16;
+    uint16_t                 block_align     = 4;
+    bool                     big_endian      = true;
+    uint64_t                 total_frames    = 0;
+    std::vector<Mp4PcmChunk> chunks;
+};
+
 struct ClipInfo {
     bool        valid = false;
     char        magic[9] = {0};
@@ -350,7 +382,7 @@ struct ClipInfo {
     uint32_t    active_h = 0;
     uint64_t    frame_bytes = 0;
     uint64_t    num_frames_hdr = 0;
-    uint32_t    raw_fmt = 6; // 4 = RDC4 (12-bit SRAW LT 60B/tile), 6 = RDC6 (12-bit SRAW HQ 128B/tile), 13..16 = RAW16
+    uint32_t    raw_fmt = 6; // 4 = RDC4 (legacy LT 60B/tile), 5 = RDC5 (SRAW LT v2 64B/tile), 6 = RDC6 (SRAW HQ 128B/tile), 13..16 = RAW16
     uint32_t    fps_num = 24000;
     uint32_t    fps_den = 1001;
     uint32_t    vfc_us = 0;
@@ -388,24 +420,31 @@ struct ClipInfo {
     uint64_t                     aud_raw_frames = 0;
     uint64_t                     aud_synced_frames = 0;
     WavInfo                      wav;
+    Mp4AudioInfo                 mp4_aud;
 
     bool has_embedded_audio() const {
         return !aud_chunks.empty() && aud_synced_frames > 0;
     }
     bool has_any_audio() const {
-        return has_embedded_audio() || wav.valid;
+        return has_embedded_audio() || wav.valid || mp4_aud.valid;
     }
     uint32_t effective_audio_sr() const {
         if (has_embedded_audio()) return audio_sr ? audio_sr : 48000U;
-        return wav.valid ? wav.sample_rate : 48000U;
+        if (wav.valid) return wav.sample_rate;
+        if (mp4_aud.valid) return mp4_aud.sample_rate;
+        return 48000U;
     }
     uint16_t effective_audio_channels() const {
         if (has_embedded_audio()) return audio_ch ? audio_ch : 2U;
-        return wav.valid ? wav.channels : 2U;
+        if (wav.valid) return wav.channels;
+        if (mp4_aud.valid) return mp4_aud.channels;
+        return 2U;
     }
     uint64_t effective_audio_frames() const {
         if (has_embedded_audio()) return aud_synced_frames;
-        return wav.valid ? wav.total_frames : 0ULL;
+        if (wav.valid) return wav.total_frames;
+        if (mp4_aud.valid) return mp4_aud.total_frames;
+        return 0ULL;
     }
 };
 
@@ -487,6 +526,195 @@ static inline void format_smpte_timecode(uint32_t tc_packed, uint32_t fps_num, u
     int ss = bcd2((tc_packed >> 8) & 0xFFU, 59);
     int ff = bcd2(tc_packed & 0x3FU, tb - 1);
     std::snprintf(out, 18, "%02d:%02d:%02d%c%02d", hh, mm, ss, drop_frame ? ';' : ':', ff);
+}
+
+static inline uint16_t rd_be16(const uint8_t *p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+static inline uint32_t rd_be32(const uint8_t *p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+           static_cast<uint32_t>(p[3]);
+}
+static inline uint64_t rd_be64(const uint8_t *p) {
+    return (static_cast<uint64_t>(rd_be32(p)) << 32) | rd_be32(p + 4);
+}
+
+// Parse hardware-synced uncompressed 48 kHz LPCM ('twos' / 'sowt' / 'in24' / 'lpcm') audio track
+// from a companion Sony XAVC .MP4 recorded simultaneously alongside Cxxxx.SRAW.
+static inline bool parse_mp4_pcm_audio(const std::string &mp4_path, Mp4AudioInfo &out) {
+    out = Mp4AudioInfo{};
+    int fd = ::open(mp4_path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < 64) {
+        ::close(fd);
+        return false;
+    }
+    uint64_t fsize = static_cast<uint64_t>(st.st_size);
+
+    uint64_t moov_off = 0, moov_sz = 0;
+    uint64_t pos = 0;
+    while (pos + 8 <= fsize) {
+        uint8_t bh[16];
+        if (!pread_exact(fd, bh, 8, pos)) break;
+        uint64_t bsz = rd_be32(bh);
+        uint32_t hdr_len = 8U;
+        if (bsz == 1ULL) {
+            if (pos + 16 > fsize || !pread_exact(fd, bh + 8, 8, pos + 8)) break;
+            bsz = rd_be64(bh + 8);
+            hdr_len = 16U;
+        } else if (bsz == 0ULL) {
+            bsz = fsize - pos;
+        }
+        if (bsz < hdr_len || pos + bsz > fsize) break;
+        if (std::memcmp(bh + 4, "moov", 4) == 0 && bsz <= (64ULL << 20)) {
+            moov_off = pos + hdr_len;
+            moov_sz  = bsz - hdr_len;
+            break;
+        }
+        pos += bsz;
+    }
+    if (moov_sz < 16) {
+        ::close(fd);
+        return false;
+    }
+    std::vector<uint8_t> moov(static_cast<size_t>(moov_sz));
+    if (!pread_exact(fd, moov.data(), moov.size(), moov_off)) {
+        ::close(fd);
+        return false;
+    }
+    ::close(fd);
+
+    auto find_box = [&](size_t start, size_t end, const char tag[4], size_t &p_start, size_t &p_end, size_t *next_box = nullptr) -> bool {
+        size_t cur = start;
+        while (cur + 8 <= end) {
+            uint64_t sz = rd_be32(moov.data() + cur);
+            size_t hl = 8;
+            if (sz == 1ULL) {
+                if (cur + 16 > end) return false;
+                sz = rd_be64(moov.data() + cur + 8);
+                hl = 16;
+            } else if (sz == 0ULL) {
+                sz = end - cur;
+            }
+            if (sz < hl || cur + sz > end) return false;
+            if (std::memcmp(moov.data() + cur + 4, tag, 4) == 0) {
+                p_start = cur + hl;
+                p_end   = cur + static_cast<size_t>(sz);
+                if (next_box) *next_box = p_end;
+                return true;
+            }
+            cur += static_cast<size_t>(sz);
+        }
+        return false;
+    };
+
+    size_t scan = 0;
+    while (scan + 8 <= moov.size()) {
+        size_t trak_s = 0, trak_e = 0, next_trak = 0;
+        if (!find_box(scan, moov.size(), "trak", trak_s, trak_e, &next_trak)) break;
+        scan = next_trak;
+
+        size_t mdia_s = 0, mdia_e = 0, minf_s = 0, minf_e = 0, smhd_s = 0, smhd_e = 0, stbl_s = 0, stbl_e = 0;
+        if (!find_box(trak_s, trak_e, "mdia", mdia_s, mdia_e)) continue;
+        if (!find_box(mdia_s, mdia_e, "minf", minf_s, minf_e)) continue;
+        if (!find_box(minf_s, minf_e, "smhd", smhd_s, smhd_e)) continue;
+        if (!find_box(minf_s, minf_e, "stbl", stbl_s, stbl_e)) continue;
+
+        uint32_t mdhd_sr = 48000U;
+        size_t mdhd_s = 0, mdhd_e = 0;
+        if (find_box(mdia_s, mdia_e, "mdhd", mdhd_s, mdhd_e) && mdhd_e - mdhd_s >= 16) {
+            uint8_t ver = moov[mdhd_s];
+            if (ver == 0 && mdhd_e - mdhd_s >= 16) mdhd_sr = rd_be32(moov.data() + mdhd_s + 12);
+            else if (ver == 1 && mdhd_e - mdhd_s >= 24) mdhd_sr = rd_be32(moov.data() + mdhd_s + 20);
+        }
+
+        size_t stsd_s = 0, stsd_e = 0;
+        if (!find_box(stbl_s, stbl_e, "stsd", stsd_s, stsd_e) || stsd_e - stsd_s < 44) continue;
+        const uint8_t *ent = moov.data() + stsd_s + 8;
+        uint32_t esz = rd_be32(ent);
+        if (esz < 36 || stsd_s + 8 + esz > stsd_e) continue;
+
+        bool is_be = true;
+        uint16_t ch = rd_be16(ent + 24);
+        uint16_t bps = rd_be16(ent + 26);
+        uint32_t sr = rd_be32(ent + 32) >> 16;
+        if (std::memcmp(ent + 4, "twos", 4) == 0) {
+            is_be = true;
+        } else if (std::memcmp(ent + 4, "sowt", 4) == 0) {
+            is_be = false;
+        } else if (std::memcmp(ent + 4, "in24", 4) == 0) {
+            bps = 24;
+            is_be = true;
+        } else if (std::memcmp(ent + 4, "lpcm", 4) == 0) {
+            is_be = true;
+            if (esz >= 72) {
+                bps = static_cast<uint16_t>(rd_be32(ent + 56));
+                uint32_t flags = rd_be32(ent + 60);
+                is_be = ((flags & 2U) != 0U);
+            }
+        } else {
+            continue;
+        }
+        if (ch < 1 || ch > 8 || (bps != 16 && bps != 24)) continue;
+        if (sr < 8000 || sr > 192000) sr = (mdhd_sr >= 8000 && mdhd_sr <= 192000) ? mdhd_sr : 48000U;
+
+        size_t stsc_s = 0, stsc_e = 0, stsz_s = 0, stsz_e = 0, stco_s = 0, stco_e = 0;
+        if (!find_box(stbl_s, stbl_e, "stsc", stsc_s, stsc_e) || stsc_e - stsc_s < 8) continue;
+        if (!find_box(stbl_s, stbl_e, "stsz", stsz_s, stsz_e) || stsz_e - stsz_s < 12) continue;
+        bool is_co64 = false;
+        if (!find_box(stbl_s, stbl_e, "stco", stco_s, stco_e)) {
+            if (!find_box(stbl_s, stbl_e, "co64", stco_s, stco_e)) continue;
+            is_co64 = true;
+        }
+        if (stco_e - stco_s < 8) continue;
+
+        uint32_t stsc_cnt = rd_be32(moov.data() + stsc_s + 4);
+        if (stsc_cnt == 0 || stsc_s + 8 + static_cast<size_t>(stsc_cnt) * 12U > stsc_e) continue;
+        uint32_t total_samples = rd_be32(moov.data() + stsz_s + 8);
+        uint32_t chunk_cnt = rd_be32(moov.data() + stco_s + 4);
+        size_t co_bytes = static_cast<size_t>(chunk_cnt) * (is_co64 ? 8U : 4U);
+        if (chunk_cnt == 0 || chunk_cnt > 1000000U || stco_s + 8 + co_bytes > stco_e) continue;
+
+        uint16_t blk = static_cast<uint16_t>(ch * (bps / 8U));
+        out.chunks.clear();
+        out.chunks.reserve(chunk_cnt);
+        uint64_t cum_frames = 0;
+        uint32_t stsc_idx = 0;
+        for (uint32_t ci = 0; ci < chunk_cnt; ++ci) {
+            uint32_t chunk_1based = ci + 1U;
+            while (stsc_idx + 1U < stsc_cnt) {
+                uint32_t next_first = rd_be32(moov.data() + stsc_s + 8 + (stsc_idx + 1U) * 12U);
+                if (next_first <= chunk_1based) ++stsc_idx;
+                else break;
+            }
+            uint32_t spc = rd_be32(moov.data() + stsc_s + 8 + stsc_idx * 12U + 4U);
+            if (spc == 0) continue;
+            if (total_samples > 0 && cum_frames + spc > total_samples) {
+                spc = (total_samples > cum_frames) ? static_cast<uint32_t>(total_samples - cum_frames) : 0U;
+            }
+            if (spc == 0) break;
+            uint64_t coff = is_co64 ? rd_be64(moov.data() + stco_s + 8 + static_cast<size_t>(ci) * 8U)
+                                    : static_cast<uint64_t>(rd_be32(moov.data() + stco_s + 8 + static_cast<size_t>(ci) * 4U));
+            if (coff + static_cast<uint64_t>(spc) * blk > fsize) break;
+            out.chunks.push_back({coff, cum_frames, spc});
+            cum_frames += spc;
+        }
+        if (cum_frames > 0 && !out.chunks.empty()) {
+            out.path            = mp4_path;
+            out.sample_rate     = sr;
+            out.channels        = ch;
+            out.bits_per_sample = bps;
+            out.block_align     = blk;
+            out.big_endian      = is_be;
+            out.total_frames    = cum_frames;
+            out.valid           = true;
+            return true;
+        }
+    }
+    return false;
 }
 
 static inline bool parse_wav_file(const std::string &wav_path, WavInfo &out) {
@@ -650,15 +878,17 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
     info.active_h &= ~1U;
 
     if (info.raw_fmt == 0U) {
-        uint64_t lt_bytes = static_cast<uint64_t>(info.width / 64U) * (info.height / 2U) * 60ULL;
+        uint64_t lt4_bytes = static_cast<uint64_t>(info.width / 64U) * (info.height / 2U) * 60ULL;
+        uint64_t lt5_bytes = static_cast<uint64_t>(info.width / 64U) * (info.height / 2U) * 64ULL;
         if (info.frame_bytes >= static_cast<uint64_t>(info.width) * info.height * 2ULL) info.raw_fmt = 16U;
-        else if (info.frame_bytes == lt_bytes) info.raw_fmt = 4U;
+        else if (info.frame_bytes == lt4_bytes) info.raw_fmt = 4U;
+        else if (info.frame_bytes == lt5_bytes) info.raw_fmt = 5U;
         else info.raw_fmt = 6U;
     }
-    if (info.raw_fmt != 4U && info.raw_fmt != 6U && (info.raw_fmt < 13U || info.raw_fmt > 16U)) {
+    if (info.raw_fmt != 4U && info.raw_fmt != 5U && info.raw_fmt != 6U && (info.raw_fmt < 13U || info.raw_fmt > 16U)) {
         return false;
     }
-    if ((info.raw_fmt == 4U || info.raw_fmt == 6U) && (info.width % 64U) != 0U) {
+    if ((info.raw_fmt == 4U || info.raw_fmt == 5U || info.raw_fmt == 6U) && (info.width % 64U) != 0U) {
         return false;
     }
     if (info.fps_num == 0 || info.fps_den == 0) {
@@ -673,7 +903,7 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
     }
     if (info.black_level == 0U) info.black_level = 512U;
     if (info.white_level <= info.black_level) info.white_level = 65535U;
-    if (info.bit_depth == 0U) info.bit_depth = (info.raw_fmt == 4U || info.raw_fmt == 6U) ? 12U : 16U;
+    if (info.bit_depth == 0U) info.bit_depth = (info.raw_fmt == 4U || info.raw_fmt == 5U || info.raw_fmt == 6U) ? 12U : 16U;
     if (info.wb_kelvin < 1800U || info.wb_kelvin > 15000U) info.wb_kelvin = 5500U;
     if (info.iso == 0U) info.iso = ((info.color_hint & 4U) != 0U) ? 800U : 640U;
     if (info.shutter_num == 0U || info.shutter_den == 0U) {
@@ -844,7 +1074,7 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
         info.total_gyro_samples += fe.gyro_bytes / sizeof(ImuSample);
     }
 
-    // 3. Locate companion Broadcast .WAV in same directory (if present)
+    // 3. Locate companion Broadcast .WAV or simultaneously recorded Sony XAVC .MP4 in same directory
     if (!sraw_path.empty()) {
         std::string dir;
         std::string stem = sraw_path;
@@ -856,13 +1086,23 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
         auto dot = stem.find_last_of('.');
         if (dot != std::string::npos) stem = stem.substr(0, dot);
 
-        std::vector<std::string> candidates;
+        std::vector<std::string> wav_candidates;
         std::string clean_hdr_wav = sanitize_companion_name(info.wav_name);
-        if (!clean_hdr_wav.empty()) candidates.push_back(dir + clean_hdr_wav);
-        candidates.push_back(dir + stem + ".WAV");
-        candidates.push_back(dir + stem + ".wav");
-        for (const auto &cand : candidates) {
+        if (!clean_hdr_wav.empty()) wav_candidates.push_back(dir + clean_hdr_wav);
+        wav_candidates.push_back(dir + stem + ".WAV");
+        wav_candidates.push_back(dir + stem + ".wav");
+        for (const auto &cand : wav_candidates) {
             if (parse_wav_file(cand, info.wav)) break;
+        }
+
+        if (!info.has_embedded_audio() && !info.wav.valid) {
+            std::vector<std::string> mp4_candidates;
+            if (!clean_hdr_wav.empty()) mp4_candidates.push_back(dir + clean_hdr_wav);
+            mp4_candidates.push_back(dir + stem + ".MP4");
+            mp4_candidates.push_back(dir + stem + ".mp4");
+            for (const auto &cand : mp4_candidates) {
+                if (parse_mp4_pcm_audio(cand, info.mp4_aud)) break;
+            }
         }
     }
 
@@ -1259,7 +1499,371 @@ static inline void transcode_rdc6_to_rdc4_lt(
     }
 }
 
-// Decode full RDC4 (SRAW LT), RDC6 (SRAW HQ), or RAW16 frame into contiguous 16-bit RGGB Bayer array (width * height)
+// ---------- RDC4 Row-Propagated Clean Chroma Decoder & RDC5 (SRAW LT v2, 64 B/tile) Sub-Block + Chroma-Diff Codec ----------
+
+struct Rdc4HalfUnpacked {
+    int32_t g_x2[32];
+    int32_t g_at_a_x2[32];
+    int32_t a_lo_x2[32];
+    int32_t a_hi_x2[32];
+    int32_t a_mid_x2[32];
+    uint8_t ga[32];
+    int32_t a_scale;
+    int32_t tile_chroma_diff;
+    int32_t tile_weight;
+};
+
+static inline void unpack_rdc4_half30_clean(
+    const uint8_t in30[30],
+    bool swap_ab,
+    const RdcTables &tbl,
+    Rdc4HalfUnpacked &u)
+{
+    static constexpr uint8_t kLut4_Clean[16] = {
+        0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 244
+    };
+
+    uint32_t b_hdr = static_cast<uint32_t>(in30[0]) |
+                     (static_cast<uint32_t>(in30[1]) << 8) |
+                     (static_cast<uint32_t>(in30[2]) << 16);
+    uint32_t b_imin   = b_hdr & 31U;
+    int32_t  b_b14_x2 = static_cast<int32_t>(((b_hdr >> 5) & 0x3FFFU) << 1);
+    uint32_t b_step   = (b_hdr >> 19) & 0xFU;
+    int32_t  b_scale  = kScale14X2[b_step];
+
+    uint32_t a_hdr = static_cast<uint32_t>(in30[3]) |
+                     (static_cast<uint32_t>(in30[4]) << 8) |
+                     (static_cast<uint32_t>(in30[5]) << 16);
+    uint32_t a_imin   = (a_hdr >> 1) & 31U;
+    int32_t  a_b14_x2 = static_cast<int32_t>(((a_hdr >> 6) & 0x3FFFU) << 1);
+    uint32_t a_step   = (a_hdr >> 20) & 0xFU;
+    int32_t  a_scale  = kScale14X2[a_step];
+    u.a_scale = a_scale;
+
+    uint8_t vb32[32];
+    for (int i = 0; i < 16; ++i) {
+        uint8_t b = in30[6 + i];
+        vb32[i * 2 + 0] = kLut4_Clean[b & 0xFU];
+        if (i * 2 + 1 < 31) vb32[i * 2 + 1] = kLut4_Clean[b >> 4];
+    }
+    vb32[31] = 0U;
+
+    uint8_t qa_lo[32], qa_hi[32], qa_mid[32];
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = in30[22 + i];
+        for (int s = 0; s < 4; ++s) {
+            int idx = i * 4 + s;
+            uint8_t code = (b >> (s * 2)) & 3U;
+            if ((i & 1) == 0 && s == 0) {
+                bool hi_half = (code >= 2U);
+                qa_lo[idx]  = hi_half ? 64U : 0U;
+                qa_hi[idx]  = hi_half ? 127U : 63U;
+                qa_mid[idx] = hi_half ? 96U : 32U;
+            } else {
+                qa_lo[idx]  = static_cast<uint8_t>(code * 32U);
+                qa_hi[idx]  = static_cast<uint8_t>(code * 32U + 31U);
+                qa_mid[idx] = static_cast<uint8_t>(code * 32U + 16U);
+            }
+        }
+    }
+    qa_lo[31] = 0U; qa_hi[31] = 0U; qa_mid[31] = 0U;
+
+    const uint8_t *ga = tbl.imin_gather[a_imin];
+    const uint8_t *gb = tbl.imin_gather[b_imin];
+    for (int k = 0; k < 32; ++k) {
+        u.ga[k] = ga[k];
+        u.g_x2[k] = std::clamp<int32_t>(b_b14_x2 + static_cast<int32_t>(vb32[gb[k]]) * b_scale, 0, 32768);
+        uint8_t ai = ga[k];
+        if (ai == 31U) {
+            u.a_lo_x2[k] = u.a_hi_x2[k] = u.a_mid_x2[k] = std::clamp<int32_t>(a_b14_x2, 0, 32768);
+        } else {
+            u.a_lo_x2[k]  = std::clamp<int32_t>(a_b14_x2 + static_cast<int32_t>(qa_lo[ai])  * a_scale, 0, 32768);
+            u.a_hi_x2[k]  = std::clamp<int32_t>(a_b14_x2 + static_cast<int32_t>(qa_hi[ai])  * a_scale, 0, 32768);
+            u.a_mid_x2[k] = std::clamp<int32_t>(a_b14_x2 + static_cast<int32_t>(qa_mid[ai]) * a_scale, 0, 32768);
+        }
+    }
+    for (int k = 0; k < 32; ++k) {
+        u.g_at_a_x2[k] = (!swap_ab)
+            ? ((k > 0)  ? ((u.g_x2[k - 1] + u.g_x2[k]) >> 1) : u.g_x2[0])
+            : ((k < 31) ? ((u.g_x2[k] + u.g_x2[k + 1]) >> 1) : u.g_x2[31]);
+    }
+
+    int64_t dsum = 0, wsum = 0;
+    for (int k = 0; k < 32; ++k) {
+        int32_t d = u.a_mid_x2[k] - u.g_at_a_x2[k];
+        int32_t w = (u.ga[k] == 31U) ? 8 : ((a_scale <= 12) ? 4 : 1);
+        dsum += static_cast<int64_t>(d) * w;
+        wsum += w;
+    }
+    u.tile_chroma_diff = (wsum > 0) ? static_cast<int32_t>(dsum / wsum) : 0;
+    u.tile_weight = std::max<int32_t>(1, 4096 / (4 + a_scale * a_scale));
+}
+
+static inline void decode_rdc4_row_clean(
+    const uint8_t *row_src,
+    uint32_t cols_tile,
+    uint16_t *dst_row,
+    bool swap_ab,
+    const RdcTables &tbl,
+    uint32_t half_offset)
+{
+    std::vector<Rdc4HalfUnpacked> tiles(cols_tile);
+    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+        unpack_rdc4_half30_clean(row_src + ct * 60U + half_offset, swap_ab, tbl, tiles[ct]);
+    }
+
+    std::vector<float> prop_diff(cols_tile, 0.0f);
+    std::vector<float> prop_w(cols_tile, 0.0f);
+    float cur_d = 0.0f, cur_w = 0.0f;
+    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+        cur_w *= 0.82f;
+        cur_d *= 0.82f;
+        float tw = static_cast<float>(tiles[ct].tile_weight);
+        cur_d += tw * static_cast<float>(tiles[ct].tile_chroma_diff);
+        cur_w += tw;
+        prop_diff[ct] += cur_d;
+        prop_w[ct]    += cur_w;
+    }
+    cur_d = 0.0f; cur_w = 0.0f;
+    for (int ct = static_cast<int>(cols_tile) - 1; ct >= 0; --ct) {
+        cur_w *= 0.82f;
+        cur_d *= 0.82f;
+        prop_diff[static_cast<size_t>(ct)] += cur_d;
+        prop_w[static_cast<size_t>(ct)]    += cur_w;
+        float tw = static_cast<float>(tiles[static_cast<size_t>(ct)].tile_weight);
+        cur_d += tw * static_cast<float>(tiles[static_cast<size_t>(ct)].tile_chroma_diff);
+        cur_w += tw;
+    }
+
+    for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+        const auto &u = tiles[ct];
+        uint16_t *dst64 = dst_row + ct * 64U;
+        float row_clean_diff = (prop_w[ct] > 0.0f) ? (prop_diff[ct] / prop_w[ct]) : static_cast<float>(u.tile_chroma_diff);
+        float left_d  = (ct > 0 && prop_w[ct - 1] > 0.0f) ? (prop_diff[ct - 1] / prop_w[ct - 1]) : row_clean_diff;
+        float right_d = (ct + 1 < cols_tile && prop_w[ct + 1] > 0.0f) ? (prop_diff[ct + 1] / prop_w[ct + 1]) : row_clean_diff;
+
+        for (int k = 0; k < 32; ++k) {
+            int32_t ax2 = u.a_mid_x2[k];
+            if (u.ga[k] == 31U) {
+                ax2 = u.a_lo_x2[k];
+            } else if (u.a_scale > 6) {
+                float t = (static_cast<float>(k) + 0.5f) / 32.0f;
+                float neighbor_diff = (t < 0.5f)
+                    ? (left_d * (0.5f - t) + row_clean_diff * (0.5f + t))
+                    : (row_clean_diff * (1.5f - t) + right_d * (t - 0.5f));
+                int32_t pred_a = u.g_at_a_x2[k] + static_cast<int32_t>(std::lround(neighbor_diff));
+                ax2 = std::clamp<int32_t>(pred_a, u.a_lo_x2[k], u.a_hi_x2[k]);
+            }
+            int32_t bx2 = u.g_x2[k];
+            if (!swap_ab) {
+                dst64[k * 2 + 0] = tbl.inv_compand_u16[ax2];
+                dst64[k * 2 + 1] = tbl.inv_compand_u16[bx2];
+            } else {
+                dst64[k * 2 + 0] = tbl.inv_compand_u16[bx2];
+                dst64[k * 2 + 1] = tbl.inv_compand_u16[ax2];
+            }
+        }
+    }
+}
+
+// RDC5 (SRAW LT v2, raw_fmt = 5, 64 B / 64x2 tile = 32 B / half-row):
+// 4 x 16-pixel (8-sample) 12-bit b12 Green sub-blocks + 2 x 32-pixel (16-sample) signed 12-bit Log Chroma-Diff (C - G) sub-blocks.
+static constexpr int32_t kRdc5GStep7[16] = {
+    0, 1, 2, 4, 7, 12, 20, 32, 50, 76, 112, 162, 230, 320, 440, 586
+};
+static constexpr int32_t kRdc5CStep3[16] = {
+    0, 1, 2, 4, 7, 12, 20, 33, 54, 88, 140, 220, 340, 520, 800, 1366
+};
+
+static inline void encode_rdc5_half32_from_b14(
+    const int32_t a_b14[32],
+    const int32_t g_b14[32],
+    bool swap_ab,
+    uint8_t out32[32])
+{
+    int32_t g12[32], g12_rec[32];
+    for (int k = 0; k < 32; ++k) {
+        g12[k] = std::clamp<int32_t>((g_b14[k] + 2) >> 2, 0, 4095);
+    }
+    for (int s = 0; s < 4; ++s) {
+        int32_t gmin = 4095, gmax = 0;
+        for (int j = 0; j < 8; ++j) {
+            int32_t v = g12[s * 8 + j];
+            if (v < gmin) gmin = v;
+            if (v > gmax) gmax = v;
+        }
+        int32_t span = gmax - gmin;
+        uint32_t sidx = 15U;
+        for (uint32_t i = 0; i < 16U; ++i) {
+            if (7 * kRdc5GStep7[i] >= span) { sidx = i; break; }
+        }
+        int32_t step = kRdc5GStep7[sidx];
+        wr_u16(out32 + s * 2, static_cast<uint16_t>((gmin & 0xFFF) | (sidx << 12)));
+
+        uint32_t pack24 = 0U;
+        for (int j = 0; j < 8; ++j) {
+            int32_t v = g12[s * 8 + j];
+            uint32_t q = (step > 0) ? static_cast<uint32_t>(std::clamp<int32_t>((v - gmin + (step >> 1)) / step, 0, 7)) : 0U;
+            pack24 |= (q << (j * 3));
+            g12_rec[s * 8 + j] = std::clamp<int32_t>(gmin + static_cast<int32_t>(q) * step, 0, 4095);
+        }
+        out32[8 + s * 3 + 0] = static_cast<uint8_t>(pack24 & 0xFFU);
+        out32[8 + s * 3 + 1] = static_cast<uint8_t>((pack24 >> 8) & 0xFFU);
+        out32[8 + s * 3 + 2] = static_cast<uint8_t>((pack24 >> 16) & 0xFFU);
+    }
+
+    int32_t dc12[32];
+    for (int k = 0; k < 32; ++k) {
+        int32_t a12 = std::clamp<int32_t>((a_b14[k] + 2) >> 2, 0, 4095);
+        int32_t g_at_a = (!swap_ab)
+            ? ((k > 0)  ? ((g12_rec[k - 1] + g12_rec[k]) >> 1) : g12_rec[0])
+            : ((k < 31) ? ((g12_rec[k] + g12_rec[k + 1]) >> 1) : g12_rec[31]);
+        dc12[k] = std::clamp<int32_t>(a12 - g_at_a, -2048, 2047);
+    }
+    for (int h = 0; h < 2; ++h) {
+        int32_t cmin = 2047, cmax = -2048;
+        for (int j = 0; j < 16; ++j) {
+            int32_t d = dc12[h * 16 + j];
+            if (d < cmin) cmin = d;
+            if (d > cmax) cmax = d;
+        }
+        int32_t span = cmax - cmin;
+        uint32_t sidx = 15U;
+        for (uint32_t i = 0; i < 16U; ++i) {
+            if (3 * kRdc5CStep3[i] >= span) { sidx = i; break; }
+        }
+        int32_t step = kRdc5CStep3[sidx];
+        wr_u16(out32 + 20 + h * 2, static_cast<uint16_t>((static_cast<uint16_t>(cmin) & 0xFFFU) | (sidx << 12)));
+
+        uint32_t pack32 = 0U;
+        for (int j = 0; j < 16; ++j) {
+            int32_t d = dc12[h * 16 + j];
+            uint32_t q = (step > 0) ? static_cast<uint32_t>(std::clamp<int32_t>((d - cmin + (step >> 1)) / step, 0, 3)) : 0U;
+            pack32 |= (q << (j * 2));
+        }
+        wr_u32(out32 + 24 + h * 4, pack32);
+    }
+}
+
+static inline void decode_rdc5_lt_half32(
+    const uint8_t in32[32],
+    uint16_t *dst_row64,
+    bool swap_ab,
+    const RdcTables &tbl)
+{
+    int32_t g12[32];
+    for (int s = 0; s < 4; ++s) {
+        uint16_t hdr  = rd_u16(in32 + s * 2);
+        int32_t  gmin = static_cast<int32_t>(hdr & 0xFFFU);
+        int32_t  step = kRdc5GStep7[(hdr >> 12) & 0xFU];
+        uint32_t pack24 = static_cast<uint32_t>(in32[8 + s * 3 + 0]) |
+                          (static_cast<uint32_t>(in32[8 + s * 3 + 1]) << 8) |
+                          (static_cast<uint32_t>(in32[8 + s * 3 + 2]) << 16);
+        for (int j = 0; j < 8; ++j) {
+            uint32_t q = (pack24 >> (j * 3)) & 7U;
+            g12[s * 8 + j] = std::clamp<int32_t>(gmin + static_cast<int32_t>(q) * step, 0, 4095);
+        }
+    }
+    for (int h = 0; h < 2; ++h) {
+        uint16_t chdr = rd_u16(in32 + 20 + h * 2);
+        int32_t  cmin = static_cast<int32_t>(chdr & 0xFFFU);
+        if (cmin & 0x800) cmin -= 4096;
+        int32_t  step = kRdc5CStep3[(chdr >> 12) & 0xFU];
+        uint32_t pack32 = rd_u32(in32 + 24 + h * 4);
+        for (int j = 0; j < 16; ++j) {
+            int k = h * 16 + j;
+            uint32_t q = (pack32 >> (j * 2)) & 3U;
+            int32_t g_at_a = (!swap_ab)
+                ? ((k > 0)  ? ((g12[k - 1] + g12[k]) >> 1) : g12[0])
+                : ((k < 31) ? ((g12[k] + g12[k + 1]) >> 1) : g12[31]);
+            int32_t a12 = std::clamp<int32_t>(g_at_a + cmin + static_cast<int32_t>(q) * step, 0, 4095);
+            int32_t ax2 = a12 << 3;
+            int32_t bx2 = g12[k] << 3;
+            if (!swap_ab) {
+                dst_row64[k * 2 + 0] = tbl.inv_compand_u16[ax2];
+                dst_row64[k * 2 + 1] = tbl.inv_compand_u16[bx2];
+            } else {
+                dst_row64[k * 2 + 0] = tbl.inv_compand_u16[bx2];
+                dst_row64[k * 2 + 1] = tbl.inv_compand_u16[ax2];
+            }
+        }
+    }
+}
+
+static inline void transcode_rdc6_to_rdc5_lt(
+    const uint8_t *rdc6_src,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_lt64)
+{
+    uint32_t rows_half = height / 2U;
+    uint32_t cols_tile = width / 64U;
+    const RdcTables &tbl = rdc_tables();
+
+    auto unpack_half_b14 = [&tbl](const uint8_t half[64], int32_t a_b14[32], int32_t g_b14[32]) {
+        uint64_t w0 = rd_u64(half);
+        uint32_t b_step   = static_cast<uint32_t>((w0 >> 59) & 0xFU);
+        int32_t  b_b14_x2 = static_cast<int32_t>(((w0 >> 45) & 0x3FFFU) << 1);
+        uint32_t b_imin   = static_cast<uint32_t>((w0 >> 40) & 31U);
+        int32_t  b_scale  = kScale14X2[b_step];
+
+        uint8_t vb32[32];
+        for (int i = 0; i < 31; ++i) vb32[i] = half[kIdxB[i]];
+        vb32[31] = 0U;
+
+        uint32_t a_step   = static_cast<uint32_t>((w0 >> 28) & 0xFU);
+        int32_t  a_b14_x2 = static_cast<int32_t>(((w0 >> 14) & 0x3FFFU) << 1);
+        uint32_t a_imin   = static_cast<uint32_t>((w0 >> 9) & 31U);
+        int32_t  a_scale  = kScale14X2[a_step];
+
+        uint8_t buf29[29];
+        buf29[0] = static_cast<uint8_t>(half[1] & 1U);
+        buf29[1] = half[0];
+        for (int i = 0; i < 26; ++i) buf29[2 + i] = half[kIdxA[i]];
+        buf29[28] = 0U;
+
+        uint8_t va32[32];
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t *gp = buf29 + g * 7;
+            uint8_t *vp = va32 + g * 8;
+            vp[0] = static_cast<uint8_t>(((gp[0] << 6) | (gp[1] >> 2)) & 0x7FU);
+            vp[1] = static_cast<uint8_t>(((gp[1] << 5) | (gp[2] >> 3)) & 0x7FU);
+            vp[2] = static_cast<uint8_t>(((gp[2] << 4) | (gp[3] >> 4)) & 0x7FU);
+            vp[3] = static_cast<uint8_t>(((gp[3] << 3) | (gp[4] >> 5)) & 0x7FU);
+            vp[4] = static_cast<uint8_t>(((gp[4] << 2) | (gp[5] >> 6)) & 0x7FU);
+            vp[5] = static_cast<uint8_t>(((gp[5] << 1) | (gp[6] >> 7)) & 0x7FU);
+            vp[6] = static_cast<uint8_t>(gp[6] & 0x7FU);
+            vp[7] = static_cast<uint8_t>((gp[7] >> 1) & 0x7FU);
+        }
+        va32[31] = 0U;
+
+        const uint8_t *ga = tbl.imin_gather[a_imin];
+        const uint8_t *gb = tbl.imin_gather[b_imin];
+        for (int k = 0; k < 32; ++k) {
+            a_b14[k] = std::clamp<int32_t>((a_b14_x2 + static_cast<int32_t>(va32[ga[k]]) * a_scale + 1) >> 1, 0, 16383);
+            g_b14[k] = std::clamp<int32_t>((b_b14_x2 + static_cast<int32_t>(vb32[gb[k]]) * b_scale + 1) >> 1, 0, 16383);
+        }
+    };
+
+    for (uint32_t rh = 0; rh < rows_half; ++rh) {
+        for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+            const uint8_t *tile = rdc6_src + (static_cast<size_t>(rh) * cols_tile + ct) * 128U;
+            uint8_t h0[64], h1[64];
+            for (int blk = 0; blk < 8; ++blk) {
+                std::memcpy(h0 + blk * 8, tile + blk * 16 + 0, 8);
+                std::memcpy(h1 + blk * 8, tile + blk * 16 + 8, 8);
+            }
+            int32_t a0[32], g0[32], a1[32], g1[32];
+            unpack_half_b14(h0, a0, g0);
+            unpack_half_b14(h1, a1, g1);
+            uint8_t *dst64 = out_lt64 + (static_cast<size_t>(rh) * cols_tile + ct) * 64U;
+            encode_rdc5_half32_from_b14(a0, g0, false, dst64 + 0);
+            encode_rdc5_half32_from_b14(a1, g1, true,  dst64 + 32);
+        }
+    }
+}
+
+// Decode full RDC4 (legacy LT), RDC5 (SRAW LT v2), RDC6 (SRAW HQ), or RAW16 frame into contiguous 16-bit RGGB Bayer array
 static inline bool decode_bayer_u16(
     const uint8_t *payload,
     size_t payload_len,
@@ -1277,14 +1881,9 @@ static inline bool decode_bayer_u16(
         const RdcTables &tbl = rdc_tables();
 
         auto decode_lt_row_pair = [&](uint32_t rh) {
-            uint16_t *d0 = out_bayer + (rh * 2U + 0U) * width;
-            uint16_t *d1 = out_bayer + (rh * 2U + 1U) * width;
             const uint8_t *row_src = payload + static_cast<size_t>(rh) * cols_tile * 60U;
-            for (uint32_t ct = 0; ct < cols_tile; ++ct) {
-                const uint8_t *tile60 = row_src + ct * 60U;
-                decode_rdc4_lt_half30(tile60 + 0,  d0 + ct * 64U, false, tbl);
-                decode_rdc4_lt_half30(tile60 + 30, d1 + ct * 64U, true,  tbl);
-            }
+            decode_rdc4_row_clean(row_src, cols_tile, out_bayer + (rh * 2U + 0U) * width, false, tbl, 0U);
+            decode_rdc4_row_clean(row_src, cols_tile, out_bayer + (rh * 2U + 1U) * width, true,  tbl, 30U);
         };
 
 #ifdef __APPLE__
@@ -1293,6 +1892,34 @@ static inline bool decode_bayer_u16(
         });
 #else
         for (uint32_t rh = 0; rh < rows_half; ++rh) decode_lt_row_pair(rh);
+#endif
+        return true;
+    }
+    if (raw_fmt == 5U) {
+        if ((width % 64U) != 0U || (height & 1U) != 0U) return false;
+        uint32_t rows_half = height / 2U;
+        uint32_t cols_tile = width / 64U;
+        size_t expected = static_cast<size_t>(rows_half) * cols_tile * 64U;
+        if (payload_len < expected) return false;
+        const RdcTables &tbl = rdc_tables();
+
+        auto decode_lt5_row_pair = [&](uint32_t rh) {
+            uint16_t *d0 = out_bayer + (rh * 2U + 0U) * width;
+            uint16_t *d1 = out_bayer + (rh * 2U + 1U) * width;
+            const uint8_t *row_src = payload + static_cast<size_t>(rh) * cols_tile * 64U;
+            for (uint32_t ct = 0; ct < cols_tile; ++ct) {
+                const uint8_t *tile64 = row_src + ct * 64U;
+                decode_rdc5_lt_half32(tile64 + 0,  d0 + ct * 64U, false, tbl);
+                decode_rdc5_lt_half32(tile64 + 32, d1 + ct * 64U, true,  tbl);
+            }
+        };
+
+#ifdef __APPLE__
+        dispatch_apply(rows_half, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t rh) {
+            decode_lt5_row_pair(static_cast<uint32_t>(rh));
+        });
+#else
+        for (uint32_t rh = 0; rh < rows_half; ++rh) decode_lt5_row_pair(rh);
 #endif
         return true;
     }
@@ -1374,7 +2001,10 @@ static inline void resolve_raw_color_params(
     float &out_bg,
     float &out_exp_gain,
     float &out_hl_recovery,
-    float out_matrix[9])
+    float out_matrix[9],
+    uint32_t clip_iso = 800U,
+    float *out_contrast = nullptr,
+    float *out_saturation = nullptr)
 {
     ColorOutputMode cm = default_color_mode;
     float ev   = 0.0f;
@@ -1382,19 +2012,30 @@ static inline void resolve_raw_color_params(
     float tint = 0.0f;
     float hlr  = 1.0f;
     bool  as_shot = true;
+    uint32_t target_iso = 0U;
+    float contrast = 0.0f;
+    float saturation = 0.0f;
 
     if (settings && settings->magic == kPrefsMagicSRWP) {
         if (settings->color_space == 1U)      cm = COLOR_REC709_SCENE;
         else if (settings->color_space == 2U) cm = COLOR_SLOG3_SGAMUT3_CINE;
         else if (settings->color_space == 3U) cm = COLOR_LINEAR_REC709;
+        else if (settings->color_space == 4U) cm = COLOR_REC709_STD;
         ev      = std::clamp(settings->exposure_ev, -6.0f, 6.0f);
         kelv    = std::clamp(settings->wb_kelvin, 2000.0f, 12000.0f);
         tint    = std::clamp(settings->wb_tint, -100.0f, 100.0f);
         hlr     = std::clamp(settings->highlight_recovery, 0.0f, 1.0f);
         as_shot = (settings->use_as_shot_wb != 0U);
+        if (settings->version >= 2U) {
+            target_iso = (settings->target_iso >= 50U && settings->target_iso <= 409600U) ? settings->target_iso : 0U;
+            contrast   = std::isfinite(settings->contrast) ? std::clamp(settings->contrast, -100.0f, 100.0f) : 0.0f;
+            saturation = std::isfinite(settings->saturation) ? std::clamp(settings->saturation, -100.0f, 100.0f) : 0.0f;
+        }
     }
     if (force_linear_709) cm = COLOR_LINEAR_REC709;
     out_color_mode = cm;
+    if (out_contrast)   *out_contrast   = contrast;
+    if (out_saturation) *out_saturation = saturation;
 
     float base_k = static_cast<float>((clip_wb_kelvin >= 2000U && clip_wb_kelvin <= 12000U) ? clip_wb_kelvin : 5500U);
     float target_k = as_shot ? base_k : kelv;
@@ -1415,16 +2056,32 @@ static inline void resolve_raw_color_params(
         bg /= tint_g;
     }
 
+    float base_iso = static_cast<float>((clip_iso >= 50U && clip_iso <= 409600U) ? clip_iso : 800U);
+    float iso_gain = (target_iso >= 50U) ? (static_cast<float>(target_iso) / base_iso) : 1.0f;
+    // Real Sony A7S III CAMLV hardware buffers (wb_premultiplied == true) carry +1.85 EV (3.60x) Base-ISO highlight headroom
+    float sensor_headroom = wb_premultiplied ? kSonySensorBaseLinearScale : 1.0f;
+
     out_rg          = rg;
     out_gg          = gg;
     out_bg          = bg;
-    out_exp_gain    = std::exp2(ev);
+    out_exp_gain    = sensor_headroom * iso_gain * std::exp2(ev);
     out_hl_recovery = hlr;
 
     if (cm == COLOR_SLOG3_SGAMUT3_CINE) {
-        out_matrix[0] =  1.245f; out_matrix[1] = -0.195f; out_matrix[2] = -0.050f;
-        out_matrix[3] = -0.105f; out_matrix[4] =  1.285f; out_matrix[5] = -0.180f;
-        out_matrix[6] =  0.015f; out_matrix[7] = -0.265f; out_matrix[8] =  1.250f;
+        if (wb_premultiplied) {
+            out_matrix[0] =  1.220f; out_matrix[1] = -0.170f; out_matrix[2] = -0.050f;
+            out_matrix[3] = -0.090f; out_matrix[4] =  1.250f; out_matrix[5] = -0.160f;
+            out_matrix[6] =  0.010f; out_matrix[7] = -0.240f; out_matrix[8] =  1.230f;
+        } else {
+            out_matrix[0] =  1.245f; out_matrix[1] = -0.195f; out_matrix[2] = -0.050f;
+            out_matrix[3] = -0.105f; out_matrix[4] =  1.285f; out_matrix[5] = -0.180f;
+            out_matrix[6] =  0.015f; out_matrix[7] = -0.265f; out_matrix[8] =  1.250f;
+        }
+    } else if (wb_premultiplied) {
+        // Calibrated post-WB Sony IMX510 -> Rec.709 / S-Cinetone matrix (rows sum strictly to 1.000)
+        out_matrix[0] =  1.520f; out_matrix[1] = -0.410f; out_matrix[2] = -0.110f;
+        out_matrix[3] = -0.160f; out_matrix[4] =  1.380f; out_matrix[5] = -0.220f;
+        out_matrix[6] = -0.020f; out_matrix[7] = -0.380f; out_matrix[8] =  1.400f;
     } else {
         out_matrix[0] =  1.718f; out_matrix[1] = -0.562f; out_matrix[2] = -0.155f;
         out_matrix[3] = -0.186f; out_matrix[4] =  1.610f; out_matrix[5] = -0.424f;
@@ -1439,11 +2096,49 @@ static inline float linear_to_slog3(float x) {
     return (x * (171.2102946929f - 95.0f) / 0.01125000f + 95.0f) / 1023.0f;
 }
 
+static inline float slog3_to_linear(float y) {
+    float cv = y * 1023.0f;
+    if (cv >= 171.2102946929f) {
+        return std::pow(10.0f, (cv - 420.0f) / 261.5f) * (0.18f + 0.01f) - 0.01f;
+    }
+    return (cv - 95.0f) * 0.01125000f / (171.2102946929f - 95.0f);
+}
+
+// Sony S-Cinetone inspired Filmic Rec.709 OETF: natural skin/midtone contrast + smooth +2.6 EV highlight roll-off
+static inline float linear_to_scinetone(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float compressed = (x * (1.0f + 0.14f * x)) / (1.0f + 0.86f * x);
+    float g = (compressed < 0.0180539685f) ? (4.5f * compressed)
+                                           : (1.0992968268f * std::pow(compressed, 0.45f) - 0.0992968268f);
+    if (g <= 1.0f) {
+        return g * g * (3.0f - 2.0f * g) * 0.20f + g * 0.80f;
+    }
+    return g;
+}
+
 static inline float linear_to_rec709_soft(float x) {
     if (x <= 0.0f) return 0.0f;
     float xs = (x <= 0.80f) ? x : (0.80f + 0.40f * std::log1pf((x - 0.80f) / 0.40f));
     if (xs < 0.0180539685f) return 4.5f * xs;
     return 1.0992968268f * std::pow(xs, 0.45f) - 0.0992968268f;
+}
+
+static inline void apply_grade_contrast_sat(float &r, float &g, float &b, float contrast, float saturation, float pivot) {
+    if (std::fabs(contrast) > 0.05f) {
+        float c_gain = std::exp2(contrast / 100.0f);
+        auto cp = [c_gain, pivot](float v) -> float {
+            if (v <= 0.0f) return v;
+            return pivot * std::pow(std::max(1e-6f, v / pivot), c_gain);
+        };
+        r = cp(r); g = cp(g); b = cp(b);
+    }
+    if (std::fabs(saturation) > 0.05f) {
+        float s_gain = std::max(0.0f, 1.0f + saturation / 100.0f);
+        float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        r = luma + (r - luma) * s_gain;
+        g = luma + (g - luma) * s_gain;
+        b = luma + (b - luma) * s_gain;
+    }
 }
 
 // Render decoded 16-bit RGGB Bayer into Premiere Pro BGRA_4444_32f or BGRA_4444_8u with arbitrary output size
@@ -1464,17 +2159,18 @@ static inline void debayer_to_bgra(
     bool bottom_up,
     bool wb_premultiplied = false,
     const RawDecodeSettings *settings = nullptr,
-    bool force_linear_709 = false)
+    bool force_linear_709 = false,
+    uint32_t clip_iso = 800U)
 {
     if (dst_w == 0 || dst_h == 0 || act_w < 4 || act_h < 4) return;
 
     float inv_range = 1.0f / std::max(1.0f, static_cast<float>(white_level) - static_cast<float>(black_level));
     float blk = static_cast<float>(black_level);
     ColorOutputMode eff_cmode = color_mode;
-    float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 0.0f;
+    float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 0.0f, contrast = 0.0f, saturation = 0.0f;
     float mtx[9];
     resolve_raw_color_params(wb_kelvin, wb_premultiplied, color_mode, force_linear_709, settings,
-                             eff_cmode, rg, gg, bg, exp_gain, hl_rec, mtx);
+                             eff_cmode, rg, gg, bg, exp_gain, hl_rec, mtx, clip_iso, &contrast, &saturation);
     const float m00 = mtx[0], m01 = mtx[1], m02 = mtx[2];
     const float m10 = mtx[3], m11 = mtx[4], m12 = mtx[5];
     const float m20 = mtx[6], m21 = mtx[7], m22 = mtx[8];
@@ -1585,11 +2281,17 @@ static inline void debayer_to_bgra(
             float g = m10 * r_lin + m11 * g_lin + m12 * b_lin;
             float b = m20 * r_lin + m21 * g_lin + m22 * b_lin;
 
+            apply_grade_contrast_sat(r, g, b, contrast, saturation, 0.18f);
+
             if (eff_cmode == COLOR_SLOG3_SGAMUT3_CINE) {
                 r = linear_to_slog3(std::max(0.0f, r));
                 g = linear_to_slog3(std::max(0.0f, g));
                 b = linear_to_slog3(std::max(0.0f, b));
             } else if (eff_cmode == COLOR_REC709_SCENE) {
+                r = wb_premultiplied ? linear_to_scinetone(r) : linear_to_rec709_soft(r);
+                g = wb_premultiplied ? linear_to_scinetone(g) : linear_to_rec709_soft(g);
+                b = wb_premultiplied ? linear_to_scinetone(b) : linear_to_rec709_soft(b);
+            } else if (eff_cmode == COLOR_REC709_STD) {
                 r = linear_to_rec709_soft(r);
                 g = linear_to_rec709_soft(g);
                 b = linear_to_rec709_soft(b);
@@ -1697,8 +2399,94 @@ static inline bool read_wav_planar_f32(
     return true;
 }
 
+// Read planar 32-bit float audio channels from companion Sony XAVC .MP4 ('twos' / 'sowt' / 'in24' / 'lpcm')
+static inline bool read_mp4_planar_f32(
+    const Mp4AudioInfo &mp4,
+    int64_t start_frame,
+    int64_t num_frames,
+    float **out_channels,
+    uint32_t num_out_ch)
+{
+    if (!out_channels || num_frames <= 0 || num_out_ch == 0) return true;
+    for (uint32_t c = 0; c < num_out_ch; ++c) {
+        if (out_channels[c]) {
+            std::memset(out_channels[c], 0, static_cast<size_t>(num_frames) * sizeof(float));
+        }
+    }
+    if (!mp4.valid || start_frame >= static_cast<int64_t>(mp4.total_frames)) return true;
+
+    int64_t skip_lead = 0;
+    if (start_frame < 0) {
+        skip_lead = -start_frame;
+        start_frame = 0;
+    }
+    int64_t avail = static_cast<int64_t>(mp4.total_frames) - start_frame;
+    int64_t to_read = std::min<int64_t>(num_frames - skip_lead, avail);
+    if (to_read <= 0) return true;
+
+    int fd = ::open(mp4.path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+
+    uint64_t cur_pos = static_cast<uint64_t>(start_frame);
+    uint64_t end_pos = cur_pos + static_cast<uint64_t>(to_read);
+    auto it = std::upper_bound(
+        mp4.chunks.begin(), mp4.chunks.end(), cur_pos,
+        [](uint64_t target, const Mp4PcmChunk &c) {
+            return target < (c.start_frame + c.frame_count);
+        });
+
+    uint32_t ch_lim = std::min<uint32_t>(num_out_ch, mp4.channels);
+    uint32_t bps_bytes = mp4.bits_per_sample / 8U;
+    std::vector<uint8_t> tmp;
+    int64_t dst_cursor = skip_lead;
+
+    for (; it != mp4.chunks.end() && cur_pos < end_pos; ++it) {
+        uint64_t c_start = it->start_frame;
+        uint64_t c_end   = c_start + it->frame_count;
+        if (cur_pos >= c_end) continue;
+        if (c_start > cur_pos) {
+            uint64_t gap = std::min<uint64_t>(c_start - cur_pos, end_pos - cur_pos);
+            dst_cursor += static_cast<int64_t>(gap);
+            cur_pos += gap;
+            if (cur_pos >= end_pos) break;
+        }
+        uint64_t sub_off = cur_pos - c_start;
+        uint64_t sub_cnt = std::min<uint64_t>(c_end - cur_pos, end_pos - cur_pos);
+        size_t sub_bytes = static_cast<size_t>(sub_cnt) * mp4.block_align;
+        tmp.resize(sub_bytes);
+        if (!pread_exact(fd, tmp.data(), sub_bytes, it->file_offset + sub_off * mp4.block_align)) {
+            ::close(fd);
+            return false;
+        }
+        for (uint64_t i = 0; i < sub_cnt; ++i) {
+            const uint8_t *fp = tmp.data() + static_cast<size_t>(i) * mp4.block_align;
+            for (uint32_t c = 0; c < ch_lim; ++c) {
+                if (!out_channels[c]) continue;
+                const uint8_t *sp = fp + c * bps_bytes;
+                float s = 0.0f;
+                if (mp4.bits_per_sample == 16U) {
+                    int16_t v = mp4.big_endian
+                        ? static_cast<int16_t>((static_cast<uint16_t>(sp[0]) << 8) | sp[1])
+                        : static_cast<int16_t>((static_cast<uint16_t>(sp[1]) << 8) | sp[0]);
+                    s = static_cast<float>(v) * (1.0f / 32768.0f);
+                } else if (mp4.bits_per_sample == 24U) {
+                    int32_t v = mp4.big_endian
+                        ? ((static_cast<int32_t>(sp[0]) << 24) | (static_cast<int32_t>(sp[1]) << 16) | (static_cast<int32_t>(sp[2]) << 8))
+                        : ((static_cast<int32_t>(sp[2]) << 24) | (static_cast<int32_t>(sp[1]) << 16) | (static_cast<int32_t>(sp[0]) << 8));
+                    s = static_cast<float>(v >> 8) * (1.0f / 8388608.0f);
+                }
+                out_channels[c][dst_cursor + static_cast<int64_t>(i)] = s;
+            }
+        }
+        dst_cursor += static_cast<int64_t>(sub_cnt);
+        cur_pos += sub_cnt;
+    }
+    ::close(fd);
+    return true;
+}
+
 // Unified planar 32-bit float audio reader: reads embedded unlimited AUD3 stream inside .SRAW first,
-// or falls back seamlessly to companion Broadcast .WAV
+// or falls back seamlessly to companion Broadcast .WAV or simultaneously recorded Sony XAVC .MP4
 static inline bool read_clip_audio_planar_f32(
     int sraw_fd,
     const ClipInfo &clip,
@@ -1708,7 +2496,10 @@ static inline bool read_clip_audio_planar_f32(
     uint32_t num_out_ch)
 {
     if (!clip.has_embedded_audio()) {
-        return read_wav_planar_f32(clip.wav, start_frame, num_frames, out_channels, num_out_ch);
+        if (clip.wav.valid) {
+            return read_wav_planar_f32(clip.wav, start_frame, num_frames, out_channels, num_out_ch);
+        }
+        return read_mp4_planar_f32(clip.mp4_aud, start_frame, num_frames, out_channels, num_out_ch);
     }
     if (!out_channels || num_frames <= 0 || num_out_ch == 0) return true;
     for (uint32_t c = 0; c < num_out_ch; ++c) {

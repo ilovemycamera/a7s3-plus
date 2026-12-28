@@ -132,7 +132,7 @@ enum ResolveColorScience : uint32_t {
     CS_DAVINCI_WG_INTERMEDIATE = 0, // DaVinci Wide Gamut / DaVinci Intermediate (native RCM working space)
     CS_SLOG3_SGAMUT3_CINE      = 1, // Sony S-Log3 / S-Gamut3.Cine
     CS_ACESCCT_AP1             = 2, // AMPAS ACEScct / AP1
-    CS_REC709_SOFT             = 3, // Rec.709 Cinema Soft-Shoulder (display-referred)
+    CS_REC709_SOFT             = 3, // Sony S-Cinetone Filmic Rec.709 (display-referred)
     CS_LINEAR_SGAMUT3_CINE     = 4, // Linear Scene-Referred S-Gamut3.Cine
 };
 
@@ -149,6 +149,8 @@ struct OfxRenderParams {
     uint32_t black_level       = 512;
     uint32_t white_level       = 65535;
     uint32_t clip_wb_kelvin    = 5500;
+    uint32_t clip_iso          = 800;
+    uint32_t target_iso        = 0; // 0 = As Shot ISO
     bool     wb_premultiplied  = false;
 
     ResolveColorScience color_science = CS_DAVINCI_WG_INTERMEDIATE;

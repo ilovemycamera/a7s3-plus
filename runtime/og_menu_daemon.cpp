@@ -574,6 +574,12 @@ static fn_osal_rcv_msg_tmo p_osal_rcv_msg_tmo;
 static fn_osal_snd_sync_msg p_osal_snd_sync_msg;
 static fn_osal_free_msg p_osal_free_msg;
 
+static void ensure_u_osal_init(void) {
+    if (g_uipc_base && p_u_osal_init && *(volatile uint64_t *)(g_uipc_base + 0x1b560 + 8) == 0) {
+        p_u_osal_init();
+    }
+}
+
 static uint64_t my_dmm_alloc_ex(uint32_t size, uint32_t *out_handle, uint32_t *out_got_size) {
     uint32_t msgq_id = 0;
     if (p_osal_dynamic_id(0x2a, 0x3d, (uint64_t)&msgq_id) != 0) return 0;
@@ -1865,9 +1871,9 @@ static void try_patch_ram_uxc_cand(uint64_t cand) {
             replace_ram_uxc_str(ram_uxc, 0x061bc, 12, "SRAW LT");
             replace_ram_uxc_str(ram_uxc, 0x061cc, 16, "SRAW HQ");
             replace_ram_uxc_str(ram_uxc, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.");
-            replace_ram_uxc_str(ram_uxc, 0x060dc, 92, "12-bit SRAW LT (~128 MB/s): full 4240x2832 Open Gate RAW for regular SD cards.");
-            replace_ram_uxc_str(ram_uxc, 0x0613c, 108, "12-bit SRAW HQ (~293 MB/s): 1:1 hardware RDC6 12-bit Bayer for CFexpress Type A cards.");
-            replace_ram_uxc_str(ram_uxc, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD card.");
+            replace_ram_uxc_str(ram_uxc, 0x060dc, 92, "12-bit SRAW LT + MP4 (~146 MB/s): 4240x2832 RAW + native camera playback.");
+            replace_ram_uxc_str(ram_uxc, 0x0613c, 108, "12-bit SRAW HQ + MP4 (~293 MB/s): 1:1 RDC6 Bayer + native playback (CFexpress Type A).");
+            replace_ram_uxc_str(ram_uxc, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD (+MP4).");
         } else if (lang == 0x0f && ram_uxc[0x15a38] == 0x34 && ram_uxc[0x15a39] == 0x65) {
             replace_ram_uxc_str(ram_uxc, 0x15a3f, 28, "1993 DOOM (E1M1)");
             replace_ram_uxc_str(ram_uxc, 0x15a63, 28, "1993 DOOM (E1M1)");
@@ -1984,9 +1990,9 @@ static void patch_uxc_doom_strings(void) {
         pwrite_uxc_str(fd, 0x061bc, 12, "SRAW LT");
         pwrite_uxc_str(fd, 0x061cc, 16, "SRAW HQ");
         pwrite_uxc_str(fd, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.");
-        pwrite_uxc_str(fd, 0x060dc, 92, "12-bit SRAW LT (~128 MB/s): full 4240x2832 Open Gate RAW for regular SD cards.");
-        pwrite_uxc_str(fd, 0x0613c, 108, "12-bit SRAW HQ (~293 MB/s): 1:1 hardware RDC6 12-bit Bayer for CFexpress Type A cards.");
-        pwrite_uxc_str(fd, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD card.");
+        pwrite_uxc_str(fd, 0x060dc, 92, "12-bit SRAW LT + MP4 (~146 MB/s): 4240x2832 RAW + native camera playback.");
+        pwrite_uxc_str(fd, 0x0613c, 108, "12-bit SRAW HQ + MP4 (~293 MB/s): 1:1 RDC6 Bayer + native playback (CFexpress Type A).");
+        pwrite_uxc_str(fd, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD (+MP4).");
         sc4(57, fd, 0, 0, 0);
     }
     patch_uxc_ram_only();
@@ -2426,56 +2432,22 @@ extern "C" void hook_input_node_0a(void *self, void *ev, void *a2, void *a3) {
             return;
         }
 
-        // 2. Launch In-Camera .SRAW Player on physical PLAYBACK (0x1f7) when 12-bit SRAW mode != Off
-        if (key == 0x1f7U && !sraw::is_busy() && sraw::get_mode() != 0U) {
-            uint32_t cur_sys = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
-            uint32_t cur_opt = *(volatile uint32_t *)(g_appfw_base + 0x7f72268);
-            uint32_t rec360  = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
-            if (cur_sys == 3U && cur_opt == 0U && rec360 == 0U && is_menu_closed()) {
-                if (press == 1U) {
-                    g_swallowed_play_key = 0x1f7U;
-                    if (g_uipc_base && *(volatile uint64_t *)(g_uipc_base + 0x1b560 + 8) == 0) {
-                        p_u_osal_init();
-                    }
-                    sraw::player_open();
-                }
-                return;
-            }
-        }
-
-        if (key == 0x1f0U) { // Physical Red MOVIE REC button
-            if (sraw::is_busy()) {
-                if (press == 1U) {
-                    g_swallowed_rec_down = 1U;
+        // All physical buttons (PLAYBACK 0x1f7, MOVIE REC 0x1f0, MENU 0x1ab) pass straight through to
+        // Sony's native firmware! PLAYBACK opens Sony's built-in hardware video player natively, and
+        // MOVIE REC starts/stops simultaneous XAVC .MP4 + 12-bit .SRAW recording.
+        if (sraw::is_recording_simultaneous()) {
+            if ((key == 0x1f0U || key == 0x1abU || key == 0x1f7U) && press == 1U) {
+                uint64_t t0 = sraw::get_rec_start_ns();
+                if (t0 > 0ULL && (sraw::now_ns() - t0) > 450000000ULL) {
                     sraw::request_stop();
-                } else {
-                    g_swallowed_rec_down = 0U;
-                }
-                return;
-            }
-            if (press == 0U && g_swallowed_rec_down) {
-                g_swallowed_rec_down = 0U;
-                return;
-            }
-            if (sraw::get_mode() != 0U) {
-                uint32_t cur_sys = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
-                uint32_t cur_opt = *(volatile uint32_t *)(g_appfw_base + 0x7f72268);
-                uint32_t rec360  = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
-                if (cur_sys == 3U && cur_opt == 0U && rec360 == 0U && is_menu_closed()) {
-                    if (press == 1U) {
-                        g_swallowed_rec_down = 1U;
-                        if (g_uipc_base && *(volatile uint64_t *)(g_uipc_base + 0x1b560 + 8) == 0) {
-                            p_u_osal_init();
-                        }
-                        sraw::request_start(sraw::get_mode());
-                    }
-                    return;
                 }
             }
-        } else if ((key == 0x1abU || key == 0x1f7U) && sraw::is_busy()) {
-            // Safety auto-stop on MENU (0x1ab) or PLAYBACK (0x1f7) while recording 12-bit SRAW
-            if (press == 1U) sraw::request_stop();
-            return;
+        } else if (sraw::is_busy()) {
+            // Standalone USB sraw_cmd diagnostic recording: stop cleanly on physical REC / MENU / PLAYBACK
+            if ((key == 0x1f0U || key == 0x1abU || key == 0x1f7U) && press == 1U) {
+                sraw::request_stop();
+                return;
+            }
         }
     }
     if (g_appfw_base) {
@@ -3027,7 +2999,7 @@ static void *og_worker(void *) {
         prev_sys = cur_sys;
         if (cur_sys == 4U && cur_opt == 2U) {
             g_was_usb = 1;
-        } else if (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && rec360 == 0U && is_movie_or_sq_exp(cur_exp)) {
+        } else if (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && rec360 == 0U && !sraw::is_mpr_recording() && is_movie_or_sq_exp(cur_exp)) {
             // Immediately reconfigure Movie Format + EE right after patching CP RAM so CP does not stream stale 16:9 frames
             g_pending_sensor_restart = 0;
             execute_sensor_mode_bounce();
@@ -3057,6 +3029,7 @@ static void *og_worker(void *) {
         *(void **)(g_appfw_base + 0x5867f68) = (void *)hooked_assist_menu_oid_cb;
         *(void **)(g_appfw_base + 0x581d878) = (void *)hooked_assist_custom_key_cb;
         *(void **)(g_appfw_base + 0x5861180) = (void *)hooked_sraw_menu_cb;
+        sraw::ensure_mpr_hooks();
         if (*(volatile uint32_t *)(g_appfw_base + 0x7f88688) != g_assist_mode) {
             *(volatile uint32_t *)(g_appfw_base + 0x7f88688) = g_assist_mode;
         }
@@ -3137,9 +3110,15 @@ static void *og_worker(void *) {
                     sraw::player_close();
                 } else if (contains(cmd_buf, "play")) {
                     sraw::player_open();
+                } else if (contains(cmd_buf, "fmt4")) {
+                    sraw::set_raw_fmt_override(4U);
+                } else if (contains(cmd_buf, "fmt5")) {
+                    sraw::set_raw_fmt_override(5U);
+                } else if (contains(cmd_buf, "fmt0")) {
+                    sraw::set_raw_fmt_override(0U);
                 } else if (contains(cmd_buf, "start")) {
                     sraw::player_close();
-                    sraw::request_start(sraw::get_mode() ? sraw::get_mode() : 3U);
+                    sraw::request_start(sraw::get_mode() ? sraw::get_mode() : 3U, 0);
                 } else if (contains(cmd_buf, "stop")) {
                     sraw::request_stop();
                 }
@@ -3166,6 +3145,8 @@ static void *og_worker(void *) {
         uint32_t ee_b10  = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
         uint32_t rec360  = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
         uint32_t prio    = *(volatile uint32_t *)(g_appfw_base + 0x7f83490);
+        int      any_rec = (rec360 != 0U || sraw::is_mpr_recording() || sraw::is_busy()) ? 1 : 0;
+
         if (g_desired_og_mode != 0) {
             uint32_t want_prio = (g_desired_og_mode == 1) ? 0U : 1U;
             if (prio != want_prio) {
@@ -3199,7 +3180,7 @@ static void *og_worker(void *) {
             fh ^= *(volatile uint32_t *)(g_appfw_base + 0x7f82630) * 59U; // S&Q Frame Rate (Normal)
             fh ^= *(volatile uint32_t *)(g_appfw_base + 0x7f82660) * 61U; // S&Q Frame Rate (DCI)
             fh ^= (cur_exp << 16);
-            int in_movie_lv = (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && rec360 == 0U && is_movie_or_sq_exp(cur_exp));
+            int in_movie_lv = (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && !any_rec && is_movie_or_sq_exp(cur_exp));
             if (in_movie_lv) {
                 if (sm != last_shut_mode || (sm == 1U && (ang != last_angle_val || fh != last_fps_hash || cur_sys != last_angle_sys))) {
                     int mode_off_transition = (last_shut_mode == 1U && sm == 0U);
@@ -3227,9 +3208,9 @@ static void *og_worker(void *) {
         }
 
         // Defer live Open Gate <-> 16:9 hardware patching until Sony's MENU is closed (~180ms settle)
-        // so CP DMA and EE restart never collide with an open MENU session or active 12-bit SRAW recording.
+        // so CP DMA and EE restart never collide with an open MENU session or active recording.
         if ((prio != g_last_prio || forced || g_applied_hw_mode != want_mode) &&
-            menu_closed_ticks >= 3U && busy340 == 0U && rec360 == 0U && !sraw::is_busy() && !sraw::is_player_active()) {
+            menu_closed_ticks >= 3U && busy340 == 0U && !any_rec && !sraw::is_player_active()) {
             g_last_prio = prio;
             g_force_refresh = 0;
             g_last_mode = want_mode;
@@ -3252,13 +3233,13 @@ static void *og_worker(void *) {
         }
 
         // Refresh RAM UXC menu strings periodically while not actively recording
-        if (rec360 == 0U && (++uxc_tick % 16U) == 0U) {
+        if (!any_rec && (++uxc_tick % 16U) == 0U) {
             patch_uxc_ram_only();
         }
 
         // SYSTEM_MODE_REC_MOVIE == 3U: reconfigure CP sensor+VEF+DDX once Movie Live View is idle and MENU closed
-        if (!sraw::is_busy() && !sraw::is_player_active() && (g_pending_sensor_restart || (g_was_usb && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && rec360 == 0U))) {
-            if (menu_closed_ticks >= 3U && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && rec360 == 0U && is_movie_or_sq_exp(cur_exp)) {
+        if (!any_rec && !sraw::is_player_active() && (g_pending_sensor_restart || (g_was_usb && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U))) {
+            if (menu_closed_ticks >= 3U && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && is_movie_or_sq_exp(cur_exp)) {
                 usleep(80000);
                 uint32_t s2 = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
                 uint32_t o2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72268);
@@ -3266,7 +3247,7 @@ static void *og_worker(void *) {
                 uint32_t b2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72340);
                 uint32_t e2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
                 uint32_t r2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
-                if (is_menu_closed() && s2 == 3U && o2 == 0U && b2 == 0U && e2 != 0U && r2 == 0U && is_movie_or_sq_exp(x2)) {
+                if (is_menu_closed() && s2 == 3U && o2 == 0U && b2 == 0U && e2 != 0U && r2 == 0U && !sraw::is_mpr_recording() && !sraw::is_busy() && is_movie_or_sq_exp(x2)) {
                     if (g_was_usb) {
                         g_was_usb = 0;
                         patch_uxc_ram_only();
@@ -3389,6 +3370,7 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
         sh.osal_snd             = p_osal_snd_msg;
         sh.osal_rcv_tmo         = p_osal_rcv_msg_tmo;
         sh.osal_free            = p_osal_free_msg;
+        sh.ensure_osal_init     = ensure_u_osal_init;
         sh.show_toast           = show_custom_toast;
         sh.present_player_frame = present_sraw_player_frame;
         sh.appfw_base           = g_appfw_base;

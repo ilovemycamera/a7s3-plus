@@ -21,6 +21,7 @@
 
 #include "sraw_codec.h"
 #include "sraw_metal_ui.h"
+#include "sraw_source_cmd.h"
 
 #include <algorithm>
 #include <cctype>
@@ -90,6 +91,17 @@ static std::string utf16_to_utf8(const prUTF16Char *u16) {
 static std::string basename_utf8(const std::string &path) {
     auto slash = path.find_last_of("/\\");
     return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+static void copy_ascii_to_utf16(const char *ascii, prUTF16Char *dst, size_t max_chars) {
+    if (!dst || max_chars == 0) return;
+    size_t i = 0;
+    if (ascii) {
+        for (; ascii[i] != '\0' && i + 1 < max_chars; ++i) {
+            dst[i] = static_cast<prUTF16Char>(static_cast<unsigned char>(ascii[i]));
+        }
+    }
+    dst[i] = 0;
 }
 
 static bool has_sraw_extension(const std::string &path) {
@@ -245,14 +257,15 @@ static void destroy_state(imStdParms *stdParms, void *priv) {
 
 static prMALError on_init(imStdParms *stdParms, imImportInfoRec *info) {
     if (!info) return imOtherErr;
-    info->setupOnDblClk           = kPrFalse; // Double-click opens Source Monitor; Right-click -> Source Settings... opens RAW setup!
+    info->setupOnDblClk           = kPrFalse;
     info->canSave                 = kPrFalse;
     info->canDelete               = kPrFalse;
-    info->hasSourceSettingsEffect = kPrFalse;
+    info->hasSourceSettingsEffect = kPrTrue;  // Binds dockable Effect Controls "Source" tab (A7S3.SRAWSourceSettings)
+    info->hasPersistentData       = kPrTrue;
     info->dontCache               = kPrFalse;
-    info->hasSetup                = kPrTrue;  // Enables "Source Settings..." menu item in Premiere Pro!
+    info->hasSetup                = kPrFalse; // Use dockable Effect Controls instead of blocking modal dialog
     info->keepLoaded              = kPrFalse;
-    info->priority                = 0;
+    info->priority                = 100;
     info->canTrim                 = kPrFalse;
     info->canCalcSizes            = kPrFalse;
     if (stdParms && stdParms->imInterfaceVer >= IMPORTMOD_VERSION_6) {
@@ -279,19 +292,59 @@ static prMALError on_get_ind_format(csSDK_size_t index, imIndFormatRec *rec) {
 
 static prMALError on_get_ind_pixel_format(csSDK_size_t idx, imIndPixelFormatRec *rec) {
     if (!rec) return imOtherErr;
+    // Advertise BGRA_4444_32f (unclamped 32-bit float preserving >1.0f superwhites with active S-Cinetone/S-Log3/Rec.709 OETF)
+    // and BGRA_4444_8u. Omit BGRA_4444_32f_Linear so Premiere Pro 27 does not force linear-only bypass of our RAW color science.
     switch (idx) {
         case 0:
             rec->outPixelFormat = PrPixelFormat_BGRA_4444_32f;
             return malNoError;
         case 1:
-            rec->outPixelFormat = PrPixelFormat_BGRA_4444_32f_Linear;
-            return malNoError;
-        case 2:
             rec->outPixelFormat = PrPixelFormat_BGRA_4444_8u;
             return malNoError;
         default:
             return imBadFormatIndex;
     }
+}
+
+static prMALError on_perform_source_settings_cmd(
+    imFileAccessRec8 *accessRec,
+    imSourceSettingsCommandRec *cmdRec)
+{
+    if (!cmdRec || !cmdRec->ioData ||
+        cmdRec->inDataSize < static_cast<csSDK_int32>(sizeof(sraw::SourceSettingsCommandPacket))) {
+        return imOtherErr;
+    }
+    auto *pkt = reinterpret_cast<sraw::SourceSettingsCommandPacket *>(cmdRec->ioData);
+    std::string path = accessRec ? utf16_to_utf8(accessRec->filepath) : std::string{};
+    sraw::ClipInfo ci;
+    if (!path.empty()) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            sraw::parse_sraw_clip(fd, path, ci);
+            ::close(fd);
+        }
+    }
+    if (!ci.valid) {
+        SrawPrivateState *st = unwrap_state(cmdRec->inPrivateData);
+        if (st && st->clip.valid) {
+            ci = st->clip;
+            if (path.empty()) path = st->path;
+        }
+    }
+
+    pkt->magic          = sraw::kSourceCmdMagic;
+    pkt->clip_wb_kelvin = (ci.valid && ci.wb_kelvin >= 2000U && ci.wb_kelvin <= 12000U) ? ci.wb_kelvin : 5500U;
+    pkt->clip_iso       = (ci.valid && ci.iso > 0U) ? ci.iso : 800U;
+    pkt->is_slog3       = (ci.valid && ((ci.color_hint & 4U) != 0U)) ? 1U : 0U;
+    pkt->raw_fmt        = ci.valid ? ci.raw_fmt : 5U;
+    pkt->active_w       = (ci.valid && ci.active_w > 0U) ? ci.active_w : 4240U;
+    pkt->active_h       = (ci.valid && ci.active_h > 0U) ? ci.active_h : 2832U;
+    std::memset(pkt->clip_path, 0, sizeof(pkt->clip_path));
+    if (!path.empty()) {
+        std::strncpy(pkt->clip_path, path.c_str(), sizeof(pkt->clip_path) - 1U);
+    }
+    sraw::init_default_raw_settings(pkt->default_prefs, pkt->clip_wb_kelvin);
+    return malNoError;
 }
 
 static prMALError handle_prefs_common(
@@ -461,7 +514,12 @@ static prMALError on_get_info8(imStdParms *stdParms, imFileAccessRec8 *accessRec
     // Video stream metadata
     infoRec->hasVideo                        = kPrTrue;
     infoRec->vidInfo.subType                 = (st->clip.raw_fmt == 4U) ? 'RDC4'
+                                             : (st->clip.raw_fmt == 5U) ? 'RDC5'
                                              : (st->clip.raw_fmt == 6U) ? 'RDC6' : 'RW16';
+    copy_ascii_to_utf16(
+        sraw::kSourceSettingsMatchName,
+        infoRec->sourceSettingsMatchName,
+        sizeof(infoRec->sourceSettingsMatchName) / sizeof(infoRec->sourceSettingsMatchName[0]));
     infoRec->vidInfo.imageWidth              = static_cast<csSDK_int32>(st->clip.active_w);
     infoRec->vidInfo.imageHeight             = static_cast<csSDK_int32>(st->clip.active_h);
     infoRec->vidInfo.depth                   = 32;
@@ -532,6 +590,7 @@ static prMALError on_get_time_info8(imTimeInfoRec8 *rec) {
     std::snprintf(rec->orgtime, sizeof(rec->orgtime), "%s", tc_str);
     std::snprintf(rec->alttime, sizeof(rec->alttime), "%s", tc_str);
     const char *fmt_desc = (st->clip.raw_fmt == 4U) ? "RDC4 SRAW-LT Compressed Bayer RAW"
+                         : (st->clip.raw_fmt == 5U) ? "RDC5 SRAW-LT v2 Compressed Bayer RAW"
                          : (st->clip.raw_fmt == 6U) ? "RDC6 SRAW-HQ Compressed Bayer RAW"
                                                     : "Linear 16-bit Bayer RAW";
     std::snprintf(rec->logcomment, sizeof(rec->logcomment),
@@ -560,16 +619,21 @@ static prMALError on_analysis(imAnalysisRec *rec) {
         if (prefs->color_space == 1U)      cm = sraw::COLOR_REC709_SCENE;
         else if (prefs->color_space == 2U) cm = sraw::COLOR_SLOG3_SGAMUT3_CINE;
         else if (prefs->color_space == 3U) cm = sraw::COLOR_LINEAR_REC709;
+        else if (prefs->color_space == 4U) cm = sraw::COLOR_REC709_STD;
     }
 
     const char *fmt_short = (st->clip.raw_fmt == 4U) ? "RDC4 SRAW-LT Bayer"
+                          : (st->clip.raw_fmt == 5U) ? "RDC5 SRAW-LT v2 Bayer"
                           : (st->clip.raw_fmt == 6U) ? "RDC6 SRAW-HQ Bayer"
                                                      : "RAW16 Linear Bayer";
     const char *cs_label = (cm == sraw::COLOR_SLOG3_SGAMUT3_CINE) ? "S-Log3 / S-Gamut3.Cine"
                          : (cm == sraw::COLOR_LINEAR_REC709)      ? "Linear Rec.709 32f"
-                                                                  : "Rec.709 32-bit Float";
+                         : (cm == sraw::COLOR_REC709_STD)         ? "Rec.709 Standard"
+                                                                  : "Sony S-Cinetone 32f";
     const char *aud_label = st->clip.has_embedded_audio() ? " + Embedded 48kHz Audio"
-                          : (st->clip.wav.valid ? " + Synced BWF WAV" : "");
+                          : (st->clip.wav.valid ? " + Synced BWF WAV"
+                          : (st->clip.mp4_aud.valid ? " + Synced MP4 48kHz Audio" : ""));
+    uint32_t disp_iso = (prefs && prefs->target_iso >= 50U) ? prefs->target_iso : st->clip.iso;
     uint32_t disp_k = (prefs && !prefs->use_as_shot_wb)
                           ? static_cast<uint32_t>(std::lround(prefs->wb_kelvin))
                           : st->clip.wb_kelvin;
@@ -582,7 +646,7 @@ static prMALError on_analysis(imAnalysisRec *rec) {
                   fmt_short,
                   cs_label,
                   lut_label,
-                  st->clip.iso,
+                  disp_iso,
                   ev,
                   disp_k,
                   st->clip.frames.size(),
@@ -733,7 +797,8 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
             bottom_up,
             wb_pre,
             prefs,
-            force_lin709);
+            force_lin709,
+            st->clip.iso);
     }
 #endif
     if (!gpu_done) {
@@ -754,7 +819,8 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
             bottom_up,
             wb_pre,
             prefs,
-            force_lin709);
+            force_lin709,
+            st->clip.iso);
     }
 
     if (st->ppix_cache) {
@@ -819,6 +885,9 @@ extern "C" DllExport PREMPLUGENTRY xImportEntry(
             case imGetInstancePrefs:
                 return on_get_instance_prefs(reinterpret_cast<imFileAccessRec8 *>(param1),
                                              reinterpret_cast<imGetInstancePrefsRec *>(param2));
+            case imPerformSourceSettingsCommand:
+                return on_perform_source_settings_cmd(reinterpret_cast<imFileAccessRec8 *>(param1),
+                                                      reinterpret_cast<imSourceSettingsCommandRec *>(param2));
             case imGetIndFormat:
                 return on_get_ind_format(reinterpret_cast<csSDK_size_t>(param1),
                                          reinterpret_cast<imIndFormatRec *>(param2));

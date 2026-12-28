@@ -69,8 +69,8 @@ struct SrawGpuParams {
     float    lut_mix;
     float    m00, m01, m02, lut_scale;
     float    m10, m11, m12, lut_bias;
-    float    m20, m21, m22, m_pad2;
-    float    lut_dmin0, lut_dmin1, lut_dmin2, lut_dpad0;
+    float    m20, m21, m22, contrast;
+    float    lut_dmin0, lut_dmin1, lut_dmin2, saturation;
     float    lut_dinv0, lut_dinv1, lut_dinv2, lut_dpad1;
 };
 
@@ -97,8 +97,8 @@ struct SrawGpuParams {
     float lut_mix;
     float m00, m01, m02, lut_scale;
     float m10, m11, m12, lut_bias;
-    float m20, m21, m22, m_pad2;
-    float lut_dmin0, lut_dmin1, lut_dmin2, lut_dpad0;
+    float m20, m21, m22, contrast;
+    float lut_dmin0, lut_dmin1, lut_dmin2, saturation;
     float lut_dinv0, lut_dinv1, lut_dinv2, lut_dpad1;
 };
 
@@ -120,6 +120,17 @@ inline float linear_to_slog3(float x) {
         return (420.0f + log10((x + 0.01f) / (0.18f + 0.01f)) * 261.5f) / 1023.0f;
     }
     return (x * (171.2102946929f - 95.0f) / 0.01125000f + 95.0f) / 1023.0f;
+}
+
+inline float linear_to_scinetone(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float compressed = (x * (1.0f + 0.14f * x)) / (1.0f + 0.86f * x);
+    float g = (compressed < 0.0180539685f) ? (4.5f * compressed)
+                                           : (1.0992968268f * pow(compressed, 0.45f) - 0.0992968268f);
+    if (g <= 1.0f) {
+        return g * g * (3.0f - 2.0f * g) * 0.20f + g * 0.80f;
+    }
+    return g;
 }
 
 inline float linear_to_rec709_soft(float x) {
@@ -212,11 +223,36 @@ inline float3 process_pixel(
     float g = p.m10 * r_lin + p.m11 * g_lin + p.m12 * b_lin;
     float b = p.m20 * r_lin + p.m21 * g_lin + p.m22 * b_lin;
 
+    if (fabs(p.contrast) > 0.05f) {
+        float c_gain = exp2(p.contrast / 100.0f);
+        if (r > 0.0f) r = 0.18f * pow(max(1e-6f, r / 0.18f), c_gain);
+        if (g > 0.0f) g = 0.18f * pow(max(1e-6f, g / 0.18f), c_gain);
+        if (b > 0.0f) b = 0.18f * pow(max(1e-6f, b / 0.18f), c_gain);
+    }
+    if (fabs(p.saturation) > 0.05f) {
+        float s_gain = max(0.0f, 1.0f + p.saturation / 100.0f);
+        float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        r = luma + (r - luma) * s_gain;
+        g = luma + (g - luma) * s_gain;
+        b = luma + (b - luma) * s_gain;
+    }
+
+    bool wb_pre = ((p.flags & 16u) != 0u);
     if (p.color_mode == 1u) {
         r = linear_to_slog3(max(0.0f, r));
         g = linear_to_slog3(max(0.0f, g));
         b = linear_to_slog3(max(0.0f, b));
     } else if (p.color_mode == 0u) {
+        if (wb_pre) {
+            r = linear_to_scinetone(r);
+            g = linear_to_scinetone(g);
+            b = linear_to_scinetone(b);
+        } else {
+            r = linear_to_rec709_soft(r);
+            g = linear_to_rec709_soft(g);
+            b = linear_to_rec709_soft(b);
+        }
+    } else if (p.color_mode == 3u) {
         r = linear_to_rec709_soft(r);
         g = linear_to_rec709_soft(g);
         b = linear_to_rec709_soft(b);
@@ -741,7 +777,8 @@ static void build_fallback_preview_bayer(
             false /* top-down */,
             wb_pre,
             &st,
-            false);
+            false,
+            clipInfo.iso ? clipInfo.iso : 800U);
     }
     if (!gpu_ok) {
         sraw::debayer_to_bgra(
@@ -761,7 +798,8 @@ static void build_fallback_preview_bayer(
             false /* top-down */,
             wb_pre,
             &st,
-            false);
+            false,
+            clipInfo.iso ? clipInfo.iso : 800U);
     }
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -960,7 +998,8 @@ bool metal_debayer_to_bgra(
     bool bottom_up,
     bool wb_premultiplied,
     const RawDecodeSettings *settings,
-    bool force_linear_709)
+    bool force_linear_709,
+    uint32_t clip_iso)
 {
     if (!bayer || !dst_base || dst_w == 0 || dst_h == 0 || act_w < 4 || act_h < 4) return false;
     const MetalContext &ctx = metal_ctx();
@@ -968,9 +1007,9 @@ bool metal_debayer_to_bgra(
 
     @autoreleasepool {
         ColorOutputMode eff_cmode = default_color_mode;
-        float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 1.0f, mtx[9];
+        float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 1.0f, contrast = 0.0f, saturation = 0.0f, mtx[9];
         resolve_raw_color_params(wb_kelvin, wb_premultiplied, default_color_mode, force_linear_709, settings,
-                                 eff_cmode, rg, gg, bg, exp_gain, hl_rec, mtx);
+                                 eff_cmode, rg, gg, bg, exp_gain, hl_rec, mtx, clip_iso, &contrast, &saturation);
 
         std::shared_ptr<const CubeLut3D> lut3d = get_cached_cube_lut(settings);
         id<MTLTexture> lut_tex = ctx.dummy_lut_tex;
@@ -1015,7 +1054,8 @@ bool metal_debayer_to_bgra(
         p.flags         = (is_float32 ? 1U : 0U) |
                           (bottom_up ? 2U : 0U) |
                           ((dst_w == act_w && dst_h == act_h) ? 4U : 0U) |
-                          (lut_active ? 8U : 0U);
+                          (lut_active ? 8U : 0U) |
+                          (wb_premultiplied ? 16U : 0U);
         p.black_level   = static_cast<float>(black_level);
         p.inv_range     = 1.0f / std::max(1.0f, static_cast<float>(white_level) - static_cast<float>(black_level));
         p.rg            = rg;
@@ -1027,6 +1067,8 @@ bool metal_debayer_to_bgra(
         p.m00 = mtx[0]; p.m01 = mtx[1]; p.m02 = mtx[2];
         p.m10 = mtx[3]; p.m11 = mtx[4]; p.m12 = mtx[5];
         p.m20 = mtx[6]; p.m21 = mtx[7]; p.m22 = mtx[8];
+        p.contrast   = contrast;
+        p.saturation = saturation;
 
         if (lut_active) {
             float nf = static_cast<float>(lut3d->size);
@@ -1126,6 +1168,7 @@ bool show_source_settings_dialog(
             };
 
             const char *fmt_name = (clip.raw_fmt == 4U) ? "12-bit RDC4 SRAW-LT"
+                                 : (clip.raw_fmt == 5U) ? "12-bit RDC5 SRAW-LT v2"
                                  : (clip.raw_fmt == 6U) ? "12-bit RDC6 SRAW-HQ" : "16-bit RAW16";
             NSString *cname = [NSString stringWithUTF8String:(clip_display_name && clip_display_name[0]) ? clip_display_name : "Sony SRAW Clip"];
             NSString *shutterStr = (clip.shutter_angle_mdeg >= 1000U)
@@ -1198,16 +1241,17 @@ bool show_source_settings_dialog(
             NSPopUpButton *cpop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(170, 260, 336, 26) pullsDown:NO];
             NSString *autoDesc = (auto_detected_mode == COLOR_SLOG3_SGAMUT3_CINE)
                                      ? @"Auto (S-Log3 / S-Gamut3.Cine)"
-                                     : @"Auto (Rec.709 Soft-Shoulder)";
+                                     : @"Auto (Sony S-Cinetone Filmic)";
             [cpop addItemsWithTitles:@[
                 autoDesc,
-                @"Rec.709 Scene (Soft Highlight Shoulder)",
+                @"Sony S-Cinetone (Filmic Rec.709)",
                 @"Sony S-Log3 / S-Gamut3.Cine (for LUT / Cine EI)",
-                @"Linear Rec.709 (32-bit Float Scene-Referred)"
+                @"Linear Rec.709 (32-bit Float Scene-Referred)",
+                @"Rec.709 Standard (Soft Knee)"
             ]];
             [cpop setTarget:target];
             [cpop setAction:@selector(onControlChanged:)];
-            [cpop selectItemAtIndex:std::min<uint32_t>(io_settings->color_space, 3U)];
+            [cpop selectItemAtIndex:std::min<uint32_t>(io_settings->color_space, 4U)];
             [cv addSubview:cpop];
             target.colorPopup = cpop;
 

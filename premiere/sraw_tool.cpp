@@ -12,6 +12,7 @@
 
 #include "sraw_codec.h"
 #include "sraw_metal_ui.h"
+#include "sraw_source_cmd.h"
 
 #include <atomic>
 #include <cassert>
@@ -117,7 +118,9 @@ static bool generate_test_sraw(
 
     uint64_t out_frame_bytes = (raw_fmt == 4U)
         ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 60ULL)
-        : (static_cast<uint64_t>(width) * height);
+        : (raw_fmt == 5U)
+            ? (static_cast<uint64_t>(width / 64U) * (height / 2U) * 64ULL)
+            : (static_cast<uint64_t>(width) * height);
 
     // 4096-byte SRAW v3 File Header
     std::vector<uint8_t> hdr(4096, 0);
@@ -260,6 +263,11 @@ static bool generate_test_sraw(
         if (raw_fmt == 4U) {
             lt_payload.resize(static_cast<size_t>(out_frame_bytes));
             sraw::transcode_rdc6_to_rdc4_lt(rdc_payload.data(), width, height, lt_payload.data());
+            pay_ptr = lt_payload.data();
+            pay_sz = lt_payload.size();
+        } else if (raw_fmt == 5U) {
+            lt_payload.resize(static_cast<size_t>(out_frame_bytes));
+            sraw::transcode_rdc6_to_rdc5_lt(rdc_payload.data(), width, height, lt_payload.data());
             pay_ptr = lt_payload.data();
             pay_sz = lt_payload.size();
         }
@@ -528,7 +536,7 @@ static int run_plugin_abi_test(const std::string &exec_path, const std::string &
     // 1. imInit, imGetSupports8, imGetSupportsPerInstancePrefs & imGetIndFormat
     imImportInfoRec initInfo = {};
     assert(entry(imInit, &parms, &initInfo, nullptr) == imIsCacheable);
-    assert(initInfo.hasSetup == kPrTrue);
+    assert(initInfo.hasSourceSettingsEffect == kPrTrue || initInfo.hasSetup == kPrTrue);
     assert(entry(imGetSupports8, &parms, nullptr, nullptr) == malSupports8);
     assert(entry(imGetSupportsPerInstancePrefs, &parms, nullptr, nullptr) == malSupportsPerInstancePrefs);
 
@@ -560,6 +568,16 @@ static int run_plugin_abi_test(const std::string &exec_path, const std::string &
     assert(entry(imGetInfo8, &parms, &openRec.fileinfo, &infoRec) == malNoError);
     assert(infoRec.hasVideo == kPrTrue);
     assert(infoRec.vidScale > 0 && infoRec.vidSampleSize > 0);
+    assert(infoRec.sourceSettingsMatchName[0] == 'A');
+
+    // 4a. Verify imPerformSourceSettingsCommand handshake for dockable Premiere Effect Controls Source tab
+    sraw::SourceSettingsCommandPacket cmdPkt{};
+    imSourceSettingsCommandRec ssCmdRec = {};
+    ssCmdRec.ioData        = reinterpret_cast<char *>(&cmdPkt);
+    ssCmdRec.inDataSize    = static_cast<csSDK_int32>(sizeof(cmdPkt));
+    ssCmdRec.inPrivateData = infoRec.privatedata;
+    assert(entry(imPerformSourceSettingsCommand, &parms, &openRec.fileinfo, &ssCmdRec) == malNoError);
+    assert(cmdPkt.magic == sraw::kSourceCmdMagic && cmdPkt.clip_iso > 0U && cmdPkt.clip_wb_kelvin >= 2000U);
 
     // 4b. Verify firstTime silent imGetPrefs8 initialization + Exposure EV / S-Log3 Source Settings rendering!
     imGetPrefsRec prefsRec = {};
@@ -775,6 +793,22 @@ int main(int argc, char **argv) {
         ::unlink(tmp_lt.c_str());
         ::unlink(tmp_dng.c_str());
 
+        // Verify RDC5 (SRAW LT v2, 64 B/tile) round-trip decode & ISO gain scaling
+        std::string tmp_lt5 = "/tmp/a7s3_lt5_test.sraw";
+        assert(generate_test_sraw(tmp_lt5, 640, 428, 3, true, 5U, true, false));
+        int fd_lt5 = ::open(tmp_lt5.c_str(), O_RDONLY);
+        assert(fd_lt5 >= 0);
+        sraw::ClipInfo ci_lt5;
+        assert(sraw::parse_sraw_clip(fd_lt5, tmp_lt5, ci_lt5) && ci_lt5.raw_fmt == 5U && ci_lt5.frames.size() == 3U);
+        {
+            std::vector<uint8_t> pay5(ci_lt5.frames[0].payload_len);
+            assert(sraw::pread_exact(fd_lt5, pay5.data(), pay5.size(), ci_lt5.frames[0].file_offset + ci_lt5.frame_hdr_size));
+            std::vector<uint16_t> bay5(static_cast<size_t>(ci_lt5.width) * ci_lt5.height, 0U);
+            assert(sraw::decode_bayer_u16(pay5.data(), pay5.size(), ci_lt5.width, ci_lt5.height, 5U, bay5.data()));
+        }
+        ::close(fd_lt5);
+        ::unlink(tmp_lt5.c_str());
+
         // Verify 200 Hz IMU Gyroscope + Live Camera Metadata + Gyroflow v1.3 (.gcsv) export!
         std::string tmp_gyro = "/tmp/a7s3_gyro_test.sraw";
         std::string tmp_gcsv = "/tmp/a7s3_gyro_test.gcsv";
@@ -861,7 +895,7 @@ int main(int argc, char **argv) {
         }
         char tc[18];
         sraw::format_smpte_timecode(info.tc_packed, info.fps_num, info.fps_den, tc);
-        const char *fstr = (info.raw_fmt == 4U) ? "RDC4-LT" : (info.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
+        const char *fstr = (info.raw_fmt == 4U) ? "RDC4-LT" : (info.raw_fmt == 5U) ? "RDC5-LTv2" : (info.raw_fmt == 6U) ? "RDC6-HQ" : "RAW16";
         std::string aud_desc = "none";
         if (info.has_embedded_audio()) {
             char abuf[128];
@@ -873,6 +907,14 @@ int main(int argc, char **argv) {
             aud_desc = abuf;
         } else if (info.wav.valid) {
             aud_desc = info.wav.path;
+        } else if (info.mp4_aud.valid) {
+            char mbuf[256];
+            std::snprintf(mbuf, sizeof(mbuf), "companion MP4 LPCM (%s, %u Hz %uch, %.2fs)",
+                          info.mp4_aud.path.c_str(),
+                          info.mp4_aud.sample_rate,
+                          info.mp4_aud.channels,
+                          static_cast<double>(info.mp4_aud.total_frames) / std::max(1U, info.mp4_aud.sample_rate));
+            aud_desc = mbuf;
         }
         std::string sh_desc;
         {
@@ -1057,7 +1099,10 @@ int main(int argc, char **argv) {
             out_h,
             false /* 8u */,
             false /* top-down */,
-            wb_pre);
+            wb_pre,
+            nullptr,
+            false,
+            info.iso);
 
         FILE *fp = std::fopen(argv[4], "wb");
         if (!fp) { std::perror("fopen"); return 1; }

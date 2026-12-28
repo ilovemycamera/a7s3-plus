@@ -3,8 +3,10 @@
 CLANG   ?= $(shell command -v /opt/homebrew/opt/llvm/bin/clang || command -v clang)
 CLANGXX ?= $(shell command -v /opt/homebrew/opt/llvm/bin/clang++ || command -v clang++)
 LLD     ?= $(shell command -v /opt/homebrew/opt/lld/bin/ld.lld || command -v /opt/homebrew/bin/ld.lld || command -v ld.lld)
+OBJCOPY ?= $(shell command -v /opt/homebrew/opt/llvm/bin/llvm-objcopy || command -v llvm-objcopy || true)
 
-TARGET_FLAGS = --target=aarch64-linux-gnu -fuse-ld=$(LLD) -shared -fPIC -O2 -nostdlib -mno-outline-atomics
+PREFIX_FLAGS = "-ffile-prefix-map=$(CURDIR)=." "-ffile-prefix-map=$(HOME)=/builder"
+TARGET_FLAGS = --target=aarch64-linux-gnu -fuse-ld=$(LLD) -shared -fPIC -O2 -nostdlib -mno-outline-atomics $(PREFIX_FLAGS)
 CXXFLAGS     = $(TARGET_FLAGS) -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables
 
 CORE_TARGETS = \
@@ -45,6 +47,7 @@ runtime/og_menu_loader.so: runtime/og_menu_loader.cpp
 
 runtime/og_menu_daemon_v15.so: runtime/og_menu_daemon.cpp runtime/cp_og_patches.h runtime/og_2560_patches.h runtime/exposure_assist_core.h runtime/sraw_recorder.h
 	$(CLANGXX) $(CXXFLAGS) -ffreestanding -fno-builtin -Wl,-init,_init -Wl,--unresolved-symbols=ignore-all $< -o $@
+	@if [ -n "$(OBJCOPY)" ]; then "$(OBJCOPY)" --remove-section=.comment $@; fi
 
 runtime/og_3840x2560_patch.so: runtime/og_3840x2560_patch.cpp runtime/og_2560_patches.h
 	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@

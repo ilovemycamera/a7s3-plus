@@ -12,7 +12,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent
 BUNDLE_ID = "org.a7s3plus.resolve.SRAWStudio"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 DEFAULT_OFX_SDK = Path("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/OpenFX")
 OFX_INSTALL_DIR = Path("/Library/OFX/Plugins")
@@ -209,31 +209,38 @@ def main():
     run([tool_bin, "--test-ofx", ofx_exec])
 
     if args.install:
-        OFX_INSTALL_DIR.mkdir(parents=True, exist_ok=True)
-        dest_ofx = OFX_INSTALL_DIR / "SRAWStudio.ofx.bundle"
-        if dest_ofx.exists():
-            shutil.rmtree(dest_ofx)
-        shutil.copytree(bundle, dest_ofx)
-        run(["xattr", "-cr", str(dest_ofx)])
-        run(["codesign", "--force", "--sign", "-", "--identifier", BUNDLE_ID, str(dest_ofx / "Contents/MacOS/SRAWStudio.ofx")])
-        run(["codesign", "--force", "--sign", "-", "--identifier", BUNDLE_ID, str(dest_ofx)])
+        try:
+            OFX_INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+            dest_ofx = OFX_INSTALL_DIR / "SRAWStudio.ofx.bundle"
+            if dest_ofx.exists():
+                shutil.rmtree(dest_ofx)
+            shutil.copytree(bundle, dest_ofx)
+            run(["xattr", "-cr", str(dest_ofx)])
+            run(["codesign", "--force", "--sign", "-", "--identifier", BUNDLE_ID, str(dest_ofx / "Contents/MacOS/SRAWStudio.ofx")])
+            run(["codesign", "--force", "--sign", "-", "--identifier", BUNDLE_ID, str(dest_ofx)])
 
-        WORKFLOW_INSTALL_DIR.mkdir(parents=True, exist_ok=True)
-        wf_helper_dir = WORKFLOW_INSTALL_DIR / "SRAWStudio"
-        wf_helper_dir.mkdir(parents=True, exist_ok=True)
-        dest_tool = wf_helper_dir / "sraw_resolve_tool"
-        shutil.copy2(tool_bin, dest_tool)
-        os.chmod(dest_tool, 0o755)
-        run(["xattr", "-cr", str(dest_tool)])
-        run(["codesign", "--force", "--sign", "-", "--identifier", f"{BUNDLE_ID}.tool", str(dest_tool)])
+            WORKFLOW_INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+            wf_helper_dir = WORKFLOW_INSTALL_DIR / "SRAWStudio"
+            wf_helper_dir.mkdir(parents=True, exist_ok=True)
+            dest_tool = wf_helper_dir / "sraw_resolve_tool"
+            shutil.copy2(tool_bin, dest_tool)
+            os.chmod(dest_tool, 0o755)
+            run(["xattr", "-cr", str(dest_tool)])
+            run(["codesign", "--force", "--sign", "-", "--identifier", f"{BUNDLE_ID}.tool", str(dest_tool)])
 
-        dest_script = WORKFLOW_INSTALL_DIR / "Sony SRAW Importer.py"
-        shutil.copy2(ROOT / "Sony SRAW Importer.py", dest_script)
-        os.chmod(dest_script, 0o755)
-        run(["xattr", "-cr", str(dest_script)])
+            dest_script = WORKFLOW_INSTALL_DIR / "Sony SRAW Importer.py"
+            shutil.copy2(ROOT / "Sony SRAW Importer.py", dest_script)
+            os.chmod(dest_script, 0o755)
+            run(["xattr", "-cr", str(dest_script)])
 
-        print(f"INSTALLED OpenFX Plugin:      {dest_ofx}", flush=True)
-        print(f"INSTALLED Workflow Importer:  {dest_script}", flush=True)
+            print(f"INSTALLED OpenFX Plugin:      {dest_ofx}", flush=True)
+            print(f"INSTALLED Workflow Importer:  {dest_script}", flush=True)
+        except PermissionError:
+            raise SystemExit(
+                f"ERROR: /Library/OFX/Plugins requires root permissions on macOS.\n"
+                f"Run: sudo python3 {ROOT / 'build_davinci_plugin.py'} --install\n"
+                f"or run: ./davinci/installer/install_macos.command"
+            )
 
 
 if __name__ == "__main__":

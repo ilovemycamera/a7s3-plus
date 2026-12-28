@@ -27,7 +27,8 @@ bool metal_debayer_to_bgra(
     bool bottom_up,
     bool wb_premultiplied,
     const RawDecodeSettings *settings,
-    bool force_linear_709);
+    bool force_linear_709,
+    uint32_t clip_iso = 800U);
 
 bool show_source_settings_dialog(
     const char *clip_display_name,
