@@ -417,12 +417,123 @@ struct ClipInfo {
     uint32_t    aud_trim_lead_bytes = 0;
     uint64_t    file_size = 0;
 
+    // Extended v1.5.0 SRAWEXT1 / Sony RTMD + M01.XML recording parameters
+    bool        has_ext_meta = false;
+    bool        from_companion_rtmd = false;
+    uint32_t    ext_version = 0;
+    uint32_t    f_number_x100 = 0;          // e.g. 351 -> f/3.5
+    uint32_t    focal_length_x100 = 0;      // e.g. 2000 -> 20.0 mm
+    uint32_t    focal_length_35mm_x100 = 0; // e.g. 2020 -> 20.2 mm
+    uint32_t    focus_distance_mm = 0;      // e.g. 385 -> 0.39 m
+    uint32_t    base_iso = 0;               // Hardware sensor Base ISO (e.g. 640, 800, 12800)
+    uint32_t    exposure_index = 0;         // Rated Exposure Index / Cine EI (e.g. 200..51200)
+    int16_t     wb_tint_gm = 0;
+    int16_t     wb_shift_ab = 0;
+    int16_t     exp_comp_x100 = 0;
+    uint8_t     wb_mode = 0;                // 0=AWB, 1=Daylight, 2=Shade, 3=Cloudy, 4=Tungsten, 5..8=Fluor, 9+=Custom
+    uint8_t     ae_mode = 0;
+    uint8_t     ibis_mode = 0xFFU;          // 0=Off, 1=Standard, 2=Active, 0xFF=Unknown
+    uint8_t     picture_profile = 0xFFU;
+    uint16_t    isp_wb_r_q12 = 0;           // 4096 = 1.0
+    uint16_t    isp_wb_g_q12 = 0;
+    uint16_t    isp_wb_b_q12 = 0;
+    char        lens_model[64] = {0};
+    char        gamma_equation[32] = {0};
+    char        color_primaries[32] = {0};
+    char        camera_serial[32] = {0};
+
     std::vector<FrameEntry>      frames;
     std::vector<AudioChunkEntry> aud_chunks;
     uint64_t                     aud_raw_frames = 0;
     uint64_t                     aud_synced_frames = 0;
     WavInfo                      wav;
     Mp4AudioInfo                 mp4_aud;
+
+    bool is_slog3_clip() const {
+        return ((color_hint & 4U) != 0U) ||
+               (std::strncmp(gamma_equation, "s-log3", 6) == 0) ||
+               (std::strncmp(gamma_equation, "S-LOG3", 6) == 0);
+    }
+    bool is_scinetone_clip() const {
+        return ((color_hint & 16U) != 0U) ||
+               (std::strcmp(gamma_equation, "s-cinetone") == 0);
+    }
+    bool is_hlg_clip() const {
+        return ((color_hint & 32U) != 0U) ||
+               (std::strncmp(gamma_equation, "rec2100-hlg", 11) == 0) ||
+               (std::strncmp(gamma_equation, "hlg", 3) == 0);
+    }
+    uint32_t effective_base_iso() const {
+        if (base_iso >= 40U && base_iso <= 512000U) return base_iso;
+        return (iso >= 40U && iso <= 512000U) ? iso : (is_slog3_clip() ? 800U : 640U);
+    }
+    uint32_t effective_exposure_index() const {
+        if (exposure_index >= 40U && exposure_index <= 512000U) return exposure_index;
+        return (iso >= 40U && iso <= 512000U) ? iso : (is_slog3_clip() ? 800U : 640U);
+    }
+    float cine_ei_ev_offset() const {
+        uint32_t s_iso = (iso >= 40U && iso <= 512000U) ? iso : 0U;
+        uint32_t e_iso = (exposure_index >= 40U && exposure_index <= 512000U) ? exposure_index : 0U;
+        if (s_iso > 0U && e_iso > 0U && s_iso != e_iso) {
+            return std::clamp(std::log2(static_cast<float>(e_iso) / static_cast<float>(s_iso)), -6.0f, 6.0f);
+        }
+        return 0.0f;
+    }
+    const char *wb_mode_label() const {
+        if (!has_ext_meta && (color_hint & 8U) == 0U) return "Auto";
+        switch (wb_mode) {
+            case 0U: return "AWB";
+            case 1U: return "Daylight";
+            case 2U: return "Shade";
+            case 3U: return "Cloudy";
+            case 4U: return "Tungsten";
+            case 5U: return "Fluor Warm";
+            case 6U: return "Fluor Cool";
+            case 7U: return "Fluor DayW";
+            case 8U: return "Fluor DayL";
+            default: return "Manual";
+        }
+    }
+    const char *ibis_mode_label() const {
+        switch (ibis_mode) {
+            case 0U: return "IBIS Off";
+            case 1U: return "IBIS Std";
+            case 2U: return "IBIS Active";
+            default: return "";
+        }
+    }
+    const char *log_mode_label() const {
+        switch (log_mode) {
+            case 1U: return "Flexible ISO";
+            case 2U: return "Cine EI Quick";
+            case 3U: return "Cine EI";
+            default: return "";
+        }
+    }
+    std::string friendly_gamma_label() const {
+        if (std::strcmp(gamma_equation, "s-log3-cine") == 0) return "S-Log3.Cine";
+        if (std::strcmp(gamma_equation, "s-log3") == 0) return "S-Log3";
+        if (std::strcmp(gamma_equation, "s-log2") == 0) return "S-Log2";
+        if (std::strcmp(gamma_equation, "s-cinetone") == 0) return "S-Cinetone";
+        if (std::strncmp(gamma_equation, "rec2100-hlg", 11) == 0 || std::strncmp(gamma_equation, "hlg", 3) == 0) return "HLG (BT.2100)";
+        if (std::strcmp(gamma_equation, "rec709") == 0) return "Rec.709";
+        if (gamma_equation[0] != '\0') return std::string(gamma_equation);
+        if ((color_hint & 4U) != 0U) return "S-Log3";
+        if ((color_hint & 16U) != 0U) return "S-Cinetone";
+        if ((color_hint & 32U) != 0U) return "HLG (BT.2100)";
+        return "Rec.709";
+    }
+    std::string friendly_primaries_label() const {
+        if (std::strcmp(color_primaries, "s-gamut3-cine") == 0) return "S-Gamut3.Cine";
+        if (std::strcmp(color_primaries, "s-gamut3") == 0) return "S-Gamut3";
+        if (std::strcmp(color_primaries, "s-gamut") == 0) return "S-Gamut";
+        if (std::strcmp(color_primaries, "rec2020") == 0) return "Rec.2020";
+        if (std::strcmp(color_primaries, "rec709") == 0) return "Rec.709";
+        if (color_primaries[0] != '\0') return std::string(color_primaries);
+        if (is_slog3_clip()) return "S-Gamut3.Cine";
+        if (is_hlg_clip()) return "Rec.2020";
+        return "Rec.709";
+    }
 
     bool has_embedded_audio() const {
         return !aud_chunks.empty() && aud_synced_frames > 0;
@@ -809,6 +920,369 @@ static inline std::string sanitize_companion_name(const char *raw_name) {
 
 static inline uint32_t estimate_camlv_clip_awb_kelvin(int fd, const ClipInfo &ci);
 
+static inline uint32_t decode_rdd18_fnumber_x100(uint16_t raw_be) {
+    if (raw_be == 0U || raw_be == 0xFFFFU) return 0U;
+    double fn = std::pow(2.0, 8.0 * (1.0 - static_cast<double>(raw_be) / 65536.0));
+    if (!std::isfinite(fn) || fn < 0.5 || fn > 512.0) return 0U;
+    return static_cast<uint32_t>(std::lround(fn * 100.0));
+}
+
+static inline uint32_t decode_rdd18_dist_mm_x100(uint16_t raw_be) {
+    uint32_t mant = static_cast<uint32_t>(raw_be & 0x0FFFU);
+    if (mant == 0U || raw_be == 0xFFFFU) return 0U;
+    int exp10 = static_cast<int>((raw_be >> 12) & 0x0FU) - 11;
+    double val = static_cast<double>(mant) * std::pow(10.0, static_cast<double>(exp10));
+    if (!std::isfinite(val) || val <= 0.0 || val > 4.0e9) return 0U;
+    return static_cast<uint32_t>(std::lround(val));
+}
+
+static inline void apply_gamma_flags_to_color_hint(ClipInfo &info) {
+    if (std::strncmp(info.gamma_equation, "s-log3", 6) == 0) {
+        info.color_hint |= (1U << 2);
+    } else if (std::strcmp(info.gamma_equation, "s-cinetone") == 0) {
+        info.color_hint |= (1U << 4);
+    } else if (std::strncmp(info.gamma_equation, "rec2100-hlg", 11) == 0 ||
+               std::strncmp(info.gamma_equation, "hlg", 3) == 0) {
+        info.color_hint |= (1U << 5);
+    } else if (std::strncmp(info.gamma_equation, "s-log2", 6) == 0) {
+        info.color_hint |= (1U << 6);
+    }
+}
+
+static inline bool parse_sraw_ext1_block(const uint8_t *hdr, size_t hdr_len, ClipInfo &info) {
+    if (!hdr || hdr_len < 768U || std::memcmp(hdr + 512U, "SRAWEXT1", 8U) != 0) {
+        return false;
+    }
+    const uint8_t *ext = hdr + 512U;
+    uint32_t ver = rd_u32(ext + 8U);
+    if (ver == 0U || ver > 16U) return false;
+
+    info.has_ext_meta           = true;
+    info.ext_version            = ver;
+    info.f_number_x100          = rd_u32(ext + 12U);
+    info.focal_length_x100      = rd_u32(ext + 16U);
+    info.focal_length_35mm_x100 = rd_u32(ext + 20U);
+    info.focus_distance_mm      = rd_u32(ext + 24U);
+    info.base_iso               = rd_u32(ext + 28U);
+    info.exposure_index         = rd_u32(ext + 32U);
+    info.wb_tint_gm             = static_cast<int16_t>(rd_u16(ext + 36U));
+    info.wb_shift_ab            = static_cast<int16_t>(rd_u16(ext + 38U));
+    info.wb_mode                = ext[40U];
+    info.ae_mode                = ext[41U];
+    info.ibis_mode              = ext[42U];
+    info.picture_profile        = ext[43U];
+    info.isp_wb_r_q12           = rd_u16(ext + 44U);
+    info.isp_wb_g_q12           = rd_u16(ext + 46U);
+    info.isp_wb_b_q12           = rd_u16(ext + 48U);
+    info.exp_comp_x100          = static_cast<int16_t>(rd_u16(ext + 50U));
+    std::memcpy(info.lens_model,      ext + 52U,  63U); info.lens_model[63]      = '\0';
+    std::memcpy(info.gamma_equation,  ext + 116U, 31U); info.gamma_equation[31]  = '\0';
+    std::memcpy(info.color_primaries, ext + 148U, 31U); info.color_primaries[31] = '\0';
+    std::memcpy(info.camera_serial,   ext + 180U, 31U); info.camera_serial[31]   = '\0';
+    apply_gamma_flags_to_color_hint(info);
+    return true;
+}
+
+static inline uint64_t find_mp4_rtmd_sample0_offset(int fd, uint64_t fsize) {
+    // Fast path: Sony libmpr.so always places rtmd Sample 0 right after the 128 KiB header (0x20000)
+    if (fsize >= 0x20040ULL) {
+        uint8_t probe[96];
+        if (pread_exact(fd, probe, sizeof(probe), 0x20000ULL)) {
+            uint16_t hlen = rd_be16(probe);
+            if (hlen >= 8U && hlen + 16U <= sizeof(probe) &&
+                std::memcmp(probe + hlen, "\x06\x0e\x2b\x34\x02\x53", 6U) == 0) {
+                return 0x20000ULL;
+            }
+        }
+    }
+
+    // Fallback: locate moov -> trak ('rtmd') -> stco/co64[0]
+    uint64_t moov_off = 0ULL, moov_sz = 0ULL, pos = 0ULL;
+    while (pos + 8ULL <= fsize) {
+        uint8_t bh[16];
+        if (!pread_exact(fd, bh, 8U, pos)) break;
+        uint64_t bsz = rd_be32(bh);
+        uint32_t hl  = 8U;
+        if (bsz == 1ULL) {
+            if (pos + 16ULL > fsize || !pread_exact(fd, bh + 8U, 8U, pos + 8ULL)) break;
+            bsz = rd_be64(bh + 8U);
+            hl  = 16U;
+        } else if (bsz == 0ULL) {
+            bsz = fsize - pos;
+        }
+        if (bsz < hl || pos + bsz > fsize) break;
+        if (std::memcmp(bh + 4U, "moov", 4U) == 0 && bsz <= (64ULL << 20)) {
+            moov_off = pos + hl;
+            moov_sz  = bsz - hl;
+            break;
+        }
+        pos += bsz;
+    }
+    if (moov_sz < 16ULL) return 0ULL;
+    std::vector<uint8_t> moov(static_cast<size_t>(moov_sz));
+    if (!pread_exact(fd, moov.data(), moov.size(), moov_off)) return 0ULL;
+
+    auto find_box = [&](size_t s, size_t e, const char tag[4], size_t &ps, size_t &pe, size_t *nxt = nullptr) -> bool {
+        size_t c = s;
+        while (c + 8U <= e) {
+            uint64_t sz = rd_be32(moov.data() + c);
+            size_t hl = 8U;
+            if (sz == 1ULL) {
+                if (c + 16U > e) return false;
+                sz = rd_be64(moov.data() + c + 8U);
+                hl = 16U;
+            } else if (sz == 0ULL) {
+                sz = e - c;
+            }
+            if (sz < hl || c + sz > e) return false;
+            if (std::memcmp(moov.data() + c + 4U, tag, 4U) == 0) {
+                ps = c + hl;
+                pe = c + static_cast<size_t>(sz);
+                if (nxt) *nxt = pe;
+                return true;
+            }
+            c += static_cast<size_t>(sz);
+        }
+        return false;
+    };
+
+    size_t scan = 0U;
+    while (scan + 8U <= moov.size()) {
+        size_t ts = 0, te = 0, nxt = 0;
+        if (!find_box(scan, moov.size(), "trak", ts, te, &nxt)) break;
+        scan = nxt;
+        size_t mds = 0, mde = 0, mis = 0, mie = 0, sts = 0, ste = 0, sds = 0, sde = 0;
+        if (!find_box(ts, te, "mdia", mds, mde)) continue;
+        if (!find_box(mds, mde, "minf", mis, mie)) continue;
+        if (!find_box(mis, mie, "stbl", sts, ste)) continue;
+        if (!find_box(sts, ste, "stsd", sds, sde) || sde - sds < 16U) continue;
+        if (std::memcmp(moov.data() + sds + 12U, "rtmd", 4U) != 0) continue;
+        size_t cos = 0, coe = 0;
+        if (find_box(sts, ste, "stco", cos, coe) && coe - cos >= 12U && rd_be32(moov.data() + cos + 4U) >= 1U) {
+            return rd_be32(moov.data() + cos + 8U);
+        }
+        if (find_box(sts, ste, "co64", cos, coe) && coe - cos >= 16U && rd_be32(moov.data() + cos + 4U) >= 1U) {
+            return rd_be64(moov.data() + cos + 8U);
+        }
+    }
+    return 0ULL;
+}
+
+static inline void enrich_clip_info_from_companion_sony_media(
+    const std::string &dir,
+    const std::string &stem,
+    ClipInfo &info)
+{
+    bool got_any = false;
+    uint32_t xml_ltc_bcd = 0U;
+    uint32_t rtmd_fps_num = 0U, rtmd_fps_den = 0U;
+
+    // 1. Companion NonRealTimeMeta XML (<stem>M01.XML)
+    const std::string xml_cands[2] = { dir + stem + "M01.XML", dir + stem + "m01.xml" };
+    for (const auto &xp : xml_cands) {
+        int xfd = ::open(xp.c_str(), O_RDONLY);
+        if (xfd < 0) continue;
+        char xbuf[8192] = {0};
+        ssize_t xgot = ::pread(xfd, xbuf, sizeof(xbuf) - 1U, 0);
+        ::close(xfd);
+        if (xgot <= 32) continue;
+        std::string xml(xbuf, static_cast<size_t>(xgot));
+
+        auto extract_attr = [&](const char *anchor, const char *attr) -> std::string {
+            size_t p = xml.find(anchor);
+            if (p == std::string::npos) return {};
+            size_t gt = xml.find('>', p);
+            if (gt == std::string::npos) return {};
+            std::string key = std::string(attr) + "=\"";
+            size_t k = xml.find(key, p);
+            if (k == std::string::npos || k >= gt) return {};
+            size_t v0 = k + key.size();
+            size_t v1 = xml.find('"', v0);
+            if (v1 == std::string::npos || v1 > gt) return {};
+            return xml.substr(v0, v1 - v0);
+        };
+
+        if (info.lens_model[0] == '\0') {
+            std::string lm = extract_attr("<Lens", "modelName");
+            if (!lm.empty()) {
+                std::snprintf(info.lens_model, sizeof(info.lens_model), "%s", lm.c_str());
+                got_any = true;
+            }
+        }
+        if (info.gamma_equation[0] == '\0') {
+            std::string ge = extract_attr("name=\"CaptureGammaEquation\"", "value");
+            if (!ge.empty()) {
+                std::snprintf(info.gamma_equation, sizeof(info.gamma_equation), "%s", ge.c_str());
+                apply_gamma_flags_to_color_hint(info);
+                got_any = true;
+            }
+        }
+        if (info.color_primaries[0] == '\0') {
+            std::string cp = extract_attr("name=\"CaptureColorPrimaries\"", "value");
+            if (!cp.empty()) {
+                std::snprintf(info.color_primaries, sizeof(info.color_primaries), "%s", cp.c_str());
+                got_any = true;
+            }
+        }
+        std::string ltc = extract_attr("<LtcChange frameCount=\"0\"", "value");
+        if (ltc.size() == 8U) {
+            unsigned int ff = 0, ss = 0, mm = 0, hh = 0;
+            if (std::sscanf(ltc.c_str(), "%02x%02x%02x%02x", &ff, &ss, &mm, &hh) == 4) {
+                xml_ltc_bcd = ((hh & 0xFFU) << 24) | ((mm & 0xFFU) << 16) | ((ss & 0xFFU) << 8) | (ff & 0xFFU);
+            }
+        }
+        break;
+    }
+
+    // 2. Companion Sony XAVC .MP4 RTMD Sample 0 (SMPTE RDD 18)
+    const std::string mp4_cands[2] = { dir + stem + ".MP4", dir + stem + ".mp4" };
+    for (const auto &mp : mp4_cands) {
+        int mfd = ::open(mp.c_str(), O_RDONLY);
+        if (mfd < 0) continue;
+        struct stat mst {};
+        if (::fstat(mfd, &mst) != 0 || mst.st_size < 1024) {
+            ::close(mfd);
+            continue;
+        }
+        uint64_t fsz = static_cast<uint64_t>(mst.st_size);
+        uint64_t rtmd_off = find_mp4_rtmd_sample0_offset(mfd, fsz);
+        if (rtmd_off == 0ULL || rtmd_off + 64ULL > fsz) {
+            ::close(mfd);
+            continue;
+        }
+        size_t to_read = static_cast<size_t>(std::min<uint64_t>(16384ULL, fsz - rtmd_off));
+        std::vector<uint8_t> rbuf(to_read);
+        ssize_t rgot = ::pread(mfd, rbuf.data(), to_read, static_cast<off_t>(rtmd_off));
+        ::close(mfd);
+        if (rgot < 64) continue;
+
+        size_t rlen = static_cast<size_t>(rgot);
+        size_t off  = rd_be16(rbuf.data());
+        if (off + 20U > rlen || std::memcmp(rbuf.data() + off, "\x06\x0e\x2b\x34\x02\x53", 6U) != 0) {
+            off = rlen;
+            for (size_t s = 0U; s + 20U <= rlen && s < 512U; ++s) {
+                if (std::memcmp(rbuf.data() + s, "\x06\x0e\x2b\x34\x02\x53", 6U) == 0) {
+                    off = s;
+                    break;
+                }
+            }
+        }
+
+        uint16_t b_fallback_q12 = 0U;
+        while (off + 20U <= rlen && std::memcmp(rbuf.data() + off, "\x06\x0e\x2b\x34", 4U) == 0) {
+            uint8_t lb = rbuf[off + 16U];
+            size_t klen = 0U, hlen = 17U;
+            if ((lb & 0x80U) == 0U) {
+                klen = lb;
+            } else {
+                size_t nb = lb & 0x7FU;
+                if (nb == 0U || nb > 4U || off + 17U + nb > rlen) break;
+                for (size_t b = 0U; b < nb; ++b) klen = (klen << 8) | rbuf[off + 17U + b];
+                hlen = 17U + nb;
+            }
+            if (off + hlen > rlen) break;
+            size_t kend = std::min(rlen, off + hlen + klen);
+
+            if (std::memcmp(rbuf.data() + off + 4U, "\x02\x53\x01\x01", 4U) == 0) {
+                size_t cur = off + hlen;
+                while (cur + 4U <= kend) {
+                    uint16_t tag  = rd_be16(rbuf.data() + cur);
+                    uint16_t ilen = rd_be16(rbuf.data() + cur + 2U);
+                    if (cur + 4U + ilen > kend) break;
+                    const uint8_t *vp = rbuf.data() + cur + 4U;
+
+                    if (tag == 0x8000U && ilen == 2U && info.f_number_x100 == 0U) {
+                        uint32_t fn = decode_rdd18_fnumber_x100(rd_be16(vp));
+                        if (fn > 0U) { info.f_number_x100 = fn; got_any = true; }
+                    } else if (tag == 0x8001U && ilen == 2U && info.focus_distance_mm == 0U) {
+                        uint32_t fd_x100 = decode_rdd18_dist_mm_x100(rd_be16(vp));
+                        if (fd_x100 > 0U) { info.focus_distance_mm = (fd_x100 + 50U) / 100U; got_any = true; }
+                    } else if (tag == 0x8004U && ilen == 2U && info.focal_length_35mm_x100 == 0U) {
+                        uint32_t fl35 = decode_rdd18_dist_mm_x100(rd_be16(vp));
+                        if (fl35 > 0U) { info.focal_length_35mm_x100 = fl35; got_any = true; }
+                    } else if (tag == 0x8005U && ilen == 2U && info.focal_length_x100 == 0U) {
+                        uint32_t fl = decode_rdd18_dist_mm_x100(rd_be16(vp));
+                        if (fl > 0U) { info.focal_length_x100 = fl; got_any = true; }
+                    } else if (tag == 0x8100U && ilen == 16U && !info.has_ext_meta) {
+                        info.ae_mode = vp[13];
+                    } else if (tag == 0x8106U && ilen == 8U) {
+                        rtmd_fps_num = rd_be32(vp + 0U);
+                        rtmd_fps_den = rd_be32(vp + 4U);
+                    } else if (tag == 0x8108U && ilen == 4U && !info.has_ext_meta) {
+                        uint32_t wbk = rd_be32(vp);
+                        if (wbk >= 1800U && wbk <= 15000U) {
+                            info.wb_kelvin   = wbk;
+                            info.color_hint |= (1U << 3); // Exact hardware camera WB Kelvin
+                            got_any          = true;
+                        }
+                    } else if (tag == 0x8109U && ilen == 8U && !info.has_ext_meta) {
+                        uint32_t sn = rd_be32(vp + 0U);
+                        uint32_t sd = rd_be32(vp + 4U);
+                        if (sn > 0U && sd > 0U) {
+                            info.shutter_num = sn;
+                            info.shutter_den = sd;
+                            got_any          = true;
+                        }
+                    } else if (tag == 0x810dU && ilen == 1U && !info.has_ext_meta) {
+                        info.wb_mode = vp[0];
+                    } else if (tag == 0x8114U && ilen >= 12U && info.camera_serial[0] == '\0') {
+                        size_t sp = 0U;
+                        while (sp < ilen && vp[sp] != 0U && vp[sp] != ' ') ++sp;
+                        while (sp < ilen && vp[sp] == ' ') ++sp;
+                        size_t w = 0U;
+                        while (sp + w < ilen && vp[sp + w] >= 33U && vp[sp + w] < 127U && w + 1U < sizeof(info.camera_serial)) {
+                            info.camera_serial[w] = static_cast<char>(vp[sp + w]);
+                            ++w;
+                        }
+                        info.camera_serial[w] = '\0';
+                    } else if (tag == 0x8115U && ilen == 2U && !info.has_ext_meta) {
+                        uint32_t v_iso = rd_be16(vp);
+                        if (v_iso >= 40U && v_iso <= 512000U) { info.iso = v_iso; got_any = true; }
+                    } else if (tag == 0x8119U && ilen == 4U && info.exposure_index == 0U) {
+                        uint32_t v_ei = rd_be32(vp);
+                        if (v_ei >= 40U && v_ei <= 512000U) { info.exposure_index = v_ei; got_any = true; }
+                    } else if (tag == 0x811eU && ilen == 4U && info.base_iso == 0U) {
+                        uint32_t v_base = rd_be32(vp);
+                        if (v_base >= 40U && v_base <= 512000U) { info.base_iso = v_base; got_any = true; }
+                    } else if (tag == 0xe503U && ilen == 1U && info.ibis_mode == 0xFFU) {
+                        info.ibis_mode = vp[0];
+                        got_any = true;
+                    } else if (tag == 0xe54dU && ilen == 2U && info.isp_wb_r_q12 == 0U) {
+                        info.isp_wb_r_q12 = rd_be16(vp);
+                    } else if (tag == 0xe54eU && ilen == 2U) {
+                        b_fallback_q12 = rd_be16(vp);
+                    } else if (tag == 0xe54fU && ilen == 2U && info.isp_wb_g_q12 == 0U) {
+                        info.isp_wb_g_q12 = rd_be16(vp);
+                    } else if (tag == 0xe550U && ilen == 2U && info.isp_wb_b_q12 == 0U) {
+                        info.isp_wb_b_q12 = rd_be16(vp);
+                    }
+                    cur += 4U + ilen;
+                }
+            }
+            if (kend <= off) break;
+            off = kend;
+        }
+        if (info.isp_wb_b_q12 == 0U && b_fallback_q12 != 0U) {
+            info.isp_wb_b_q12 = b_fallback_q12;
+        }
+        break;
+    }
+
+    if (xml_ltc_bcd != 0U && !info.has_ext_meta) {
+        double sraw_fps = static_cast<double>(info.fps_num) / std::max(1U, info.fps_den);
+        double mp4_fps  = (rtmd_fps_den > 0U) ? (static_cast<double>(rtmd_fps_num) / rtmd_fps_den) : sraw_fps;
+        if (info.tc_packed == 0U || std::fabs(sraw_fps - mp4_fps) < 0.15) {
+            info.tc_packed = xml_ltc_bcd;
+        }
+    }
+    if (got_any) {
+        info.has_ext_meta        = true;
+        info.from_companion_rtmd = true;
+        if (info.base_iso == 0U) info.base_iso = info.iso;
+        if (info.exposure_index == 0U) info.exposure_index = info.iso;
+    }
+}
+
 static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInfo &info) {
     info = ClipInfo{};
     struct stat st {};
@@ -871,6 +1345,7 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
         info.log_mode           = rd_u32(hdr + 352);
         info.shutter_angle_mdeg = rd_u32(hdr + 356);
     }
+    (void)parse_sraw_ext1_block(hdr, hdr_probe, info);
 
     if (info.width == 0 || info.width > 16384U || info.height == 0 || info.height > 16384U ||
         (info.width & 1U) != 0 || (info.height & 1U) != 0) {
@@ -1112,6 +1587,12 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
             for (const auto &cand : mp4_candidates) {
                 if (parse_mp4_pcm_audio(cand, info.mp4_aud)) break;
             }
+        }
+
+        // Enrich older pre-v1.5.0 .SRAW clips (or clips without embedded lens/RTMD block) from companion M01.XML + .MP4 RTMD
+        if (!info.has_ext_meta ||
+            (info.lens_model[0] == '\0' && info.f_number_x100 == 0U && info.focal_length_x100 == 0U)) {
+            enrich_clip_info_from_companion_sony_media(dir, stem, info);
         }
     }
 
@@ -3736,6 +4217,93 @@ static inline bool extract_clip_bwf_wav(
 
 // ---------- Lossless Adobe DNG 1.4 / CinemaDNG Uncompressed 16-bit RGGB Bayer Writer ----------
 
+static inline void compute_sony_dng_neutral_from_kelvin_tint(
+    float kelvin,
+    float tint,
+    float out_neutral[3])
+{
+    // Sony ILCE-7SM3 dual-illuminant ColorMatrix1 (StdA 2856K) & ColorMatrix2 (D65 6504K)
+    static constexpr double kCM1[3][3] = {
+        { 0.5991, -0.1456, -0.0455 },
+        {-0.4764,  1.2135,  0.2980 },
+        {-0.0707,  0.1425,  0.6701 }
+    };
+    static constexpr double kCM2[3][3] = {
+        { 0.6722, -0.1825, -0.0778 },
+        {-0.1954,  1.0485,  0.1682 },
+        {-0.0124,  0.1658,  0.6985 }
+    };
+
+    auto temp_to_xy = [](double T, double &ox, double &oy) {
+        T = std::clamp(T, 2000.0, 12000.0);
+        if (T < 4000.0) {
+            ox = -0.2661239e9 / (T * T * T) - 0.2343580e6 / (T * T) + 0.8776956e3 / T + 0.179910;
+        } else if (T <= 7000.0) {
+            ox = -3.0258469e9 / (T * T * T) + 2.1070379e6 / (T * T) + 0.2226347e3 / T + 0.240390;
+        } else {
+            ox = -2.0064000e9 / (T * T * T) + 1.9018000e6 / (T * T) + 0.2474800e3 / T + 0.237040;
+        }
+        if (T < 2222.0) {
+            oy = -1.1063814 * (ox * ox * ox) - 1.34811020 * (ox * ox) + 2.18555832 * ox - 0.20219683;
+        } else if (T < 4000.0) {
+            oy = -0.9549476 * (ox * ox * ox) - 1.37418593 * (ox * ox) + 2.09137015 * ox - 0.16748867;
+        } else {
+            oy =  3.0817580 * (ox * ox * ox) - 5.87338670 * (ox * ox) + 3.75112997 * ox - 0.37001483;
+        }
+    };
+    auto xy_to_uv = [](double x, double y, double &u, double &v) {
+        double d = std::max(1e-9, -2.0 * x + 12.0 * y + 3.0);
+        u = (4.0 * x) / d;
+        v = (6.0 * y) / d;
+    };
+    auto uv_to_xy = [](double u, double v, double &x, double &y) {
+        double d = std::max(1e-9, 2.0 * u - 8.0 * v + 4.0);
+        x = (3.0 * u) / d;
+        y = (2.0 * v) / d;
+    };
+
+    double T = std::clamp(static_cast<double>(kelvin), 2000.0, 12000.0);
+    double x = 0.3127, y = 0.3290;
+    temp_to_xy(T, x, y);
+
+    // Apply DNG CIE 1960 UV tint offset perpendicular to the Planckian/daylight locus when tint != 0
+    double clamped_tint = std::clamp(static_cast<double>(tint), -100.0, 100.0);
+    if (std::fabs(clamped_tint) > 0.05) {
+        double xm, ym, xp, yp, u0, v0, um, vm, up, vp;
+        temp_to_xy(std::max(1950.0, T - 50.0), xm, ym);
+        temp_to_xy(std::min(12500.0, T + 50.0), xp, yp);
+        xy_to_uv(x, y, u0, v0);
+        xy_to_uv(xm, ym, um, vm);
+        xy_to_uv(xp, yp, up, vp);
+        double du = up - um, dv = vp - vm;
+        double nrm = std::hypot(du, dv);
+        if (nrm > 1e-9) {
+            // DNG convention: positive Tint (Magenta) shifts toward negative normal (-dv, +du) / 3000
+            double delta = -clamped_tint / 3000.0;
+            double nu = -dv / nrm;
+            double nv =  du / nrm;
+            uv_to_xy(u0 + nu * delta, v0 + nv * delta, x, y);
+        }
+    }
+
+    y = std::max(0.02, y);
+    const double xyz[3] = { x / y, 1.0, std::max(0.01, (1.0 - x - y) / y) };
+    const double m1 = 1.0 / 2856.0, m2 = 1.0 / 6504.0;
+    const double w  = std::clamp((1.0 / T - m2) / (m1 - m2), 0.0, 1.0);
+
+    double cam[3] = {0.0, 0.0, 0.0};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            double cm_rc = w * kCM1[r][c] + (1.0 - w) * kCM2[r][c];
+            cam[r] += cm_rc * xyz[c];
+        }
+    }
+    double g = std::max(0.05, cam[1]);
+    out_neutral[0] = static_cast<float>(std::clamp(cam[0] / g, 0.08, 4.00));
+    out_neutral[1] = 1.0f;
+    out_neutral[2] = static_cast<float>(std::clamp(cam[2] / g, 0.08, 4.00));
+}
+
 static inline bool write_cinemadng_frame(
     const uint16_t *bayer,
     uint32_t src_stride,
@@ -3754,71 +4322,109 @@ static inline bool write_cinemadng_frame(
         uint32_t count;
         uint32_t val_off;
     };
-
-    std::vector<uint8_t> extra;
-    extra.reserve(512);
-    std::vector<IfdEntry> entries;
-    entries.reserve(28);
-
     struct PendingBlob {
         uint16_t tag;
         uint16_t type;
         uint32_t count;
         std::vector<uint8_t> bytes;
     };
-    std::vector<PendingBlob> blobs;
 
-    auto add_u16 = [&](uint16_t tag, uint16_t v) {
-        blobs.push_back({tag, 3U, 1U, {static_cast<uint8_t>(v & 0xFFU), static_cast<uint8_t>(v >> 8)}});
+    auto push_u16 = [](std::vector<PendingBlob> &dst, uint16_t tag, uint16_t v) {
+        dst.push_back({tag, 3U, 1U, {static_cast<uint8_t>(v & 0xFFU), static_cast<uint8_t>(v >> 8)}});
     };
-    auto add_u16_2 = [&](uint16_t tag, uint16_t a, uint16_t b) {
-        blobs.push_back({tag, 3U, 2U, {
+    auto push_u16_2 = [](std::vector<PendingBlob> &dst, uint16_t tag, uint16_t a, uint16_t b) {
+        dst.push_back({tag, 3U, 2U, {
             static_cast<uint8_t>(a & 0xFFU), static_cast<uint8_t>(a >> 8),
             static_cast<uint8_t>(b & 0xFFU), static_cast<uint8_t>(b >> 8)}});
     };
-    auto add_u32 = [&](uint16_t tag, uint32_t v) {
+    auto push_u32 = [](std::vector<PendingBlob> &dst, uint16_t tag, uint32_t v) {
         uint8_t b[4]; wr_u32(b, v);
-        blobs.push_back({tag, 4U, 1U, {b[0], b[1], b[2], b[3]}});
+        dst.push_back({tag, 4U, 1U, {b[0], b[1], b[2], b[3]}});
     };
-    auto add_bytes = [&](uint16_t tag, uint16_t type, const std::vector<uint8_t> &v) {
-        blobs.push_back({tag, type, static_cast<uint32_t>(v.size()), v});
+    auto push_bytes = [](std::vector<PendingBlob> &dst, uint16_t tag, uint16_t type, const std::vector<uint8_t> &v) {
+        dst.push_back({tag, type, static_cast<uint32_t>(v.size()), v});
     };
-    auto add_ascii = [&](uint16_t tag, const std::string &s) {
+    auto push_ascii = [](std::vector<PendingBlob> &dst, uint16_t tag, const std::string &s) {
         std::vector<uint8_t> v(s.begin(), s.end());
         v.push_back(0);
-        blobs.push_back({tag, 2U, static_cast<uint32_t>(v.size()), v});
+        dst.push_back({tag, 2U, static_cast<uint32_t>(v.size()), v});
     };
-    auto add_urational_vec = [&](uint16_t tag, const std::vector<std::pair<uint32_t, uint32_t>> &vals) {
+    auto push_urational = [](std::vector<PendingBlob> &dst, uint16_t tag, const std::vector<std::pair<uint32_t, uint32_t>> &vals) {
         std::vector<uint8_t> v(vals.size() * 8U);
         for (size_t i = 0; i < vals.size(); ++i) {
             wr_u32(v.data() + i * 8U + 0, vals[i].first);
             wr_u32(v.data() + i * 8U + 4, vals[i].second);
         }
-        blobs.push_back({tag, 5U, static_cast<uint32_t>(vals.size()), v});
+        dst.push_back({tag, 5U, static_cast<uint32_t>(vals.size()), v});
     };
-    auto add_srational_vec = [&](uint16_t tag, const std::vector<std::pair<int32_t, int32_t>> &vals) {
+    auto push_srational = [](std::vector<PendingBlob> &dst, uint16_t tag, const std::vector<std::pair<int32_t, int32_t>> &vals) {
         std::vector<uint8_t> v(vals.size() * 8U);
         for (size_t i = 0; i < vals.size(); ++i) {
-            uint32_t nu = static_cast<uint32_t>(vals[i].first);
-            uint32_t de = static_cast<uint32_t>(vals[i].second);
-            wr_u32(v.data() + i * 8U + 0, nu);
-            wr_u32(v.data() + i * 8U + 4, de);
+            wr_u32(v.data() + i * 8U + 0, static_cast<uint32_t>(vals[i].first));
+            wr_u32(v.data() + i * 8U + 4, static_cast<uint32_t>(vals[i].second));
         }
-        blobs.push_back({tag, 10U, static_cast<uint32_t>(vals.size()), v});
+        dst.push_back({tag, 10U, static_cast<uint32_t>(vals.size()), v});
     };
 
-    uint32_t strip_bytes = w * h * 2U;
+    const uint32_t strip_bytes = w * h * 2U;
+    const bool wb_pre = ((clip.color_hint & 1U) != 0U);
 
-    ColorOutputMode dummy_cm;
-    float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 1.0f, mtx[9];
-    bool wb_pre = ((clip.color_hint & 1U) != 0U);
-    resolve_raw_color_params(clip.wb_kelvin, wb_pre, COLOR_REC709_SCENE, false, settings,
-                             dummy_cm, rg, gg, bg, exp_gain, hl_rec, mtx);
-    float ev = (settings && settings->magic == kPrefsMagicSRWP) ? std::clamp(settings->exposure_ev, -6.0f, 6.0f) : 0.0f;
+    float shot_k = static_cast<float>((clip.wb_kelvin >= 1800U && clip.wb_kelvin <= 15000U) ? clip.wb_kelvin : 5500U);
+    float shot_tint = static_cast<float>(clip.wb_tint_gm);
+    float user_ev = 0.0f;
+    uint32_t target_iso = 0U;
+    if (settings && settings->magic == kPrefsMagicSRWP) {
+        user_ev = std::clamp(settings->exposure_ev, -6.0f, 6.0f);
+        if (settings->use_as_shot_wb == 0U) {
+            shot_k    = std::clamp(settings->wb_kelvin, 2000.0f, 12000.0f);
+            shot_tint = std::clamp(settings->wb_tint, -100.0f, 100.0f);
+        }
+        if (settings->version >= 2U && settings->target_iso >= 40U && settings->target_iso <= 409600U) {
+            target_iso = settings->target_iso;
+        }
+    }
+
+    float as_shot_neutral[3] = { 0.4587f, 1.0f, 0.6329f };
+    float dng_scale_r = 1.0f, dng_scale_g = 1.0f, dng_scale_b = 1.0f;
+    float unpremult_ev_comp = 0.0f;
+
+    if (wb_pre) {
+        // Invert Sony IMX510 CAMLV pre-WB into un-premultiplied dual-illuminant Sony ILCE-7SM3 DNG raw space
+        // so DaVinci Resolve's Camera RAW tab reads the exact recorded Kelvin & Tint AND renders accurate color!
+        compute_sony_dng_neutral_from_kelvin_tint(shot_k, shot_tint, as_shot_neutral);
+        float rg_cam = 1.0f, gg_cam = 1.0f, bg_cam = 1.0f;
+        compute_camlv_wb_gains(shot_k, shot_tint, rg_cam, gg_cam, bg_cam);
+        dng_scale_r = rg_cam * as_shot_neutral[0];
+        dng_scale_g = gg_cam * as_shot_neutral[1];
+        dng_scale_b = bg_cam * as_shot_neutral[2];
+        float max_s = std::max(1.0f, std::max(dng_scale_r, std::max(dng_scale_g, dng_scale_b)));
+        dng_scale_r /= max_s;
+        dng_scale_g /= max_s;
+        dng_scale_b /= max_s;
+        // Include CAMLV +1.85 EV Base-ISO highlight headroom + any normalization scale compensation
+        unpremult_ev_comp = std::log2(kSonySensorBaseLinearScale * max_s);
+    } else {
+        ColorOutputMode dummy_cm;
+        float rg = 1.0f, gg = 1.0f, bg = 1.0f, exp_gain = 1.0f, hl_rec = 1.0f, mtx[9];
+        resolve_raw_color_params(clip.wb_kelvin, false, COLOR_REC709_SCENE, false, settings,
+                                 dummy_cm, rg, gg, bg, exp_gain, hl_rec, mtx);
+        as_shot_neutral[0] = 1.0f / std::max(0.05f, rg);
+        as_shot_neutral[1] = 1.0f / std::max(0.05f, gg);
+        as_shot_neutral[2] = 1.0f / std::max(0.05f, bg);
+    }
+
+    const uint32_t sensor_iso = (clip.iso >= 40U && clip.iso <= 512000U) ? clip.iso : 800U;
+    const uint32_t rated_ei   = (target_iso >= 40U) ? target_iso : clip.effective_exposure_index();
+    const uint32_t base_iso   = clip.effective_base_iso();
+    const float iso_ev = (rated_ei != sensor_iso && sensor_iso > 0U)
+        ? std::clamp(std::log2(static_cast<float>(rated_ei) / static_cast<float>(sensor_iso)), -6.0f, 6.0f)
+        : 0.0f;
+    const float total_baseline_ev = std::clamp(user_ev + iso_ev + unpremult_ev_comp, -10.0f, 10.0f);
 
     auto bcd_to_u32 = [](uint8_t b) -> uint32_t { return ((b >> 4) & 0xFU) * 10U + (b & 0xFU); };
     auto u32_to_bcd = [](uint32_t v) -> uint8_t { return static_cast<uint8_t>(((v / 10U) << 4) | (v % 10U)); };
     uint32_t nom_fps = std::max(1U, (clip.fps_num + clip.fps_den / 2U) / std::max(1U, clip.fps_den));
+    if (nom_fps >= 100U) nom_fps /= 2U;
     uint32_t hh = bcd_to_u32(static_cast<uint8_t>((clip.tc_packed >> 24) & 0x3FU));
     uint32_t mm = bcd_to_u32(static_cast<uint8_t>((clip.tc_packed >> 16) & 0x7FU));
     uint32_t ss = bcd_to_u32(static_cast<uint8_t>((clip.tc_packed >> 8)  & 0x7FU));
@@ -3830,103 +4436,224 @@ static inline bool write_cinemadng_frame(
     uint32_t o_hh = static_cast<uint32_t>(tot_f % 24ULL);
     std::vector<uint8_t> tc8 = { u32_to_bcd(o_ff), u32_to_bcd(o_ss), u32_to_bcd(o_mm), u32_to_bcd(o_hh), 0, 0, 0, 0 };
 
-    add_u32(254, 0U);                           // NewSubfileType
-    add_u32(256, w);                            // ImageWidth
-    add_u32(257, h);                            // ImageLength
-    add_u16(258, 16U);                          // BitsPerSample
-    add_u16(259, 1U);                           // Compression = Uncompressed
-    add_u16(262, 32803U);                       // PhotometricInterpretation = CFA
-    add_ascii(271, "SONY");                     // Make
-    add_ascii(272, "ILCE-7SM3");                // Model
-    add_u32(273, 0U);                           // StripOffsets placeholder
-    add_u16(274, 1U);                           // Orientation
-    add_u16(277, 1U);                           // SamplesPerPixel
-    add_u32(278, h);                            // RowsPerStrip
-    add_u32(279, strip_bytes);                  // StripByteCounts
-    add_u16(284, 1U);                           // PlanarConfiguration
-    add_ascii(305, "a7s3-plus SRAW v3");        // Software
+    std::string exif_dt;
     if (clip.datetime_str[0]) {
-        std::string dt(clip.datetime_str);
-        if (dt.size() >= 10) { dt[4] = ':'; dt[7] = ':'; }
-        add_ascii(306, dt);                     // DateTime
+        exif_dt = clip.datetime_str;
+        if (exif_dt.size() >= 10U) { exif_dt[4] = ':'; exif_dt[7] = ':'; }
     }
-    add_u16_2(33421, 2U, 2U);                   // CFARepeatPatternDim
-    add_bytes(33422, 1U, {0, 1, 1, 2});         // CFAPattern = RGGB
+
+    // ---------- 1. Build ExifIFD Sub-IFD (referenced by IFD0 Tag 0x8769 = 34665) ----------
+    std::vector<PendingBlob> exif_blobs;
     if (clip.shutter_num > 0U && clip.shutter_den > 0U) {
-        add_urational_vec(33434, {{clip.shutter_num, clip.shutter_den}}); // ExposureTime
+        push_urational(exif_blobs, 33434U, {{clip.shutter_num, clip.shutter_den}}); // ExposureTime
+        double sh_s = static_cast<double>(clip.shutter_num) / static_cast<double>(clip.shutter_den);
+        if (sh_s > 0.0) {
+            int32_t apex_tv = static_cast<int32_t>(std::lround(-std::log2(sh_s) * 1000.0));
+            push_srational(exif_blobs, 37377U, {{apex_tv, 1000}}); // ShutterSpeedValue
+        }
     }
-    if (clip.iso > 0U) {
-        add_u16(34855, static_cast<uint16_t>(std::min<uint32_t>(65535U, clip.iso))); // PhotographicSensitivity (ISO)
+    if (clip.f_number_x100 > 0U) {
+        push_urational(exif_blobs, 33437U, {{clip.f_number_x100, 100U}}); // FNumber
+        double fn = static_cast<double>(clip.f_number_x100) / 100.0;
+        if (fn > 0.1) {
+            uint32_t apex_av = static_cast<uint32_t>(std::max(0L, std::lround(2.0 * std::log2(fn) * 1000.0)));
+            push_urational(exif_blobs, 37378U, {{apex_av, 1000U}}); // ApertureValue
+        }
     }
-    add_bytes(50706, 1U, {1, 4, 0, 0});         // DNGVersion = 1.4.0.0
-    add_bytes(50707, 1U, {1, 1, 0, 0});         // DNGBackwardVersion = 1.1.0.0
-    add_ascii(50708, "Sony ILCE-7SM3");         // UniqueCameraModel
-    add_u32(50714, clip.black_level);           // BlackLevel
-    add_u32(50717, clip.white_level);           // WhiteLevel
-    if (wb_pre) {
-        add_srational_vec(50721, {
-            { 6722, 10000}, {-1825, 10000}, { -778, 10000},
-            {-1954, 10000}, {10485, 10000}, { 1682, 10000},
-            { -124, 10000}, { 1658, 10000}, { 6985, 10000}
-        });
-    } else {
-        add_srational_vec(50721, {
-            { 5991, 10000}, {-1456, 10000}, { -455, 10000},
-            {-4764, 10000}, {12135, 10000}, { 2980, 10000},
-            { -707, 10000}, { 1425, 10000}, { 6701, 10000}
-        });
+    uint16_t exp_prog = (clip.ae_mode == 1U) ? 1U : (clip.ae_mode == 2U) ? 4U : (clip.ae_mode == 3U) ? 3U : 2U;
+    push_u16(exif_blobs, 34850U, exp_prog); // ExposureProgram
+    push_u16(exif_blobs, 34855U, static_cast<uint16_t>(std::min<uint32_t>(65535U, rated_ei))); // PhotographicSensitivity
+    push_u16(exif_blobs, 34864U, 2U);       // SensitivityType = Recommended Exposure Index (REI)
+    push_u32(exif_blobs, 34865U, base_iso); // StandardOutputSensitivity (Base ISO)
+    push_u32(exif_blobs, 34866U, rated_ei); // RecommendedExposureIndex (EI / ISO)
+    push_bytes(exif_blobs, 36864U, 7U, {'0', '2', '3', '1'}); // ExifVersion 2.31
+    if (!exif_dt.empty()) {
+        push_ascii(exif_blobs, 36867U, exif_dt); // DateTimeOriginal
     }
-    add_urational_vec(50728, {
-        {static_cast<uint32_t>(std::lround(10000.0f / std::max(0.05f, rg))), 10000U},
-        {static_cast<uint32_t>(std::lround(10000.0f / std::max(0.05f, gg))), 10000U},
-        {static_cast<uint32_t>(std::lround(10000.0f / std::max(0.05f, bg))), 10000U}
+    push_srational(exif_blobs, 37380U, {{static_cast<int32_t>(clip.exp_comp_x100), 100}}); // ExposureBiasValue
+    if (clip.focus_distance_mm > 0U) {
+        push_urational(exif_blobs, 37382U, {{clip.focus_distance_mm, 1000U}}); // SubjectDistance (m)
+    }
+    if (clip.focal_length_x100 > 0U) {
+        push_urational(exif_blobs, 37386U, {{clip.focal_length_x100, 100U}}); // FocalLength (mm)
+    }
+    push_u16(exif_blobs, 41987U, (clip.wb_mode == 0U) ? 0U : 1U); // WhiteBalance (0=Auto, 1=Manual)
+    if (clip.focal_length_35mm_x100 > 0U) {
+        push_u16(exif_blobs, 41989U, static_cast<uint16_t>((clip.focal_length_35mm_x100 + 50U) / 100U)); // FocalLengthIn35mmFilm
+    }
+    if (clip.focal_length_x100 > 0U) {
+        uint32_t fn_spec = clip.f_number_x100 ? clip.f_number_x100 : 180U;
+        push_urational(exif_blobs, 42034U, {
+            {clip.focal_length_x100, 100U}, {clip.focal_length_x100, 100U},
+            {fn_spec, 100U}, {fn_spec, 100U}
+        }); // LensSpecification
+    }
+    if (clip.lens_model[0] != '\0') {
+        push_ascii(exif_blobs, 42035U, "SONY");          // LensMake
+        push_ascii(exif_blobs, 42036U, clip.lens_model); // LensModel
+    }
+    std::sort(exif_blobs.begin(), exif_blobs.end(), [](const PendingBlob &a, const PendingBlob &b) {
+        return a.tag < b.tag;
     });
-    add_srational_vec(50730, {{static_cast<int32_t>(std::lround(ev * 1000.0f)), 1000}}); // BaselineExposure
-    add_u16(50778, 21U);                        // CalibrationIlluminant1 = D65
-    add_bytes(51043, 1U, tc8);                  // CinemaDNG TimeCodes
-    add_srational_vec(51044, {{static_cast<int32_t>(clip.fps_num), static_cast<int32_t>(clip.fps_den)}}); // CinemaDNG FrameRate
+
+    // ---------- 2. Build Root IFD0 (TIFF / DNG 1.4 / CinemaDNG) ----------
+    std::vector<PendingBlob> blobs;
+    blobs.reserve(40);
+
+    std::string gamma_lbl = clip.friendly_gamma_label();
+    std::string prim_lbl  = clip.friendly_primaries_label();
+    char f_str[32] = "";
+    if (clip.f_number_x100 > 0U) {
+        std::snprintf(f_str, sizeof(f_str), " | f/%.1f", static_cast<double>(clip.f_number_x100) / 100.0);
+    }
+    char img_desc[256];
+    std::snprintf(
+        img_desc, sizeof(img_desc),
+        "Sony ILCE-7SM3 12-bit SRAW | %s%sISO %u (Base %u) | %u/%us%s | %uK (%s) | %s / %s",
+        clip.lens_model[0] ? clip.lens_model : "",
+        clip.lens_model[0] ? " | " : "",
+        rated_ei, base_iso,
+        clip.shutter_num ? clip.shutter_num : 1U,
+        clip.shutter_den ? clip.shutter_den : 50U,
+        f_str,
+        static_cast<uint32_t>(std::lround(shot_k)),
+        clip.wb_mode_label(),
+        gamma_lbl.c_str(),
+        prim_lbl.c_str());
+
+    push_u32(blobs, 254U, 0U);                         // NewSubfileType
+    push_u32(blobs, 256U, w);                          // ImageWidth
+    push_u32(blobs, 257U, h);                          // ImageLength
+    push_u16(blobs, 258U, 16U);                        // BitsPerSample
+    push_u16(blobs, 259U, 1U);                         // Compression = Uncompressed
+    push_u16(blobs, 262U, 32803U);                     // PhotometricInterpretation = CFA
+    push_ascii(blobs, 270U, img_desc);                 // ImageDescription
+    push_ascii(blobs, 271U, "SONY");                   // Make
+    push_ascii(blobs, 272U, "ILCE-7SM3");              // Model
+    push_u32(blobs, 273U, 0U);                         // StripOffsets placeholder
+    push_u16(blobs, 274U, 1U);                         // Orientation
+    push_u16(blobs, 277U, 1U);                         // SamplesPerPixel
+    push_u32(blobs, 278U, h);                          // RowsPerStrip
+    push_u32(blobs, 279U, strip_bytes);                // StripByteCounts
+    push_u16(blobs, 284U, 1U);                         // PlanarConfiguration
+    push_ascii(blobs, 305U, "a7s3-plus SRAW v3");      // Software
+    if (!exif_dt.empty()) {
+        push_ascii(blobs, 306U, exif_dt);              // DateTime
+    }
+    push_u16_2(blobs, 33421U, 2U, 2U);                 // CFARepeatPatternDim
+    push_bytes(blobs, 33422U, 1U, {0, 1, 1, 2});       // CFAPattern = RGGB
+    if (clip.shutter_num > 0U && clip.shutter_den > 0U) {
+        push_urational(blobs, 33434U, {{clip.shutter_num, clip.shutter_den}}); // ExposureTime
+    }
+    if (clip.f_number_x100 > 0U) {
+        push_urational(blobs, 33437U, {{clip.f_number_x100, 100U}});           // FNumber
+    }
+    push_u32(blobs, 34665U, 0U);                       // ExifIFD offset placeholder (0x8769)
+    push_u16(blobs, 34855U, static_cast<uint16_t>(std::min<uint32_t>(65535U, rated_ei))); // PhotographicSensitivity
+    push_bytes(blobs, 50706U, 1U, {1, 4, 0, 0});       // DNGVersion = 1.4.0.0
+    push_bytes(blobs, 50707U, 1U, {1, 1, 0, 0});       // DNGBackwardVersion = 1.1.0.0
+    push_ascii(blobs, 50708U, "Sony ILCE-7SM3");       // UniqueCameraModel
+    push_u32(blobs, 50714U, clip.black_level);         // BlackLevel
+    push_u32(blobs, 50717U, clip.white_level);         // WhiteLevel
+    // Dual-Illuminant DNG 1.4 Calibration: StdA (2856K, 17) + D65 (6504K, 21)
+    push_srational(blobs, 50721U, {
+        { 5991, 10000}, {-1456, 10000}, { -455, 10000},
+        {-4764, 10000}, {12135, 10000}, { 2980, 10000},
+        { -707, 10000}, { 1425, 10000}, { 6701, 10000}
+    }); // ColorMatrix1 (StdA 2856K)
+    push_srational(blobs, 50722U, {
+        { 6722, 10000}, {-1825, 10000}, { -778, 10000},
+        {-1954, 10000}, {10485, 10000}, { 1682, 10000},
+        { -124, 10000}, { 1658, 10000}, { 6985, 10000}
+    }); // ColorMatrix2 (D65 6504K)
+    push_urational(blobs, 50728U, {
+        {static_cast<uint32_t>(std::max(1L, std::lround(as_shot_neutral[0] * 10000.0f))), 10000U},
+        {static_cast<uint32_t>(std::max(1L, std::lround(as_shot_neutral[1] * 10000.0f))), 10000U},
+        {static_cast<uint32_t>(std::max(1L, std::lround(as_shot_neutral[2] * 10000.0f))), 10000U}
+    }); // AsShotNeutral
+    push_srational(blobs, 50730U, {{static_cast<int32_t>(std::lround(total_baseline_ev * 1000.0f)), 1000}}); // BaselineExposure
+    if (clip.camera_serial[0] != '\0') {
+        push_ascii(blobs, 50735U, clip.camera_serial); // CameraSerialNumber
+    }
+    if (clip.focal_length_x100 > 0U) {
+        uint32_t fn_spec = clip.f_number_x100 ? clip.f_number_x100 : 180U;
+        push_urational(blobs, 50736U, {
+            {clip.focal_length_x100, 100U}, {clip.focal_length_x100, 100U},
+            {fn_spec, 100U}, {fn_spec, 100U}
+        }); // DNG LensInfo
+    }
+    push_u16(blobs, 50778U, 17U);                      // CalibrationIlluminant1 = Standard Light A (2856K)
+    push_u16(blobs, 50779U, 21U);                      // CalibrationIlluminant2 = D65 (6504K)
+    push_bytes(blobs, 51043U, 1U, tc8);                // CinemaDNG TimeCodes
+    push_srational(blobs, 51044U, {{static_cast<int32_t>(clip.fps_num), static_cast<int32_t>(clip.fps_den)}}); // CinemaDNG FrameRate
+    if (clip.f_number_x100 > 0U) {
+        push_urational(blobs, 51058U, {{clip.f_number_x100, 100U}}); // CinemaDNG TStop
+    }
+    if (clip.reel_name[0] != '\0') {
+        push_ascii(blobs, 51081U, clip.reel_name);     // CinemaDNG ReelName
+    }
+    push_ascii(blobs, 51105U, "Sony ILCE-7SM3 (" + gamma_lbl + ")"); // CameraLabel
 
     std::sort(blobs.begin(), blobs.end(), [](const PendingBlob &a, const PendingBlob &b) {
         return a.tag < b.tag;
     });
 
-    uint32_t ifd_off = 8U;
-    uint32_t extra_base = ifd_off + 2U + static_cast<uint32_t>(blobs.size()) * 12U + 4U;
-    if (extra_base & 1U) ++extra_base;
+    const uint32_t ifd0_off  = 8U;
+    const uint32_t ifd0_end  = ifd0_off + 2U + static_cast<uint32_t>(blobs.size()) * 12U + 4U;
+    const uint32_t exif_off  = (ifd0_end + 3U) & ~3U;
+    const uint32_t exif_end  = exif_off + 2U + static_cast<uint32_t>(exif_blobs.size()) * 12U + 4U;
+    const uint32_t extra_base = (exif_end + 3U) & ~3U;
 
-    size_t strip_off_entry_idx = 0;
-    for (size_t i = 0; i < blobs.size(); ++i) {
-        const auto &b = blobs[i];
-        IfdEntry e{b.tag, b.type, b.count, 0U};
-        if (b.tag == 273U) strip_off_entry_idx = i;
-        if (b.bytes.size() <= 4U) {
-            uint8_t inline4[4] = {0, 0, 0, 0};
-            std::memcpy(inline4, b.bytes.data(), b.bytes.size());
-            e.val_off = rd_u32(inline4);
-        } else {
-            if (extra.size() & 1U) extra.push_back(0U);
-            e.val_off = extra_base + static_cast<uint32_t>(extra.size());
-            extra.insert(extra.end(), b.bytes.begin(), b.bytes.end());
+    std::vector<uint8_t> extra;
+    extra.reserve(1024);
+    auto pack_ifd_entries = [&](const std::vector<PendingBlob> &src, std::vector<IfdEntry> &out_entries,
+                                size_t *out_strip_idx, size_t *out_exif_idx) {
+        out_entries.reserve(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            const auto &b = src[i];
+            IfdEntry e{b.tag, b.type, b.count, 0U};
+            if (out_strip_idx && b.tag == 273U) *out_strip_idx = i;
+            if (out_exif_idx  && b.tag == 34665U) *out_exif_idx = i;
+            if (b.bytes.size() <= 4U) {
+                uint8_t inline4[4] = {0, 0, 0, 0};
+                std::memcpy(inline4, b.bytes.data(), b.bytes.size());
+                e.val_off = rd_u32(inline4);
+            } else {
+                while (extra.size() & 3U) extra.push_back(0U);
+                e.val_off = extra_base + static_cast<uint32_t>(extra.size());
+                extra.insert(extra.end(), b.bytes.begin(), b.bytes.end());
+            }
+            out_entries.push_back(e);
         }
-        entries.push_back(e);
-    }
+    };
 
-    uint32_t pixel_data_off = (extra_base + static_cast<uint32_t>(extra.size()) + 15U) & ~15U;
-    entries[strip_off_entry_idx].val_off = pixel_data_off;
+    std::vector<IfdEntry> ifd0_entries, exif_entries;
+    size_t strip_off_entry_idx = 0, exif_off_entry_idx = 0;
+    pack_ifd_entries(blobs, ifd0_entries, &strip_off_entry_idx, &exif_off_entry_idx);
+    pack_ifd_entries(exif_blobs, exif_entries, nullptr, nullptr);
+
+    const uint32_t pixel_data_off = (extra_base + static_cast<uint32_t>(extra.size()) + 15U) & ~15U;
+    ifd0_entries[strip_off_entry_idx].val_off = pixel_data_off;
+    ifd0_entries[exif_off_entry_idx].val_off  = exif_off;
 
     std::vector<uint8_t> header_buf(pixel_data_off, 0);
     header_buf[0] = 'I'; header_buf[1] = 'I';
     wr_u16(header_buf.data() + 2, 42U);
-    wr_u32(header_buf.data() + 4, ifd_off);
-    wr_u16(header_buf.data() + ifd_off, static_cast<uint16_t>(entries.size()));
-    for (size_t i = 0; i < entries.size(); ++i) {
-        uint8_t *ep = header_buf.data() + ifd_off + 2U + i * 12U;
-        wr_u16(ep + 0, entries[i].tag);
-        wr_u16(ep + 2, entries[i].type);
-        wr_u32(ep + 4, entries[i].count);
-        wr_u32(ep + 8, entries[i].val_off);
-    }
-    wr_u32(header_buf.data() + ifd_off + 2U + entries.size() * 12U, 0U);
+    wr_u32(header_buf.data() + 4, ifd0_off);
+
+    auto emit_ifd = [&](uint32_t base, const std::vector<IfdEntry> &ents) {
+        wr_u16(header_buf.data() + base, static_cast<uint16_t>(ents.size()));
+        for (size_t i = 0; i < ents.size(); ++i) {
+            uint8_t *ep = header_buf.data() + base + 2U + i * 12U;
+            wr_u16(ep + 0, ents[i].tag);
+            wr_u16(ep + 2, ents[i].type);
+            wr_u32(ep + 4, ents[i].count);
+            wr_u32(ep + 8, ents[i].val_off);
+        }
+        wr_u32(header_buf.data() + base + 2U + ents.size() * 12U, 0U);
+    };
+    emit_ifd(ifd0_off, ifd0_entries);
+    emit_ifd(exif_off, exif_entries);
     if (!extra.empty()) {
         std::memcpy(header_buf.data() + extra_base, extra.data(), extra.size());
     }
@@ -3947,16 +4674,28 @@ static inline bool write_cinemadng_frame(
 
     bool ok = write_all(fd, header_buf.data(), header_buf.size());
     if (ok) {
-        if (src_stride == w) {
+        if (!wb_pre && src_stride == w) {
             ok = write_all(fd, bayer, strip_bytes);
         } else {
-            std::vector<uint16_t> cropped(static_cast<size_t>(w) * h);
+            const int32_t blk = static_cast<int32_t>(clip.black_level);
+            const float phase_scale[4] = { dng_scale_r, dng_scale_g, dng_scale_g, dng_scale_b };
+            std::vector<uint16_t> out_px(static_cast<size_t>(w) * h);
             for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(cropped.data() + static_cast<size_t>(y) * w,
-                            bayer + static_cast<size_t>(y) * src_stride,
-                            static_cast<size_t>(w) * sizeof(uint16_t));
+                const uint16_t *sr = bayer + static_cast<size_t>(y) * src_stride;
+                uint16_t *dr       = out_px.data() + static_cast<size_t>(y) * w;
+                if (!wb_pre) {
+                    std::memcpy(dr, sr, static_cast<size_t>(w) * sizeof(uint16_t));
+                } else {
+                    const uint32_t y_bit = (y & 1U) << 1;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        float sc = phase_scale[y_bit | (x & 1U)];
+                        int32_t dv = static_cast<int32_t>(sr[x]) - blk;
+                        int32_t nv = blk + static_cast<int32_t>(std::lrintf(static_cast<float>(dv) * sc));
+                        dr[x] = static_cast<uint16_t>(std::clamp(nv, 0, 65535));
+                    }
+                }
             }
-            ok = write_all(fd, cropped.data(), strip_bytes);
+            ok = write_all(fd, out_px.data(), strip_bytes);
         }
     }
     ::close(fd);

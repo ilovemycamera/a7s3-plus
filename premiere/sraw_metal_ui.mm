@@ -2355,13 +2355,29 @@ bool show_source_settings_dialog(
             NSString *shutterStr = (clip.shutter_angle_mdeg >= 1000U)
                 ? [NSString stringWithFormat:@"%.1f°", clip.shutter_angle_mdeg / 1000.0]
                 : [NSString stringWithFormat:@"%u/%us", clip.shutter_num ? clip.shutter_num : 1U, clip.shutter_den ? clip.shutter_den : 50U];
-            NSString *sub = [NSString stringWithFormat:@"%@  •  %ux%u (%s)  •  %.3f fps  •  ISO %u  •  %@  •  As Shot %u K%s",
+            std::string gammaLbl = clip.friendly_gamma_label();
+            NSMutableString *lensMeta = [NSMutableString string];
+            if (clip.lens_model[0] != '\0') {
+                [lensMeta appendFormat:@"  •  %s", clip.lens_model];
+            }
+            if (clip.f_number_x100 > 0U) {
+                [lensMeta appendFormat:@" f/%.1f", clip.f_number_x100 / 100.0];
+            }
+            if (clip.focal_length_x100 > 0U && clip.lens_model[0] == '\0') {
+                [lensMeta appendFormat:@"  •  %.1fmm", clip.focal_length_x100 / 100.0];
+            }
+            NSString *isoStr = (clip.exposure_index >= 40U && clip.exposure_index != clip.iso)
+                ? [NSString stringWithFormat:@"ISO %u (%u EI)", clip.iso ? clip.iso : 800U, clip.exposure_index]
+                : [NSString stringWithFormat:@"ISO %u", clip.iso ? clip.iso : 800U];
+            NSString *sub = [NSString stringWithFormat:@"%@  •  %ux%u (%s)  •  %.3f fps  •  %@  •  %@  •  %u K (%s)  •  %s%@",
                              cname, clip.active_w, clip.active_h, fmt_name,
                              static_cast<double>(clip.fps_num) / std::max(1U, clip.fps_den),
-                             clip.iso ? clip.iso : 800U,
+                             isoStr,
                              shutterStr,
                              target.asShotKelvin,
-                             ((clip.color_hint & 4U) != 0U) ? "  •  S-Log3" : ""];
+                             clip.wb_mode_label(),
+                             gammaLbl.c_str(),
+                             lensMeta];
 
             makeLabel(NSMakeRect(24, 616, 620, 24), @"Sony BIONZ XR 12-bit RAW Decode, 3D LUT & Live Scopes", 15.0, YES, [NSColor whiteColor]);
             target.perfBadgeLabel = makeLabel(NSMakeRect(660, 618, 180, 18), @"Metal GPU", 11.5, YES, [NSColor systemGreenColor]);

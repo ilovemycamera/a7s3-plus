@@ -54,7 +54,9 @@ struct OpenedSrawClip {
         bool &out_wb_premult,
         uint32_t *out_iso = nullptr,
         uint32_t *out_sh_num = nullptr,
-        uint32_t *out_sh_den = nullptr) const
+        uint32_t *out_sh_den = nullptr,
+        uint32_t *out_fnum_x100 = nullptr,
+        uint32_t *out_flen_x100 = nullptr) const
     {
         if (fd < 0 || !info.valid || info.frames.empty()) return false;
         if (frame_idx >= info.frames.size()) {
@@ -63,26 +65,46 @@ struct OpenedSrawClip {
         const sraw::FrameEntry &fe = info.frames[frame_idx];
         out_wb_kelvin  = (info.wb_kelvin >= 1500U && info.wb_kelvin <= 20000U) ? info.wb_kelvin : 5500U;
         out_wb_premult = ((info.color_hint & 1U) != 0U);
-        uint32_t f_iso = info.iso;
-        uint32_t f_shn = info.shutter_num;
-        uint32_t f_shd = info.shutter_den;
+        uint32_t f_iso  = info.iso;
+        uint32_t f_shn  = info.shutter_num;
+        uint32_t f_shd  = info.shutter_den;
+        uint32_t f_fnum = info.f_number_x100;
+        uint32_t f_flen = info.focal_length_x100;
 
-        if (info.frame_hdr_size >= 52U) {
+        if (info.frame_hdr_size >= 56U) {
             uint8_t fhdr[64] = {0};
             if (sraw::pread_exact(fd, fhdr, std::min<uint32_t>(64U, info.frame_hdr_size), fe.file_offset) &&
                 sraw::rd_u32(fhdr + 0) == sraw::kFrameMagicFRM3) {
-                uint32_t h_iso = sraw::rd_u32(fhdr + 32);
-                uint32_t h_shn = sraw::rd_u32(fhdr + 36);
-                uint32_t h_shd = sraw::rd_u32(fhdr + 40);
-                uint16_t h_wb  = sraw::rd_u16(fhdr + 50);
-                if (h_iso > 0U) f_iso = h_iso;
-                if (h_shn > 0U && h_shd > 0U) { f_shn = h_shn; f_shd = h_shd; }
-                if (h_wb >= 1500U && h_wb <= 20000U) out_wb_kelvin = h_wb;
+                uint32_t h_iso   = sraw::rd_u32(fhdr + 32);
+                uint32_t h_shn   = sraw::rd_u32(fhdr + 36);
+                uint32_t h_shd   = sraw::rd_u32(fhdr + 40);
+                uint16_t h_flags = sraw::rd_u16(fhdr + 48);
+                uint16_t h_wb    = sraw::rd_u16(fhdr + 50);
+                uint16_t h_fnum  = sraw::rd_u16(fhdr + 52);
+                uint16_t h_fl10  = sraw::rd_u16(fhdr + 54);
+
+                // In Cine EI (log_mode 2 or 3), keep hardware sensor Base ISO in f_iso and rated EI in info.exposure_index
+                if (h_iso >= 40U && info.log_mode < 2U && !info.from_companion_rtmd) {
+                    f_iso = h_iso;
+                }
+                // Only override shutter/WB from FRM3 when explicitly flagged (never let AWB 5500K / 1/(2*fps) placeholders clobber RTMD)
+                if (h_shn > 0U && h_shd > 0U && ((h_flags & (1U << 5)) != 0U || !info.has_ext_meta)) {
+                    f_shn = h_shn;
+                    f_shd = h_shd;
+                }
+                if (h_wb >= 1500U && h_wb <= 20000U &&
+                    ((h_flags & (1U << 4)) != 0U || (!info.has_ext_meta && (info.color_hint & 8U) != 0U))) {
+                    out_wb_kelvin = h_wb;
+                }
+                if (h_fnum > 0U) f_fnum = h_fnum;
+                if (h_fl10 > 0U) f_flen = static_cast<uint32_t>(h_fl10) * 10U;
             }
         }
         if (out_iso) *out_iso = f_iso;
         if (out_sh_num) *out_sh_num = f_shn;
         if (out_sh_den) *out_sh_den = f_shd;
+        if (out_fnum_x100) *out_fnum_x100 = f_fnum;
+        if (out_flen_x100) *out_flen_x100 = f_flen;
         return true;
     }
 
@@ -165,10 +187,12 @@ struct OfxRenderParams {
     uint32_t act_h             = 0;
     uint32_t black_level       = 512;
     uint32_t white_level       = 65535;
-    uint32_t clip_wb_kelvin    = 5500;
-    uint32_t clip_iso          = 800;
-    uint32_t target_iso        = 0; // 0 = As Shot ISO
-    bool     wb_premultiplied  = false;
+    uint32_t clip_wb_kelvin      = 5500;
+    uint32_t clip_iso            = 800;
+    uint32_t clip_exposure_index = 0; // 0 = same as clip_iso; non-zero applies Cine EI As-Shot exposure offset
+    uint32_t target_iso          = 0; // 0 = As Shot ISO / EI
+    float    clip_wb_tint        = 0.0f;
+    bool     wb_premultiplied    = false;
 
     ResolveColorScience color_science = CS_DAVINCI_WG_INTERMEDIATE;
     FramingMode         framing       = FRAMING_FIT;

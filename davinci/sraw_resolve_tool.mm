@@ -109,6 +109,23 @@ static bool generate_test_sraw(
     sraw::wr_u32(hdr.data() + 348, 48U);
     sraw::wr_u32(hdr.data() + 352, embed_gyro ? 3U : 0U);
     sraw::wr_u32(hdr.data() + 356, 180000U);
+    if (embed_gyro) {
+        uint8_t *ext = hdr.data() + 512U;
+        std::memcpy(ext + 0U, "SRAWEXT1", 8U);
+        sraw::wr_u32(ext + 8U,  1U);
+        sraw::wr_u32(ext + 12U, 280U);  // f/2.8
+        sraw::wr_u32(ext + 16U, 3500U); // 35.0 mm
+        sraw::wr_u32(ext + 20U, 3500U);
+        sraw::wr_u32(ext + 24U, 1200U); // 1.20 m
+        sraw::wr_u32(ext + 28U, 800U);  // Base ISO 800
+        sraw::wr_u32(ext + 32U, 800U);  // 800 EI
+        ext[40U] = 1U;                  // Daylight WB
+        ext[41U] = 1U;                  // Manual AE
+        ext[42U] = 2U;                  // IBIS Active
+        std::snprintf(reinterpret_cast<char *>(ext + 52U),  64U, "FE 35mm F1.4 GM");
+        std::snprintf(reinterpret_cast<char *>(ext + 116U), 32U, "s-log3-cine");
+        std::snprintf(reinterpret_cast<char *>(ext + 148U), 32U, "s-gamut3-cine");
+    }
 
     if (!write_exact(fd, hdr.data(), hdr.size())) {
         ::close(fd);
@@ -442,16 +459,34 @@ static int print_json_info(const std::string &path) {
         return out;
     };
 
+    std::string gamma_lbl = ci.friendly_gamma_label();
+    std::string prim_lbl  = ci.friendly_primaries_label();
     std::printf(
         "{\"valid\":true,\"path\":\"%s\",\"width\":%u,\"height\":%u,\"active_w\":%u,\"active_h\":%u,"
         "\"format\":\"%s\",\"fps_num\":%u,\"fps_den\":%u,\"fps\":%.3f,\"frames\":%zu,"
-        "\"timecode\":\"%s\",\"reel\":\"%s\",\"iso\":%u,\"shutter_num\":%u,\"shutter_den\":%u,"
-        "\"shutter_angle_mdeg\":%u,\"wb_kelvin\":%u,\"slog3\":%s,\"has_audio\":%s,\"gyro_samples\":%llu}\n",
+        "\"timecode\":\"%s\",\"reel\":\"%s\",\"iso\":%u,\"base_iso\":%u,\"exposure_index\":%u,"
+        "\"cine_ei_ev\":%.3f,\"log_mode\":%u,\"shutter_num\":%u,\"shutter_den\":%u,"
+        "\"shutter_angle_mdeg\":%u,\"wb_kelvin\":%u,\"wb_tint\":%d,\"wb_mode\":\"%s\","
+        "\"gamma_equation\":\"%s\",\"gamma_label\":\"%s\",\"color_primaries\":\"%s\",\"primaries_label\":\"%s\","
+        "\"lens_model\":\"%s\",\"f_number\":%.2f,\"focal_length_mm\":%.2f,\"focal_length_35mm\":%.2f,"
+        "\"focus_distance_m\":%.3f,\"ibis_mode\":\"%s\",\"has_ext_meta\":%s,\"from_companion_rtmd\":%s,"
+        "\"slog3\":%s,\"has_audio\":%s,\"gyro_samples\":%llu}\n",
         esc(path).c_str(), ci.width, ci.height, ci.active_w, ci.active_h,
         fmt, ci.fps_num, ci.fps_den, fps, ci.frames.size(),
-        tc, esc(ci.reel_name).c_str(), ci.iso, ci.shutter_num, ci.shutter_den,
-        ci.shutter_angle_mdeg, ci.wb_kelvin,
-        (ci.color_hint & 4U) ? "true" : "false",
+        tc, esc(ci.reel_name).c_str(), ci.iso, ci.effective_base_iso(), ci.effective_exposure_index(),
+        ci.cine_ei_ev_offset(), ci.log_mode, ci.shutter_num, ci.shutter_den,
+        ci.shutter_angle_mdeg, ci.wb_kelvin, static_cast<int>(ci.wb_tint_gm), esc(ci.wb_mode_label()).c_str(),
+        esc(ci.gamma_equation).c_str(), esc(gamma_lbl).c_str(),
+        esc(ci.color_primaries).c_str(), esc(prim_lbl).c_str(),
+        esc(ci.lens_model).c_str(),
+        ci.f_number_x100 / 100.0,
+        ci.focal_length_x100 / 100.0,
+        ci.focal_length_35mm_x100 / 100.0,
+        ci.focus_distance_mm / 1000.0,
+        esc(ci.ibis_mode_label()).c_str(),
+        ci.has_ext_meta ? "true" : "false",
+        ci.from_companion_rtmd ? "true" : "false",
+        ci.is_slog3_clip() ? "true" : "false",
         ci.has_any_audio() ? "true" : "false",
         static_cast<unsigned long long>(gyro_samples));
     return 0;
@@ -583,6 +618,8 @@ static int run_self_test() {
 
     sraw_ofx::OpenedSrawClip oc;
     assert(oc.open(lt_clip) && oc.info.frames.size() == 6);
+    assert(oc.info.has_ext_meta && oc.info.f_number_x100 == 280U && oc.info.focal_length_x100 == 3500U &&
+           std::strcmp(oc.info.lens_model, "FE 35mm F1.4 GM") == 0 && oc.info.is_slog3_clip());
     size_t gyro_cnt = 0;
     assert(sraw::export_clip_gyroflow_gcsv(oc.fd, oc.info, gcsv_file, &gyro_cnt) && gyro_cnt == 48);
     assert(oc.export_cinemadng_sequence(dng_dir));
@@ -746,9 +783,21 @@ int main(int argc, char **argv) {
         double fps = (ci.fps_den > 0) ? (static_cast<double>(ci.fps_num) / static_cast<double>(ci.fps_den)) : 24.0;
         char tc[18];
         sraw::format_smpte_timecode(ci.tc_packed, ci.fps_num, ci.fps_den, tc);
-        std::printf("Magic: A7S3SRAW | Res: %ux%u (active %ux%u) | Format: %s | Frames: %zu @ %.3f fps | TC: %s | ISO: %u | Shutter: %u/%us | WB: %uK\n",
-                    ci.width, ci.height, ci.active_w, ci.active_h, fmt, ci.frames.size(), fps,
-                    tc, ci.iso, ci.shutter_num, ci.shutter_den, ci.wb_kelvin);
+        std::string gamma_lbl = ci.friendly_gamma_label();
+        std::string prim_lbl  = ci.friendly_primaries_label();
+        char lens_buf[192] = "";
+        if (ci.lens_model[0] != '\0' || ci.f_number_x100 > 0U || ci.focal_length_x100 > 0U) {
+            std::snprintf(lens_buf, sizeof(lens_buf), " | Lens: %s %.1fmm f/%.2g (Focus %.2fm)",
+                          ci.lens_model[0] ? ci.lens_model : "E-Mount",
+                          ci.focal_length_x100 / 100.0,
+                          ci.f_number_x100 / 100.0,
+                          ci.focus_distance_mm / 1000.0);
+        }
+        std::printf("Magic: A7S3SRAW | Res: %ux%u (active %ux%u) | Format: %s (%s / %s) | Frames: %zu @ %.3f fps | TC: %s | ISO: %u (Base %u / %u EI) | Shutter: %u/%us | WB: %uK (%s)%s\n",
+                    ci.width, ci.height, ci.active_w, ci.active_h, fmt,
+                    gamma_lbl.c_str(), prim_lbl.c_str(), ci.frames.size(), fps,
+                    tc, ci.iso, ci.effective_base_iso(), ci.effective_exposure_index(),
+                    ci.shutter_num, ci.shutter_den, ci.wb_kelvin, ci.wb_mode_label(), lens_buf);
         return 0;
     }
     if (argc >= 4 && std::strcmp(argv[1], "--extract-wav") == 0) {

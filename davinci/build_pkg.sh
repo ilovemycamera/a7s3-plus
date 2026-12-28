@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 BUNDLE_ID="org.a7s3plus.resolve.SRAWStudio"
 PKG_ID="org.a7s3plus.resolve.SRAWStudio.pkg"
 MIN_MACOS="${MIN_MACOS:-13.0}"
@@ -254,7 +254,7 @@ else
         "$FINAL_PKG"
 fi
 
-rm -f "$OUT_DIR"/SRAWStudio-Resolve-1.[23].*-macOS-Universal-adhoc.pkg* 2>/dev/null || true
+rm -f "$OUT_DIR"/SRAWStudio-Resolve-1.[234].*-macOS-Universal-adhoc.pkg* 2>/dev/null || true
 xattr -cr "$FINAL_PKG" 2>/dev/null || true
 PKG_SHA="$(shasum -a 256 "$FINAL_PKG" | awk '{print $1}')"
 printf '%s  %s\n' "$PKG_SHA" "$PKG_BASENAME" > "${FINAL_PKG}.sha256"

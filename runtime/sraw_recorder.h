@@ -144,6 +144,14 @@ static inline uint64_t get_u64_le(const uint8_t *p) {
     return (uint64_t)get_u32_le(p) | ((uint64_t)get_u32_le(p + 4) << 32);
 }
 
+static inline uint16_t get_u16_be(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t get_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
 static inline uint64_t fnv1a_64(const uint8_t *p, uint64_t n) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (uint64_t i = 0; i < n; ++i) {
@@ -727,9 +735,16 @@ static uint64_t hook_mpr_fsys_close(uint64_t a0, uint64_t a1, uint64_t a2, uint6
     return rc;
 }
 
+static void stamp_sraw_from_companion_media(const char *sraw_path);
+
 static uint64_t hook_mpr_fsys_exit_movie_rec(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                              uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
     ensure_apis_resolved();
+    char saved_sraw_path[128];
+    sraw_zero(saved_sraw_path, sizeof(saved_sraw_path));
+    if (g_mpr_target_sraw_path[0]) {
+        sraw_copy(saved_sraw_path, g_mpr_target_sraw_path, sizeof(saved_sraw_path));
+    }
     g_mpr_mp4_active = 0U;
     g_mpr_pg_active  = 0U;
     __sync_synchronize();
@@ -743,6 +758,10 @@ static uint64_t hook_mpr_fsys_exit_movie_rec(uint64_t a0, uint64_t a1, uint64_t 
     uint64_t rc = ((FsysRaw8Fn)g_fsys.exit_movie_rec)(a0, a1, a2, a3, a4, a5, a6, a7);
     g_mpr_mrec_active = 0U;
     __sync_synchronize();
+    if (saved_sraw_path[0] && g_rec_state == 0U && g_sraw_file_closed != 0U) {
+        stamp_sraw_from_companion_media(saved_sraw_path);
+        g_mpr_target_sraw_path[0] = 0;
+    }
     log_mpr_event("MREC_EXIT", a0 & 0xffU, rc);
     return rc;
 }
@@ -828,7 +847,29 @@ struct LiveCamMeta {
     uint32_t wb_kelvin;
     uint32_t log_mode;         // 0=Off/PP, 1=Flexible ISO, 2=Cine EI Quick, 3=Cine EI
     int      is_slog3;
-    int      explicit_wb;      // 1 = explicit WB preset / Kelvin, 0 = camera AWB
+    int      explicit_wb;      // 1 = explicit/hardware WB Kelvin known, 0 = fallback 5500K
+    int      explicit_shutter; // 1 = explicit/hardware shutter known, 0 = fallback 1/(2*fps)
+    int      has_ext_meta;     // 1 = extended SRAWEXT1 camera/lens metadata populated
+    uint32_t base_iso;
+    uint32_t exposure_index;
+    uint32_t f_number_x100;
+    uint32_t focal_length_x100;
+    uint32_t focal_length_35mm_x100;
+    uint32_t focus_distance_mm;
+    int16_t  wb_tint_gm;
+    int16_t  wb_shift_ab;
+    int16_t  exp_comp_x100;
+    uint8_t  wb_mode;
+    uint8_t  ae_mode;
+    uint8_t  ibis_mode;
+    uint8_t  picture_profile;
+    uint16_t isp_wb_r_q12;
+    uint16_t isp_wb_g_q12;
+    uint16_t isp_wb_b_q12;
+    char     lens_model[64];
+    char     gamma_equation[32];
+    char     color_primaries[32];
+    char     camera_serial[32];
 };
 
 struct ImuSample32 {
@@ -924,7 +965,10 @@ static int query_live_camera_fps(uint32_t *out_num, uint32_t *out_den, int *out_
 
 static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
     LiveCamMeta m;
+    sraw_zero(&m, sizeof(m));
     m.iso              = 800U;
+    m.base_iso         = 800U;
+    m.exposure_index   = 800U;
     m.shutter_num      = 1U;
     m.shutter_den      = ((fps_num / (fps_den ? fps_den : 1U)) * 2U);
     if (m.shutter_den == 0U) m.shutter_den = 50U;
@@ -933,6 +977,10 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
     m.log_mode         = 0U;
     m.is_slog3         = 0;
     m.explicit_wb      = 0;
+    m.explicit_shutter = 0;
+    m.has_ext_meta     = 1;
+    m.ibis_mode        = 0xFFU;
+    m.picture_profile  = 0xFFU;
 
     uint64_t ab = g_host.appfw_base;
     if (ab) {
@@ -941,27 +989,44 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
             m.log_mode = lm;
             m.is_slog3 = (lm != 0U) ? 1 : 0;
         }
+        if (m.is_slog3) {
+            sraw_copy(m.gamma_equation,  "s-log3-cine",   12U);
+            sraw_copy(m.color_primaries, "s-gamut3-cine", 14U);
+        }
 
-        // 1. ISO / Cine EI resolution
+        // 1. ISO / Base ISO / Cine EI resolution
         static const uint32_t kEiTbl[26] = {
             800, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500,
             3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000, 40000, 51200
         };
-        uint32_t iso_cand = g_live_iso_hint;
+        uint32_t act_iso  = *(const volatile uint32_t *)(ab + 0x7f82680ULL);
+        uint32_t iso_hint = g_live_iso_hint;
+        uint32_t hw_iso   = (iso_hint >= 40U && iso_hint <= 512000U) ? iso_hint
+                          : ((act_iso >= 40U && act_iso <= 512000U) ? act_iso : (m.is_slog3 ? 800U : 640U));
         if (lm == 2U) {
             uint32_t idx = *(const volatile uint32_t *)(ab + 0x7f85160ULL);
-            if (idx >= 1U && idx <= 25U) iso_cand = kEiTbl[idx];
+            uint32_t ei  = (idx >= 1U && idx <= 25U) ? kEiTbl[idx] : hw_iso;
+            uint32_t b_iso = (ei >= 12800U || hw_iso >= 6400U) ? 12800U : 800U;
+            m.iso            = b_iso;
+            m.base_iso       = b_iso;
+            m.exposure_index = ei;
         } else if (lm == 3U) {
-            uint32_t hi = (iso_cand >= 6400U) ? 1U : 0U;
+            uint32_t hi  = (hw_iso >= 6400U) ? 1U : 0U;
             uint32_t idx = *(const volatile uint32_t *)(ab + (hi ? 0x7f851d0ULL : 0x7f85198ULL));
-            if (idx >= 1U && idx <= 25U) iso_cand = kEiTbl[idx];
+            uint32_t b_iso = hi ? 12800U : 800U;
+            uint32_t ei    = (idx >= 1U && idx <= 25U) ? kEiTbl[idx] : b_iso;
+            m.iso            = b_iso;
+            m.base_iso       = b_iso;
+            m.exposure_index = ei;
+        } else {
+            m.iso            = hw_iso;
+            m.exposure_index = hw_iso;
+            if (m.is_slog3) {
+                m.base_iso = (hw_iso >= 16000U) ? 16000U : 800U;
+            } else {
+                m.base_iso = (hw_iso >= 12800U) ? 12800U : 640U;
+            }
         }
-        if (iso_cand < 40U || iso_cand > 512000U) {
-            uint32_t act_iso = *(const volatile uint32_t *)(ab + 0x7f82680ULL);
-            if (act_iso >= 40U && act_iso <= 512000U) iso_cand = act_iso;
-            else iso_cand = m.is_slog3 ? 800U : 640U;
-        }
-        m.iso = iso_cand;
 
         // 2. Shutter Angle / Shutter Speed resolution
         uint32_t sm  = *(const volatile uint32_t *)(ab + 0x7f84f10ULL);
@@ -980,8 +1045,9 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
                 if (num > 0ULL && den > 0ULL) {
                     uint32_t sh_den = (uint32_t)((den + num / 2ULL) / num);
                     if (sh_den >= 1U) {
-                        m.shutter_num = 1U;
-                        m.shutter_den = sh_den;
+                        m.shutter_num      = 1U;
+                        m.shutter_den      = sh_den;
+                        m.explicit_shutter = 1;
                     }
                 }
             }
@@ -989,6 +1055,7 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
             m.shutter_num      = g_live_shut_num_hint;
             m.shutter_den      = g_live_shut_den_hint;
             m.shutter_ang_mdeg = g_live_shut_ang_mdeg;
+            m.explicit_shutter = 1;
         }
 
         // 3. White Balance Kelvin resolution
@@ -997,6 +1064,7 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
         uint32_t ct_mov  = *(const volatile uint32_t *)(ab + 0x7f70788ULL);
         uint32_t ct_act  = *(const volatile uint32_t *)(ab + 0x7f70708ULL);
         uint32_t wb_mode = *(const volatile uint32_t *)(ab + 0x7f7d358ULL);
+        m.wb_mode = (wb_mode <= 32U) ? (uint8_t)wb_mode : 0U;
         auto decode_kelvin = [](uint32_t v) -> uint32_t {
             if (v >= 2000U && v <= 12000U) return v;
             if (v >= 20U && v <= 120U) return v * 100U;
@@ -1724,6 +1792,418 @@ static void snap_standard_fps(uint64_t avg_period_ns, uint32_t *out_num, uint32_
     *out_den = best_den;
 }
 
+static inline int str_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    uint32_t i = 0U;
+    while (a[i] && b[i]) {
+        if (ascii_upper(a[i]) != ascii_upper(b[i])) return 0;
+        ++i;
+    }
+    return (a[i] == 0 && b[i] == 0) ? 1 : 0;
+}
+
+static inline int str_starts_ci(const char *s, const char *prefix) {
+    if (!s || !prefix) return 0;
+    for (uint32_t i = 0U; prefix[i]; ++i) {
+        if (!s[i] || ascii_upper(s[i]) != ascii_upper(prefix[i])) return 0;
+    }
+    return 1;
+}
+
+static void write_sraw_ext1_block(uint8_t *hdr, const LiveCamMeta *meta) {
+    if (!hdr || !meta) return;
+    uint8_t *ext = hdr + 512U;
+    sraw_zero(ext, 256U);
+    sraw_copy(ext + 0U, "SRAWEXT1", 8U);
+    put_u32_le(ext + 8U,  1U);
+    put_u32_le(ext + 12U, meta->f_number_x100);
+    put_u32_le(ext + 16U, meta->focal_length_x100);
+    put_u32_le(ext + 20U, meta->focal_length_35mm_x100);
+    put_u32_le(ext + 24U, meta->focus_distance_mm);
+    put_u32_le(ext + 28U, meta->base_iso ? meta->base_iso : meta->iso);
+    put_u32_le(ext + 32U, meta->exposure_index ? meta->exposure_index : meta->iso);
+    put_u16_le(ext + 36U, (uint16_t)meta->wb_tint_gm);
+    put_u16_le(ext + 38U, (uint16_t)meta->wb_shift_ab);
+    ext[40U] = meta->wb_mode;
+    ext[41U] = meta->ae_mode;
+    ext[42U] = meta->ibis_mode;
+    ext[43U] = meta->picture_profile;
+    put_u16_le(ext + 44U, meta->isp_wb_r_q12);
+    put_u16_le(ext + 46U, meta->isp_wb_g_q12);
+    put_u16_le(ext + 48U, meta->isp_wb_b_q12);
+    put_u16_le(ext + 50U, (uint16_t)meta->exp_comp_x100);
+    uint32_t l_len = sraw_strlen(meta->lens_model);
+    if (l_len > 63U) l_len = 63U;
+    if (l_len > 0U) sraw_copy(ext + 52U, meta->lens_model, l_len);
+    uint32_t g_len = sraw_strlen(meta->gamma_equation);
+    if (g_len > 31U) g_len = 31U;
+    if (g_len > 0U) sraw_copy(ext + 116U, meta->gamma_equation, g_len);
+    uint32_t c_len = sraw_strlen(meta->color_primaries);
+    if (c_len > 31U) c_len = 31U;
+    if (c_len > 0U) sraw_copy(ext + 148U, meta->color_primaries, c_len);
+    uint32_t s_len = sraw_strlen(meta->camera_serial);
+    if (s_len > 31U) s_len = 31U;
+    if (s_len > 0U) sraw_copy(ext + 180U, meta->camera_serial, s_len);
+}
+
+static uint32_t compute_color_hint_flags(const LiveCamMeta *meta) {
+    uint32_t color_flags = 1U | (1U << 1); // WB_PREMULTIPLIED + Sony Full-Frame D65 color matrix
+    if (!meta) return color_flags;
+    if (meta->is_slog3 || str_starts_ci(meta->gamma_equation, "S-LOG3")) {
+        color_flags |= (1U << 2); // Bit 2: Shot in Sony S-Log3 / S-Gamut3.Cine
+    }
+    if (meta->explicit_wb) {
+        color_flags |= (1U << 3); // Bit 3: Exact camera white balance Kelvin known (manual or hardware RTMD AWB)
+    }
+    if (str_eq_ci(meta->gamma_equation, "S-CINETONE")) {
+        color_flags |= (1U << 4); // Bit 4: Shot in Sony S-Cinetone
+    }
+    if (str_starts_ci(meta->gamma_equation, "REC2100-HLG") || str_starts_ci(meta->gamma_equation, "HLG")) {
+        color_flags |= (1U << 5); // Bit 5: Shot in Hybrid Log-Gamma (HLG)
+    }
+    if (str_starts_ci(meta->gamma_equation, "S-LOG2")) {
+        color_flags |= (1U << 6); // Bit 6: Shot in Sony S-Log2
+    }
+    return color_flags;
+}
+
+// Freestanding SMPTE RDD 18 (Sony RTMD) lens converters (zero libm calls)
+static uint32_t rdd18_fnumber_x100(uint16_t raw_be) {
+    if (raw_be == 0U || raw_be == 0xFFFFU) return 0U;
+    float x = 8.0f * (1.0f - (float)raw_be * (1.0f / 65536.0f));
+    if (x < 0.0f) x = 0.0f;
+    if (x > 8.0f) x = 8.0f;
+    int xi = (int)x;
+    float xf = x - (float)xi;
+    // Minimax 2^xf on [0, 1] (< 1e-5 error)
+    float p2 = 1.0f + xf * (0.693153f + xf * (0.240153f + xf * (0.055828f + xf * 0.008989f + xf * xf * 0.001877f)));
+    float fn = p2 * (float)(1U << (uint32_t)xi);
+    return (uint32_t)(fn * 100.0f + 0.5f);
+}
+
+static uint32_t rdd18_dist_mm_x100(uint16_t raw_be) {
+    uint32_t mant = (uint32_t)(raw_be & 0x0FFFU);
+    if (mant == 0U || raw_be == 0xFFFFU) return 0U;
+    int exp10 = (int)((raw_be >> 12) & 0x0FU) - 11; // value_mm = mant * 10^(e - 13) -> mm * 100 = mant * 10^(e - 11)
+    uint64_t val = (uint64_t)mant;
+    if (exp10 > 0) {
+        if (exp10 > 7) return 0U;
+        for (int i = 0; i < exp10; ++i) val *= 10ULL;
+    } else if (exp10 < 0) {
+        int neg = -exp10;
+        if (neg > 5) return 0U;
+        uint64_t div = 1ULL;
+        for (int i = 0; i < neg; ++i) div *= 10ULL;
+        val = (val + (div >> 1)) / div;
+    }
+    return (val > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)val;
+}
+
+static int xml_extract_attr_after(const char *xml, uint32_t xml_len,
+                                  const char *anchor_upper, const char *attr_upper,
+                                  char *out_buf, uint32_t out_cap) {
+    if (!xml || !anchor_upper || !attr_upper || !out_buf || out_cap == 0U) return 0;
+    out_buf[0] = 0;
+    uint32_t alen = sraw_strlen(anchor_upper);
+    uint32_t klen = sraw_strlen(attr_upper);
+    for (uint32_t i = 0U; i + alen + klen + 3U < xml_len; ++i) {
+        uint32_t j = 0U;
+        while (j < alen && ascii_upper(xml[i + j]) == anchor_upper[j]) ++j;
+        if (j != alen) continue;
+        // Scan up to end of tag '>' for attr_upper="
+        for (uint32_t p = i + alen; p + klen + 2U < xml_len && xml[p] != '>'; ++p) {
+            uint32_t m = 0U;
+            while (m < klen && ascii_upper(xml[p + m]) == attr_upper[m]) ++m;
+            if (m == klen && xml[p + klen] == '=' && xml[p + klen + 1U] == '"') {
+                uint32_t v0 = p + klen + 2U;
+                uint32_t w = 0U;
+                while (v0 + w < xml_len && xml[v0 + w] != '"' && xml[v0 + w] != '\r' && xml[v0 + w] != '\n') {
+                    if (w + 1U < out_cap) out_buf[w] = xml[v0 + w];
+                    ++w;
+                }
+                out_buf[(w < out_cap) ? w : (out_cap - 1U)] = 0;
+                return (out_buf[0] != 0) ? 1 : 0;
+            }
+        }
+    }
+    return 0;
+}
+
+static int parse_hex_byte(char hi, char lo, uint8_t *out) {
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    int h = nib(hi), l = nib(lo);
+    if (h < 0 || l < 0) return 0;
+    *out = (uint8_t)((h << 4) | l);
+    return 1;
+}
+
+// Stamp exact hardware Sony RTMD (SMPTE RDD 18) + NonRealTimeMeta M01.XML recording parameters
+// directly into Cxxxx.SRAW's 4096-byte header immediately after libmpr.so finalizes Cxxxx.MP4.
+static void stamp_sraw_from_companion_media(const char *sraw_path) {
+    if (!g_host_ready || !sraw_path || !sraw_path[0]) return;
+    ensure_apis_resolved();
+    if (!g_fsys.ok || !g_fsys.open_fn || !g_fsys.read_fn || !g_fsys.write_fn ||
+        !g_fsys.seek_fn || !g_fsys.close_fn) return;
+
+    uint32_t slen = sraw_strlen(sraw_path);
+    if (slen < 7U || slen >= 120U) return;
+    uint32_t dot = slen;
+    for (uint32_t i = slen; i > 0U; --i) {
+        if (sraw_path[i - 1U] == '.') { dot = i - 1U; break; }
+    }
+    if (dot == 0U || dot + 8U >= 128U) return;
+
+    char mp4_path[128], xml_path[128];
+    sraw_zero(mp4_path, sizeof(mp4_path));
+    sraw_zero(xml_path, sizeof(xml_path));
+    sraw_copy(mp4_path, sraw_path, dot);
+    sraw_copy(mp4_path + dot, ".MP4", 5U);
+    sraw_copy(xml_path, sraw_path, dot);
+    sraw_copy(xml_path + dot, "M01.XML", 8U);
+
+    // Allocate 24 KiB scratch buffer via anonymous mmap so libmpr.so stack usage stays < 512 B
+    const uint64_t kScratchBytes = 24576ULL;
+    long mr = g_host.sc6(222 /* mmap */, 0, (long)kScratchBytes, 3, 0x22, -1, 0);
+    if (mr <= 0 || (uint64_t)mr >= 0xfffffffffffff000ULL) return;
+
+    uint8_t *hdr_buf  = (uint8_t *)mr;          // 4096 B
+    char    *xml_buf  = (char *)(mr + 4096ULL); // 4096 B
+    uint8_t *rtmd_buf = (uint8_t *)(mr + 8192ULL); // 16384 B
+    sraw_zero(hdr_buf, kScratchBytes);
+
+    uint64_t rfd = 0ULL;
+    if (g_fsys.open_fn(sraw_path, &rfd, 1 /* RDONLY */) != 0) {
+        g_host.sc4(215, mr, (long)kScratchBytes, 0, 0);
+        return;
+    }
+    int hgot = g_fsys.read_fn(rfd, hdr_buf, 4096U);
+    g_fsys.close_fn(rfd);
+    if (hgot != 4096 || hdr_buf[0] != 'A' || hdr_buf[1] != '7' || hdr_buf[4] != 'S' || get_u32_le(hdr_buf + 8U) != 3U) {
+        g_host.sc4(215, mr, (long)kScratchBytes, 0, 0);
+        return;
+    }
+
+    LiveCamMeta meta;
+    sraw_zero(&meta, sizeof(meta));
+    meta.iso              = get_u32_le(hdr_buf + 340U);
+    meta.shutter_num      = get_u32_le(hdr_buf + 344U);
+    meta.shutter_den      = get_u32_le(hdr_buf + 348U);
+    meta.log_mode         = get_u32_le(hdr_buf + 352U);
+    meta.shutter_ang_mdeg = get_u32_le(hdr_buf + 356U);
+    meta.wb_kelvin        = get_u32_le(hdr_buf + 124U);
+    uint32_t old_chint    = get_u32_le(hdr_buf + 88U);
+    meta.is_slog3         = ((old_chint & 4U) != 0U) ? 1 : 0;
+    meta.explicit_wb      = ((old_chint & 8U) != 0U) ? 1 : 0;
+    meta.ibis_mode        = 0xFFU;
+    meta.picture_profile  = 0xFFU;
+    if (hdr_buf[512] == 'S' && hdr_buf[513] == 'R' && hdr_buf[514] == 'A' && hdr_buf[515] == 'W' &&
+        hdr_buf[516] == 'E' && hdr_buf[517] == 'X' && hdr_buf[518] == 'T' && hdr_buf[519] == '1') {
+        meta.base_iso       = get_u32_le(hdr_buf + 540U);
+        meta.exposure_index = get_u32_le(hdr_buf + 544U);
+        meta.wb_mode        = hdr_buf[552U];
+        sraw_copy(meta.gamma_equation,  hdr_buf + 628U, 31U);
+        sraw_copy(meta.color_primaries, hdr_buf + 660U, 31U);
+    }
+
+    int got_any = 0;
+    uint32_t ltc_bcd = 0U;
+
+    // 1. Parse companion CxxxxM01.XML (Lens modelName, CaptureGammaEquation, CaptureColorPrimaries, LtcChange)
+    uint64_t xfd = 0ULL;
+    if (g_fsys.open_fn(xml_path, &xfd, 1 /* RDONLY */) == 0) {
+        int xgot = g_fsys.read_fn(xfd, xml_buf, 4095U);
+        g_fsys.close_fn(xfd);
+        if (xgot > 32) {
+            xml_buf[xgot] = 0;
+            uint32_t xlen = (uint32_t)xgot;
+            if (xml_extract_attr_after(xml_buf, xlen, "<LENS", "MODELNAME", meta.lens_model, sizeof(meta.lens_model))) {
+                got_any = 1;
+            }
+            if (xml_extract_attr_after(xml_buf, xlen, "CAPTUREGAMMAEQUATION\"", "VALUE", meta.gamma_equation, sizeof(meta.gamma_equation))) {
+                meta.is_slog3 = str_starts_ci(meta.gamma_equation, "S-LOG3") ? 1 : 0;
+                got_any = 1;
+            }
+            if (xml_extract_attr_after(xml_buf, xlen, "CAPTURECOLORPRIMARIES\"", "VALUE", meta.color_primaries, sizeof(meta.color_primaries))) {
+                got_any = 1;
+            }
+            char ltc_hex[16];
+            if (xml_extract_attr_after(xml_buf, xlen, "<LTCCHANGE FRAMECOUNT=\"0\"", "VALUE", ltc_hex, sizeof(ltc_hex)) &&
+                sraw_strlen(ltc_hex) == 8U) {
+                uint8_t ff = 0, ss = 0, mm = 0, hh = 0;
+                if (parse_hex_byte(ltc_hex[0], ltc_hex[1], &ff) &&
+                    parse_hex_byte(ltc_hex[2], ltc_hex[3], &ss) &&
+                    parse_hex_byte(ltc_hex[4], ltc_hex[5], &mm) &&
+                    parse_hex_byte(ltc_hex[6], ltc_hex[7], &hh)) {
+                    ltc_bcd = ((uint32_t)hh << 24) | ((uint32_t)mm << 16) | ((uint32_t)ss << 8) | (uint32_t)ff;
+                    got_any = 1;
+                }
+            }
+        }
+    }
+
+    // 2. Parse companion Cxxxx.MP4 Sony RTMD Sample 0 (fixed offset 0x20000 = 131072 B inside mdat)
+    uint64_t mfd = 0ULL;
+    if (g_fsys.open_fn(mp4_path, &mfd, 1 /* RDONLY */) == 0) {
+        uint64_t spos = 0ULL;
+        int rgot = 0;
+        if (g_fsys.seek_fn(mfd, 131072LL, 0 /* SEEK_SET */, &spos) == 0) {
+            rgot = g_fsys.read_fn(mfd, rtmd_buf, 16384U);
+        }
+        g_fsys.close_fn(mfd);
+
+        if (rgot >= 64) {
+            uint32_t rlen = (uint32_t)rgot;
+            uint32_t off  = get_u16_be(rtmd_buf);
+            if (off + 20U > rlen || rtmd_buf[off] != 0x06U || rtmd_buf[off + 1U] != 0x0eU) {
+                off = rlen;
+                for (uint32_t s = 0U; s + 20U <= rlen && s < 512U; ++s) {
+                    if (rtmd_buf[s] == 0x06U && rtmd_buf[s + 1U] == 0x0eU &&
+                        rtmd_buf[s + 2U] == 0x2bU && rtmd_buf[s + 3U] == 0x34U &&
+                        rtmd_buf[s + 4U] == 0x02U && rtmd_buf[s + 5U] == 0x53U) {
+                        off = s;
+                        break;
+                    }
+                }
+            }
+            uint16_t b_fallback_q12 = 0U;
+            while (off + 20U <= rlen &&
+                   rtmd_buf[off] == 0x06U && rtmd_buf[off + 1U] == 0x0eU &&
+                   rtmd_buf[off + 2U] == 0x2bU && rtmd_buf[off + 3U] == 0x34U) {
+                uint8_t lb = rtmd_buf[off + 16U];
+                uint32_t klen = 0U, hlen = 17U;
+                if ((lb & 0x80U) == 0U) {
+                    klen = lb;
+                } else {
+                    uint32_t nb = lb & 0x7FU;
+                    if (nb == 0U || nb > 4U || off + 17U + nb > rlen) break;
+                    for (uint32_t b = 0U; b < nb; ++b) {
+                        klen = (klen << 8) | (uint32_t)rtmd_buf[off + 17U + b];
+                    }
+                    hlen = 17U + nb;
+                }
+                if (off + hlen > rlen) break;
+                uint32_t kend = (klen > rlen - (off + hlen)) ? rlen : (off + hlen + klen);
+
+                if (rtmd_buf[off + 4U] == 0x02U && rtmd_buf[off + 5U] == 0x53U &&
+                    rtmd_buf[off + 6U] == 0x01U && rtmd_buf[off + 7U] == 0x01U) {
+                    uint32_t cur = off + hlen;
+                    while (cur + 4U <= kend) {
+                        uint16_t tag  = get_u16_be(rtmd_buf + cur);
+                        uint16_t ilen = get_u16_be(rtmd_buf + cur + 2U);
+                        if (cur + 4U + (uint32_t)ilen > kend) break;
+                        const uint8_t *vp = rtmd_buf + cur + 4U;
+
+                        if (tag == 0x8000U && ilen == 2U) {
+                            uint32_t fn = rdd18_fnumber_x100(get_u16_be(vp));
+                            if (fn > 0U) { meta.f_number_x100 = fn; got_any = 1; }
+                        } else if (tag == 0x8001U && ilen == 2U) {
+                            uint32_t fd_x100 = rdd18_dist_mm_x100(get_u16_be(vp));
+                            if (fd_x100 > 0U) { meta.focus_distance_mm = (fd_x100 + 50U) / 100U; got_any = 1; }
+                        } else if (tag == 0x8004U && ilen == 2U) {
+                            uint32_t fl35 = rdd18_dist_mm_x100(get_u16_be(vp));
+                            if (fl35 > 0U) { meta.focal_length_35mm_x100 = fl35; got_any = 1; }
+                        } else if (tag == 0x8005U && ilen == 2U) {
+                            uint32_t fl = rdd18_dist_mm_x100(get_u16_be(vp));
+                            if (fl > 0U) { meta.focal_length_x100 = fl; got_any = 1; }
+                        } else if (tag == 0x8100U && ilen == 16U) {
+                            meta.ae_mode = vp[13];
+                        } else if (tag == 0x8108U && ilen == 4U) {
+                            uint32_t wbk = get_u32_be(vp);
+                            if (wbk >= 1800U && wbk <= 15000U) {
+                                meta.wb_kelvin   = wbk;
+                                meta.explicit_wb = 1;
+                                got_any          = 1;
+                            }
+                        } else if (tag == 0x8109U && ilen == 8U) {
+                            uint32_t sn = get_u32_be(vp + 0U);
+                            uint32_t sd = get_u32_be(vp + 4U);
+                            if (sn > 0U && sd > 0U) {
+                                meta.shutter_num = sn;
+                                meta.shutter_den = sd;
+                                got_any          = 1;
+                            }
+                        } else if (tag == 0x810dU && ilen == 1U) {
+                            meta.wb_mode = vp[0];
+                        } else if (tag == 0x8114U && ilen >= 12U) {
+                            uint32_t sp = 0U;
+                            while (sp < ilen && vp[sp] != 0U && vp[sp] != ' ') ++sp;
+                            while (sp < ilen && vp[sp] == ' ') ++sp;
+                            uint32_t w = 0U;
+                            while (sp + w < ilen && vp[sp + w] >= 33U && vp[sp + w] < 127U && w + 1U < sizeof(meta.camera_serial)) {
+                                meta.camera_serial[w] = (char)vp[sp + w];
+                                ++w;
+                            }
+                            meta.camera_serial[w] = 0;
+                        } else if (tag == 0x8115U && ilen == 2U) {
+                            uint32_t v_iso = get_u16_be(vp);
+                            if (v_iso >= 40U && v_iso <= 512000U) { meta.iso = v_iso; got_any = 1; }
+                        } else if (tag == 0x8119U && ilen == 4U) {
+                            uint32_t v_ei = get_u32_be(vp);
+                            if (v_ei >= 40U && v_ei <= 512000U) { meta.exposure_index = v_ei; got_any = 1; }
+                        } else if (tag == 0x811eU && ilen == 4U) {
+                            uint32_t v_base = get_u32_be(vp);
+                            if (v_base >= 40U && v_base <= 512000U) { meta.base_iso = v_base; got_any = 1; }
+                        } else if (tag == 0xe503U && ilen == 1U) {
+                            meta.ibis_mode = vp[0];
+                        } else if (tag == 0xe54dU && ilen == 2U) {
+                            meta.isp_wb_r_q12 = get_u16_be(vp);
+                        } else if (tag == 0xe54eU && ilen == 2U) {
+                            b_fallback_q12 = get_u16_be(vp);
+                        } else if (tag == 0xe54fU && ilen == 2U) {
+                            meta.isp_wb_g_q12 = get_u16_be(vp);
+                        } else if (tag == 0xe550U && ilen == 2U) {
+                            meta.isp_wb_b_q12 = get_u16_be(vp);
+                        }
+                        cur += 4U + (uint32_t)ilen;
+                    }
+                }
+                if (kend <= off) break;
+                off = kend;
+            }
+            if (meta.isp_wb_b_q12 == 0U && b_fallback_q12 != 0U) {
+                meta.isp_wb_b_q12 = b_fallback_q12;
+            }
+        }
+    }
+
+    if (got_any) {
+        if (meta.base_iso == 0U) meta.base_iso = meta.iso;
+        if (meta.exposure_index == 0U) meta.exposure_index = meta.iso;
+        put_u32_le(hdr_buf + 88U, compute_color_hint_flags(&meta));
+        if (ltc_bcd != 0U) {
+            put_u32_le(hdr_buf + 100U, ltc_bcd);
+        }
+        if (meta.wb_kelvin >= 1800U && meta.wb_kelvin <= 15000U) {
+            put_u32_le(hdr_buf + 124U, meta.wb_kelvin);
+        }
+        if (meta.iso > 0U) put_u32_le(hdr_buf + 340U, meta.iso);
+        if (meta.shutter_num > 0U && meta.shutter_den > 0U) {
+            put_u32_le(hdr_buf + 344U, meta.shutter_num);
+            put_u32_le(hdr_buf + 348U, meta.shutter_den);
+        }
+        write_sraw_ext1_block(hdr_buf, &meta);
+
+        uint64_t wfd = 0ULL;
+        // Fsys_Open flags = 3 (READ | WRITE without CREAT/TRUNC) updates header in-place
+        if (g_fsys.open_fn(sraw_path, &wfd, 3) == 0) {
+            uint64_t sp = 0ULL;
+            if (g_fsys.seek_fn(wfd, 0LL, 0 /* SEEK_SET */, &sp) == 0) {
+                g_fsys.write_fn(wfd, hdr_buf, 4096U);
+            }
+            if (g_fsys.flush_fn) g_fsys.flush_fn(wfd);
+            g_fsys.close_fn(wfd);
+            log_mpr_event("STAMP_EXT", meta.wb_kelvin, ((uint64_t)meta.f_number_x100 << 16) | meta.shutter_den, sraw_path);
+        }
+    }
+
+    g_host.sc4(215 /* munmap */, mr, (long)kScratchBytes, 0, 0);
+}
+
 // Build 4096-byte SRAW v3 file header (100% compatible with Premiere Pro SRAWImporter.bundle & SRAW v3 tools)
 static void build_sraw_v3_header(uint8_t hdr[kSrawHdrBytes],
                                  uint32_t mode_key,
@@ -1758,7 +2238,7 @@ static void build_sraw_v3_header(uint8_t hdr[kSrawHdrBytes],
     put_u32_le(hdr + 28, active_h ? active_h : height);
     put_u64_le(hdr + 32, (uint64_t)frame_bytes);
     put_u64_le(hdr + 40, total_frames);
-    put_u32_le(hdr + 48, raw_fmt); // 4 = RDC4 SRAW-LT (60 B/tile), 6 = RDC6 SRAW-HQ (128 B/tile)
+    put_u32_le(hdr + 48, raw_fmt); // 4 = RDC4, 5 = RDC5, 6 = RDC6 SRAW-HQ, 7 = RDC7 SRAW-LT v3
     put_u32_le(hdr + 52, fps_num);
     put_u32_le(hdr + 56, fps_den);
     put_u32_le(hdr + 60, vfc_period_us);
@@ -1769,14 +2249,7 @@ static void build_sraw_v3_header(uint8_t hdr[kSrawHdrBytes],
     put_u32_le(hdr + 76, 512U);   // black_level = 512 (14-bit domain -> 2048 in 16-bit)
     put_u32_le(hdr + 80, 65535U); // white_level = 65535
     put_u32_le(hdr + 84, 12U);    // bit_depth = 12
-    uint32_t color_flags = 1U | (1U << 1); // WB_PREMULTIPLIED + Sony Full-Frame D65 color matrix
-    if (meta && meta->is_slog3) {
-        color_flags |= (1U << 2); // Bit 2: Shot in Sony S-Log3 / S-Gamut3.Cine
-    }
-    if (meta && meta->explicit_wb) {
-        color_flags |= (1U << 3); // Bit 3: Explicit non-AWB camera white balance preset / Kelvin
-    }
-    put_u32_le(hdr + 88, color_flags);
+    put_u32_le(hdr + 88, compute_color_hint_flags(meta));
     put_u32_le(hdr + 100, start_tc_bcd);
     put_u64_le(hdr + 104, bext_time_ref);
     put_u32_le(hdr + 112, has_audio ? 48000U : 0U);
@@ -1804,6 +2277,9 @@ static void build_sraw_v3_header(uint8_t hdr[kSrawHdrBytes],
     put_u32_le(hdr + 356, meta ? meta->shutter_ang_mdeg : 0U);
     put_u64_le(hdr + 364, clip_uid);
     put_u32_le(hdr + 412, ring_drops);
+    if (meta && meta->has_ext_meta) {
+        write_sraw_ext1_block(hdr, meta);
+    }
 }
 
 static void build_bwf_wav_header_4096(uint8_t hdr[4096], uint32_t pcm_bytes,
@@ -3879,11 +4355,17 @@ static void *sraw_session_thread(void *) {
             put_u64_le(fhdr + 16, f_ts_ns);
             put_u64_le(fhdr + 24, post_hash);
             put_u32_le(fhdr + 32, live_meta.iso);
-            put_u32_le(fhdr + 36, live_meta.shutter_num);
-            put_u32_le(fhdr + 40, live_meta.shutter_den);
+            put_u32_le(fhdr + 36, live_meta.explicit_shutter ? live_meta.shutter_num : 0U);
+            put_u32_le(fhdr + 40, live_meta.explicit_shutter ? live_meta.shutter_den : 0U);
             put_u32_le(fhdr + 44, live_meta.shutter_ang_mdeg);
-            put_u16_le(fhdr + 48, (uint16_t)((live_meta.is_slog3 ? 1U : 0U) | ((live_meta.log_mode & 7U) << 1)));
-            put_u16_le(fhdr + 50, (uint16_t)live_meta.wb_kelvin);
+            uint16_t f_meta_flags = (uint16_t)((live_meta.is_slog3 ? 1U : 0U) |
+                                               ((live_meta.log_mode & 7U) << 1) |
+                                               (live_meta.explicit_wb ? (1U << 4) : 0U) |
+                                               (live_meta.explicit_shutter ? (1U << 5) : 0U));
+            put_u16_le(fhdr + 48, f_meta_flags);
+            put_u16_le(fhdr + 50, live_meta.explicit_wb ? (uint16_t)live_meta.wb_kelvin : 0U);
+            put_u16_le(fhdr + 52, (uint16_t)(live_meta.f_number_x100 > 65535U ? 65535U : live_meta.f_number_x100));
+            put_u16_le(fhdr + 54, (uint16_t)((live_meta.focal_length_x100 + 5U) / 10U)); // 0.1 mm units
             put_u32_le(fhdr + 56, (read_slot & 1) ? (1U << 3) : 0U);
 
             ImuSample32 imu_pkt;
@@ -3952,11 +4434,17 @@ static void *sraw_session_thread(void *) {
             put_u64_le(fhdr + 16, f_ts_ns);
             put_u64_le(fhdr + 24, post_hash);
             put_u32_le(fhdr + 32, live_meta.iso);
-            put_u32_le(fhdr + 36, live_meta.shutter_num);
-            put_u32_le(fhdr + 40, live_meta.shutter_den);
+            put_u32_le(fhdr + 36, live_meta.explicit_shutter ? live_meta.shutter_num : 0U);
+            put_u32_le(fhdr + 40, live_meta.explicit_shutter ? live_meta.shutter_den : 0U);
             put_u32_le(fhdr + 44, live_meta.shutter_ang_mdeg);
-            put_u16_le(fhdr + 48, (uint16_t)((live_meta.is_slog3 ? 1U : 0U) | ((live_meta.log_mode & 7U) << 1)));
-            put_u16_le(fhdr + 50, (uint16_t)live_meta.wb_kelvin);
+            uint16_t f_meta_flags = (uint16_t)((live_meta.is_slog3 ? 1U : 0U) |
+                                               ((live_meta.log_mode & 7U) << 1) |
+                                               (live_meta.explicit_wb ? (1U << 4) : 0U) |
+                                               (live_meta.explicit_shutter ? (1U << 5) : 0U));
+            put_u16_le(fhdr + 48, f_meta_flags);
+            put_u16_le(fhdr + 50, live_meta.explicit_wb ? (uint16_t)live_meta.wb_kelvin : 0U);
+            put_u16_le(fhdr + 52, (uint16_t)(live_meta.f_number_x100 > 65535U ? 65535U : live_meta.f_number_x100));
+            put_u16_le(fhdr + 54, (uint16_t)((live_meta.focal_length_x100 + 5U) / 10U)); // 0.1 mm units
             put_u32_le(fhdr + 56, (read_slot & 1) ? (1U << 3) : 0U);
 
             ImuSample32 imu_pkt;

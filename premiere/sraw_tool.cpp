@@ -163,6 +163,26 @@ static bool generate_test_sraw(
     sraw::wr_u32(hdr.data() + 348, 48U);
     sraw::wr_u32(hdr.data() + 352, embed_gyro ? 3U : 0U);
     sraw::wr_u32(hdr.data() + 356, 180000U);       // 180.0 deg shutter angle
+    if (embed_gyro) {
+        uint8_t *ext = hdr.data() + 512U;
+        std::memcpy(ext + 0U, "SRAWEXT1", 8U);
+        sraw::wr_u32(ext + 8U,  1U);
+        sraw::wr_u32(ext + 12U, 180U);  // f/1.80
+        sraw::wr_u32(ext + 16U, 2000U); // 20.00 mm
+        sraw::wr_u32(ext + 20U, 2000U); // 20.00 mm 35mm equiv
+        sraw::wr_u32(ext + 24U, 850U);  // 0.85 m focus distance
+        sraw::wr_u32(ext + 28U, 800U);  // Base ISO 800
+        sraw::wr_u32(ext + 32U, 400U);  // Cine EI 400 EI (-1 EV monitoring offset)
+        ext[40U] = 1U;                  // Daylight WB
+        ext[41U] = 1U;                  // Manual AE
+        ext[42U] = 2U;                  // IBIS Active
+        sraw::wr_u16(ext + 44U, 4465U);
+        sraw::wr_u16(ext + 46U, 4096U);
+        sraw::wr_u16(ext + 48U, 3413U);
+        std::snprintf(reinterpret_cast<char *>(ext + 52U),  64U, "FE 20mm F1.8 G");
+        std::snprintf(reinterpret_cast<char *>(ext + 116U), 32U, "s-log3-cine");
+        std::snprintf(reinterpret_cast<char *>(ext + 148U), 32U, "s-gamut3-cine");
+    }
 
     if (!write_exact(fd, hdr.data(), hdr.size())) {
         ::close(fd);
@@ -1284,6 +1304,59 @@ int main(int argc, char **argv) {
         assert(sraw::parse_sraw_clip(fdg, tmp_gyro, cg));
         assert(cg.total_gyro_samples == 40ULL);
         assert(cg.iso == 800U && cg.shutter_angle_mdeg == 180000U && (cg.color_hint & 4U) != 0U);
+        assert(cg.has_ext_meta && cg.f_number_x100 == 180U && cg.focal_length_x100 == 2000U &&
+               cg.focus_distance_mm == 850U && cg.base_iso == 800U && cg.exposure_index == 400U &&
+               cg.ibis_mode == 2U && std::strcmp(cg.lens_model, "FE 20mm F1.8 G") == 0 &&
+               std::strcmp(cg.gamma_equation, "s-log3-cine") == 0 &&
+               std::strcmp(cg.color_primaries, "s-gamut3-cine") == 0 &&
+               std::fabs(cg.cine_ei_ev_offset() - (-1.0f)) < 1e-4f);
+        {
+            // Verify DNG 1.4 ExifIFD (0x8769) + Dual-Illuminant Calibration + LensModel export!
+            std::string tmp_ext_dng = "/tmp/a7s3_ext_meta_test.dng";
+            std::vector<uint16_t> dng_bayer(640U * 428U, 2048U);
+            assert(sraw::write_cinemadng_frame(dng_bayer.data(), 640U, cg, 0U, nullptr, tmp_ext_dng));
+            int dfd = ::open(tmp_ext_dng.c_str(), O_RDONLY);
+            assert(dfd >= 0);
+            uint8_t dhdr[2048] = {0};
+            ssize_t dgot = ::pread(dfd, dhdr, sizeof(dhdr), 0);
+            ::close(dfd);
+            ::unlink(tmp_ext_dng.c_str());
+            assert(dgot >= 512 && dhdr[0] == 'I' && dhdr[1] == 'I');
+            uint32_t ifd0 = sraw::rd_u32(dhdr + 4U);
+            uint16_t n0   = sraw::rd_u16(dhdr + ifd0);
+            uint32_t exif_off = 0U;
+            bool saw_cm1 = false, saw_cm2 = false, saw_ill1 = false, saw_ill2 = false, saw_tstop = false;
+            for (uint16_t i = 0; i < n0; ++i) {
+                const uint8_t *ep = dhdr + ifd0 + 2U + i * 12U;
+                uint16_t tag = sraw::rd_u16(ep);
+                if (i > 0) assert(tag > sraw::rd_u16(ep - 12U)); // Strictly ascending TIFF IFD0 tag order
+                if (tag == 34665U) exif_off = sraw::rd_u32(ep + 8U);
+                if (tag == 50721U) saw_cm1 = true;
+                if (tag == 50722U) saw_cm2 = true;
+                if (tag == 50778U && sraw::rd_u16(ep + 8U) == 17U) saw_ill1 = true;
+                if (tag == 50779U && sraw::rd_u16(ep + 8U) == 21U) saw_ill2 = true;
+                if (tag == 51058U) saw_tstop = true;
+            }
+            assert(exif_off > ifd0 && exif_off + 64U < static_cast<uint32_t>(dgot));
+            assert(saw_cm1 && saw_cm2 && saw_ill1 && saw_ill2 && saw_tstop);
+            uint16_t ne = sraw::rd_u16(dhdr + exif_off);
+            bool saw_fnum = false, saw_flen = false, saw_rei = false, saw_lens = false;
+            for (uint16_t i = 0; i < ne; ++i) {
+                const uint8_t *ep = dhdr + exif_off + 2U + i * 12U;
+                uint16_t tag = sraw::rd_u16(ep);
+                if (i > 0) assert(tag > sraw::rd_u16(ep - 12U)); // Strictly ascending ExifIFD tag order
+                if (tag == 33437U) saw_fnum = true;
+                if (tag == 34866U && sraw::rd_u32(ep + 8U) == 400U) saw_rei = true;
+                if (tag == 37386U) saw_flen = true;
+                if (tag == 42036U) {
+                    uint32_t loff = sraw::rd_u32(ep + 8U);
+                    assert(loff + 15U <= static_cast<uint32_t>(dgot));
+                    assert(std::strcmp(reinterpret_cast<const char *>(dhdr + loff), "FE 20mm F1.8 G") == 0);
+                    saw_lens = true;
+                }
+            }
+            assert(saw_fnum && saw_flen && saw_rei && saw_lens);
+        }
         size_t gcsv_cnt = 0;
         assert(sraw::export_clip_gyroflow_gcsv(fdg, cg, tmp_gcsv, &gcsv_cnt) && gcsv_cnt == 40U);
         struct stat gst {};
@@ -1624,12 +1697,50 @@ int main(int argc, char **argv) {
             }
             sh_desc = sbuf;
         }
-        const char *col_str = ((info.color_hint & 4U) != 0U) ? "S-Log3" : "Rec.709";
-        std::printf("Magic: %s (v%u) | Res: %ux%u (active %ux%u) | Format: %s (%u-bit, %s) | Frames: %zu @ %.3f fps | TC: %s | ISO: %u | Shutter: %s | WB: %uK | Gyro: %llu samples | Audio: %s\n",
+        std::string gamma_str = info.friendly_gamma_label();
+        std::string prim_str  = info.friendly_primaries_label();
+        std::string iso_desc;
+        {
+            char ibuf[96];
+            if (info.exposure_index >= 40U && info.exposure_index != info.iso) {
+                std::snprintf(ibuf, sizeof(ibuf), "%u (Base %u / %u EI)", info.iso, info.effective_base_iso(), info.exposure_index);
+            } else if (info.base_iso >= 40U && info.base_iso != info.iso) {
+                std::snprintf(ibuf, sizeof(ibuf), "%u (Base %u)", info.iso, info.base_iso);
+            } else {
+                std::snprintf(ibuf, sizeof(ibuf), "%u", info.iso);
+            }
+            iso_desc = ibuf;
+        }
+        std::string lens_desc;
+        if (info.lens_model[0] != '\0' || info.f_number_x100 > 0U || info.focal_length_x100 > 0U) {
+            char lbuf[192];
+            int pos = 0;
+            pos += std::snprintf(lbuf + pos, sizeof(lbuf) - static_cast<size_t>(pos), " | Lens: %s",
+                                 info.lens_model[0] ? info.lens_model : "Manual/E-Mount");
+            if (info.focal_length_x100 > 0U) {
+                pos += std::snprintf(lbuf + pos, sizeof(lbuf) - static_cast<size_t>(pos), " %.1fmm",
+                                     info.focal_length_x100 / 100.0);
+            }
+            if (info.f_number_x100 > 0U) {
+                pos += std::snprintf(lbuf + pos, sizeof(lbuf) - static_cast<size_t>(pos), " f/%.2g",
+                                     info.f_number_x100 / 100.0);
+            }
+            if (info.focus_distance_mm > 0U) {
+                pos += std::snprintf(lbuf + pos, sizeof(lbuf) - static_cast<size_t>(pos), " (Focus %.2fm)",
+                                     info.focus_distance_mm / 1000.0);
+            }
+            if (info.ibis_mode <= 2U) {
+                pos += std::snprintf(lbuf + pos, sizeof(lbuf) - static_cast<size_t>(pos), " [%s]",
+                                     info.ibis_mode_label());
+            }
+            lens_desc = lbuf;
+        }
+        std::printf("Magic: %s (v%u) | Res: %ux%u (active %ux%u) | Format: %s (%u-bit, %s / %s) | Frames: %zu @ %.3f fps | TC: %s | ISO: %s | Shutter: %s | WB: %uK (%s)%s | Gyro: %llu samples | Audio: %s\n",
                     info.magic, info.version, info.width, info.height, info.active_w, info.active_h,
-                    fstr, info.bit_depth, col_str,
+                    fstr, info.bit_depth, gamma_str.c_str(), prim_str.c_str(),
                     info.frames.size(), static_cast<double>(info.fps_num) / info.fps_den,
-                    tc, info.iso, sh_desc.c_str(), info.wb_kelvin,
+                    tc, iso_desc.c_str(), sh_desc.c_str(), info.wb_kelvin, info.wb_mode_label(),
+                    lens_desc.c_str(),
                     static_cast<unsigned long long>(info.total_gyro_samples),
                     aud_desc.c_str());
         ::close(fd);

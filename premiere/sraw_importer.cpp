@@ -38,7 +38,7 @@
 #endif
 
 static constexpr csSDK_uint32 kSrawFileType = 'SRAW';
-static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1400;
+static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1500;
 
 extern "C" DllExport PREMPLUGENTRY xImportEntry(
     csSDK_int32 selector,
@@ -601,14 +601,27 @@ static prMALError on_get_time_info8(imTimeInfoRec8 *rec) {
                          : (st->clip.raw_fmt == 6U) ? "RDC6 SRAW-HQ Compressed Bayer RAW"
                          : (st->clip.raw_fmt == 7U) ? "RDC7 SRAW-LT v3 Compressed Bayer RAW"
                                                     : "Linear 16-bit Bayer RAW";
+    char lens_str[96] = "";
+    if (st->clip.lens_model[0] != '\0' || st->clip.f_number_x100 > 0U) {
+        if (st->clip.lens_model[0] != '\0' && st->clip.f_number_x100 > 0U) {
+            std::snprintf(lens_str, sizeof(lens_str), ", %s @ f/%.1f",
+                          st->clip.lens_model, st->clip.f_number_x100 / 100.0);
+        } else if (st->clip.lens_model[0] != '\0') {
+            std::snprintf(lens_str, sizeof(lens_str), ", %s", st->clip.lens_model);
+        } else {
+            std::snprintf(lens_str, sizeof(lens_str), ", f/%.1f", st->clip.f_number_x100 / 100.0);
+        }
+    }
+    std::string gamma_lbl = st->clip.friendly_gamma_label();
     std::snprintf(rec->logcomment, sizeof(rec->logcomment),
-                  "Sony %u-bit %s (%ux%u, ISO %u, %u/%us, %uK WB%s)",
+                  "Sony %u-bit %s (%ux%u, ISO %u, %u/%us, %uK WB, %s%s)",
                   st->clip.bit_depth,
                   fmt_desc,
                   st->clip.active_w, st->clip.active_h,
-                  st->clip.iso, st->clip.shutter_num, st->clip.shutter_den,
+                  st->clip.effective_exposure_index(), st->clip.shutter_num, st->clip.shutter_den,
                   st->clip.wb_kelvin,
-                  ((st->clip.color_hint & 4U) != 0U) ? ", S-Log3" : "");
+                  gamma_lbl.c_str(),
+                  lens_str);
     return malNoError;
 }
 
@@ -642,15 +655,24 @@ static prMALError on_analysis(imAnalysisRec *rec) {
     const char *aud_label = st->clip.has_embedded_audio() ? " + Embedded 48kHz Audio"
                           : (st->clip.wav.valid ? " + Synced BWF WAV"
                           : (st->clip.mp4_aud.valid ? " + Synced MP4 48kHz Audio" : ""));
-    uint32_t disp_iso = (prefs && prefs->target_iso >= 50U) ? prefs->target_iso : st->clip.iso;
+    uint32_t disp_iso = (prefs && prefs->target_iso >= 50U) ? prefs->target_iso : st->clip.effective_exposure_index();
     uint32_t disp_k = (prefs && !prefs->use_as_shot_wb)
                           ? static_cast<uint32_t>(std::lround(prefs->wb_kelvin))
                           : st->clip.wb_kelvin;
     float ev = prefs ? prefs->exposure_ev : 0.0f;
     const char *lut_label = (prefs && prefs->lut_enabled && prefs->lut_path[0] != '\0') ? " + 3D LUT" : "";
+    char lens_part[96] = "";
+    if (st->clip.lens_model[0] != '\0') {
+        if (st->clip.f_number_x100 > 0U) {
+            std::snprintf(lens_part, sizeof(lens_part), ", %s f/%.1f",
+                          st->clip.lens_model, st->clip.f_number_x100 / 100.0);
+        } else {
+            std::snprintf(lens_part, sizeof(lens_part), ", %s", st->clip.lens_model);
+        }
+    }
 
     std::snprintf(rec->buffer, static_cast<size_t>(rec->buffersize),
-                  "Sony %u-bit %s (%s%s, ISO %u, %+.2f EV, %uK WB), %zu frames%s",
+                  "Sony %u-bit %s (%s%s, ISO %u, %+.2f EV, %uK WB%s), %zu frames%s",
                   st->clip.bit_depth,
                   fmt_short,
                   cs_label,
@@ -658,6 +680,7 @@ static prMALError on_analysis(imAnalysisRec *rec) {
                   disp_iso,
                   ev,
                   disp_k,
+                  lens_part,
                   st->clip.frames.size(),
                   aud_label);
     return malNoError;
@@ -712,6 +735,15 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
         sraw::unpack_raw_settings(rec->prefs, rec->prefsSize, st->clip.wb_kelvin, unpacked_prefs)
             ? &unpacked_prefs
             : nullptr;
+    if (st->clip.exposure_index >= 50U && st->clip.exposure_index != st->clip.iso) {
+        if (!prefs) {
+            sraw::init_default_raw_settings(unpacked_prefs, st->clip.wb_kelvin);
+            prefs = &unpacked_prefs;
+        }
+        if (unpacked_prefs.target_iso == 0U) {
+            unpacked_prefs.target_iso = st->clip.exposure_index;
+        }
+    }
 
     if (st->ppix_cache) {
         prSuiteError cache_rc = st->ppix_cache->GetFrameFromCache(

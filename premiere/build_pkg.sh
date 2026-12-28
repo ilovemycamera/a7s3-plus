@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds an anonymous ad-hoc signed macOS Universal (arm64 + x86_64) .pkg installer
-# for the Sony 12-bit SRAW Premiere Pro & After Effects Suite v1.4.0 (macOS 13.0+):
+# for the Sony 12-bit SRAW Premiere Pro & After Effects Suite v1.5.0 (macOS 13.0+):
 #   1) /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWImporter.bundle
 #   2) /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/SRAWSourceSettings.plugin
 #      (Dockable Effect Controls -> Source tab: ISO, Eyedropper Kelvin/Tint WB, EV, S-Cinetone/S-Log3/Rec.709, 3D LUT)
@@ -8,14 +8,14 @@
 #      (Video Effects -> Sony SRAW -> Sony SRAW Controls: 32-bit float timeline grading effect)
 #
 # By default, produces a 100% certificate-free ad-hoc installer in:
-#   premiere/installer/SRAWImporter-1.4.0-macOS-Universal-adhoc.pkg
+#   premiere/installer/SRAWImporter-1.5.0-macOS-Universal-adhoc.pkg
 #   premiere/installer/install_macos.command
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 IMPORTER_ID="org.a7s3plus.premiere.SRAWImporter"
 SRCFX_ID="org.a7s3plus.premiere.SRAWSourceSettings"
 CTRLFX_ID="org.a7s3plus.premiere.SRAWControls"
@@ -317,7 +317,7 @@ else
         "$FINAL_PKG"
 fi
 
-rm -f "$OUT_DIR"/SRAWImporter-1.[23].*-macOS-Universal-adhoc.pkg* 2>/dev/null || true
+rm -f "$OUT_DIR"/SRAWImporter-1.[234].*-macOS-Universal-adhoc.pkg* 2>/dev/null || true
 xattr -cr "$FINAL_PKG" 2>/dev/null || true
 PKG_SHA="$(shasum -a 256 "$FINAL_PKG" | awk '{print $1}')"
 printf '%s  %s\n' "$PKG_SHA" "$PKG_BASENAME" > "${FINAL_PKG}.sha256"

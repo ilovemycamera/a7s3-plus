@@ -62,7 +62,7 @@ def run_resolve_ui():
         {
             "ID": WIN_ID,
             "WindowTitle": "a7s3-plus — Sony 12-bit .SRAW Importer for DaVinci Resolve",
-            "Geometry": [160, 140, 880, 540],
+            "Geometry": [140, 130, 980, 560],
         },
         ui.VGroup(
             {"Spacing": 8},
@@ -155,8 +155,8 @@ def run_resolve_ui():
     )
 
     tree = win.Find("ClipTree")
-    tree.SetHeaderLabels(["Clip", "Active Res", "Format", "FPS", "Frames", "Timecode", "Exposure", "WB / Audio"])
-    for idx, w in enumerate([150, 95, 85, 65, 65, 95, 130, 130]):
+    tree.SetHeaderLabels(["Clip", "Active Res", "Format", "FPS / TC", "Lens & Aperture", "ISO / Shutter", "WB", "Gamma / Audio"])
+    for idx, w in enumerate([125, 90, 82, 125, 175, 125, 100, 125]):
         tree.ColumnWidth[idx] = w
 
     combo = win.Find("ModeCombo")
@@ -169,6 +169,104 @@ def run_resolve_ui():
     if not tool_bin:
         status_lbl.Text = "Warning: sraw_resolve_tool helper binary not found in Workflow Integration Plugins/SRAWStudio."
 
+    def format_shutter(info: dict) -> str:
+        ang = info.get("shutter_angle_mdeg", 0) or 0
+        sh_n, sh_d = info.get("shutter_num", 0) or 0, info.get("shutter_den", 0) or 0
+        if ang >= 1000:
+            return f"{ang / 1000.0:.1f} deg"
+        if sh_n == 1 and sh_d > 0:
+            return f"1/{sh_d}s"
+        if sh_n > 0 and sh_d > 0:
+            return f"{sh_n}/{sh_d}s"
+        return "-"
+
+    def format_lens(info: dict) -> str:
+        parts = []
+        lm = (info.get("lens_model") or "").strip()
+        if lm:
+            parts.append(lm)
+        fl = info.get("focal_length_mm") or 0.0
+        if fl > 0 and not lm:
+            parts.append(f"{fl:.1f}mm")
+        fn = info.get("f_number") or 0.0
+        if fn > 0:
+            parts.append(f"f/{fn:.2g}")
+        fd = info.get("focus_distance_m") or 0.0
+        if fd > 0:
+            parts.append(f"{fd:.2f}m")
+        return "  ".join(parts) if parts else "E-Mount / Manual"
+
+    def apply_resolve_clip_metadata(items, info: dict):
+        if not items or not info.get("valid"):
+            return
+        iso_val = info.get("exposure_index") or info.get("iso") or 0
+        base_iso = info.get("base_iso") or iso_val
+        sh_s = format_shutter(info)
+        fn = info.get("f_number") or 0.0
+        fl = info.get("focal_length_mm") or 0.0
+        fd = info.get("focus_distance_m") or 0.0
+        wb_k = info.get("wb_kelvin") or 5500
+        wb_m = info.get("wb_mode") or "Auto"
+        wb_t = info.get("wb_tint") or 0
+        gamma_lbl = info.get("gamma_label") or ("S-Log3" if info.get("slog3") else "Rec.709")
+        prim_lbl = info.get("primaries_label") or ("S-Gamut3.Cine" if info.get("slog3") else "Rec.709")
+        lens_m = (info.get("lens_model") or "").strip()
+        ibis_m = (info.get("ibis_mode") or "").strip()
+
+        notes = [f"a7s3-plus {info.get('format', 'SRAW')} 12-bit ({info.get('active_w')}x{info.get('active_h')})"]
+        if iso_val != base_iso and base_iso:
+            notes.append(f"Base ISO {base_iso} / {iso_val} EI")
+        elif iso_val:
+            notes.append(f"ISO {iso_val}")
+        if sh_s != "-":
+            notes.append(f"Shutter {sh_s}")
+        if fn > 0:
+            notes.append(f"f/{fn:.2g}")
+        notes.append(f"{wb_k}K ({wb_m})")
+        notes.append(f"{gamma_lbl} / {prim_lbl}")
+        if lens_m:
+            notes.append(lens_m)
+        if ibis_m:
+            notes.append(ibis_m)
+
+        meta = {
+            "Camera Manufacturer": "Sony",
+            "Camera Type": "ILCE-7SM3",
+            "ISO": str(iso_val) if iso_val else "",
+            "White Point (Kelvin)": str(wb_k),
+            "White Balance Tint": str(wb_t),
+            "Gamma Notes": gamma_lbl,
+            "Color Space Notes": prim_lbl,
+            "Format": f"Sony 12-bit {info.get('format', 'SRAW')}",
+            "Comments": " | ".join(notes),
+        }
+        if sh_s != "-":
+            meta["Shutter"] = sh_s
+            meta["Shutter Speed"] = sh_s
+        if lens_m:
+            meta["Lens Type"] = lens_m
+        if fl > 0:
+            meta["Focal Point (mm)"] = f"{fl:.1f}"
+        if fn > 0:
+            meta["Aperture"] = f"f/{fn:.2g}"
+        if fd > 0:
+            meta["Distance"] = f"{fd:.2f} m"
+        reel = (info.get("reel") or "").strip()
+        if reel:
+            meta["Reel Name"] = reel
+
+        clean_meta = {k: v for k, v in meta.items() if v != ""}
+        for item in items:
+            try:
+                if not item.SetMetadata(clean_meta):
+                    for k, v in clean_meta.items():
+                        try:
+                            item.SetMetadata(k, v)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
     def refresh_tree():
         tree.Clear()
         for info in clips:
@@ -178,14 +276,16 @@ def run_resolve_ui():
             if info.get("valid"):
                 it.Text[1] = f"{info['active_w']}x{info['active_h']}"
                 it.Text[2] = info.get("format", "SRAW")
-                it.Text[3] = f"{info.get('fps', 24.0):.3f}"
-                it.Text[4] = str(info.get("frames", 0))
-                it.Text[5] = info.get("timecode", "00:00:00:00")
-                sh_n, sh_d = info.get("shutter_num", 0), info.get("shutter_den", 0)
-                sh_s = f"1/{sh_d}s" if (sh_n == 1 and sh_d > 0) else (f"{sh_n}/{sh_d}s" if sh_n and sh_d else "-")
-                it.Text[6] = f"ISO {info.get('iso', 0)}  {sh_s}"
-                aud_s = "48k WAV" if info.get("has_audio") else "No Aud"
-                it.Text[7] = f"{info.get('wb_kelvin', 5500)}K | {aud_s}"
+                it.Text[3] = f"{info.get('fps', 24.0):.3f}p | {info.get('timecode', '00:00:00:00')}"
+                it.Text[4] = format_lens(info)
+                iso_v = info.get("exposure_index") or info.get("iso") or 0
+                base_v = info.get("base_iso") or iso_v
+                iso_s = f"{iso_v} EI (B{base_v})" if (iso_v and base_v and iso_v != base_v) else f"ISO {iso_v}"
+                it.Text[5] = f"{iso_s}  {format_shutter(info)}"
+                it.Text[6] = f"{info.get('wb_kelvin', 5500)}K ({info.get('wb_mode', 'Auto')})"
+                gamma_s = info.get("gamma_label") or ("S-Log3" if info.get("slog3") else "Rec.709")
+                aud_s = "48k" if info.get("has_audio") else "NoAud"
+                it.Text[7] = f"{gamma_s} | {aud_s}"
             else:
                 it.Text[1] = "Invalid / Unreadable"
             tree.AddTopLevelItem(it)
@@ -272,6 +372,7 @@ def run_resolve_ui():
                     to_imp.extend(wavs)
                     items = mp.ImportMedia(to_imp) if to_imp else []
                     if items:
+                        apply_resolve_clip_metadata(items, info)
                         imported_items.extend(items)
                         imported_count += 1
             else:
@@ -286,7 +387,9 @@ def run_resolve_ui():
                     fcpxml_file = xml_dir / f"{src.stem}_Resolve.fcpxml"
                     wav_file = xml_dir / f"{src.stem}_Audio.wav"
                     if wav_file.is_file():
-                        mp.ImportMedia([str(wav_file)])
+                        aud_items = mp.ImportMedia([str(wav_file)])
+                        if aud_items:
+                            apply_resolve_clip_metadata(aud_items, info)
                     if fcpxml_file.is_file():
                         mp.ImportTimelineFromFile(
                             str(fcpxml_file),

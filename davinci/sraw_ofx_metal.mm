@@ -1320,7 +1320,7 @@ void compute_resolve_color_matrix_and_gains(
 {
     float base_k   = static_cast<float>((p.clip_wb_kelvin >= 2000U && p.clip_wb_kelvin <= 12000U) ? p.clip_wb_kelvin : 5500U);
     float target_k = p.use_as_shot_wb ? base_k : std::clamp(p.wb_kelvin, 2000.0f, 12000.0f);
-    float tint     = p.use_as_shot_wb ? 0.0f : std::clamp(p.wb_tint, -100.0f, 100.0f);
+    float tint     = p.use_as_shot_wb ? std::clamp(p.clip_wb_tint, -100.0f, 100.0f) : std::clamp(p.wb_tint, -100.0f, 100.0f);
     float tint_g   = std::exp2(-tint / 300.0f);
 
     float rg = 1.0f, gg = 1.0f, bg = 1.0f;
@@ -1332,8 +1332,14 @@ void compute_resolve_color_matrix_and_gains(
         bg /= tint_g;
     }
 
-    float base_iso = static_cast<float>((p.clip_iso >= 50U && p.clip_iso <= 409600U) ? p.clip_iso : 800U);
-    float iso_gain = (p.target_iso >= 50U && p.target_iso <= 409600U) ? (static_cast<float>(p.target_iso) / base_iso) : 1.0f;
+    float base_iso  = static_cast<float>((p.clip_iso >= 40U && p.clip_iso <= 409600U) ? p.clip_iso : 800U);
+    float rated_iso = (p.clip_exposure_index >= 40U && p.clip_exposure_index <= 409600U)
+                          ? static_cast<float>(p.clip_exposure_index)
+                          : base_iso;
+    float desired_iso = (p.target_iso >= 40U && p.target_iso <= 409600U)
+                            ? static_cast<float>(p.target_iso)
+                            : rated_iso;
+    float iso_gain = desired_iso / base_iso;
     float sensor_headroom = p.wb_premultiplied ? sraw::kSonySensorBaseLinearScale : 1.0f;
 
     out_rg       = rg;
