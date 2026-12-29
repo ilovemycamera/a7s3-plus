@@ -1130,8 +1130,10 @@ struct MetalContext {
     id<MTLTexture>              dummy_lut_tex          = nil;
     bool                        ok                     = false;
 
+    static constexpr int        kNumBayerSlots         = 12;
     mutable std::mutex          bayer_cache_mu;
-    mutable GpuBayerLruSlot     bayer_slots[8];
+    mutable GpuBayerLruSlot     bayer_slots[kNumBayerSlots];
+    mutable uint64_t            inflight_keys[8]       = {0};
     mutable uint64_t            bayer_use_clock        = 0;
 
     MetalContext() {
@@ -1433,23 +1435,30 @@ static bool encode_and_run_metal_debayer(
 
     // Zero-copy Apple Silicon Unified Memory output mapping (eliminates 192.1 MB CPU memcpy per 4.2K 32f frame!)
     id<MTLBuffer> out_mtl_buf = nil;
+    size_t out_mtl_offset = 0U;
     uint32_t dst_stride_px = dst_w;
     bool zero_copy = false;
     if (dst_row_bytes > 0 &&
         static_cast<size_t>(dst_row_bytes) >= packed_row_bytes &&
-        (static_cast<size_t>(dst_row_bytes) % px_bytes) == 0U &&
-        (reinterpret_cast<uintptr_t>(dst_base) & (page_sz - 1U)) == 0U) {
-        size_t span_bytes = static_cast<size_t>(dst_h - 1U) * static_cast<size_t>(dst_row_bytes) + packed_row_bytes;
-        size_t aligned_bytes = (span_bytes + page_sz - 1U) & ~(page_sz - 1U);
-        size_t msz = ::malloc_size(dst_base);
-        if (aligned_bytes == span_bytes || msz >= aligned_bytes) {
-            out_mtl_buf = [ctx.device newBufferWithBytesNoCopy:dst_base
-                                                        length:aligned_bytes
-                                                       options:MTLResourceStorageModeShared
-                                                   deallocator:nil];
-            if (out_mtl_buf != nil) {
-                dst_stride_px = static_cast<uint32_t>(static_cast<size_t>(dst_row_bytes) / px_bytes);
-                zero_copy = true;
+        (static_cast<size_t>(dst_row_bytes) % px_bytes) == 0U) {
+        uintptr_t addr = reinterpret_cast<uintptr_t>(dst_base);
+        size_t page_off = addr & (page_sz - 1U);
+        if ((page_off % px_bytes) == 0U) {
+            size_t span_bytes = static_cast<size_t>(dst_h - 1U) * static_cast<size_t>(dst_row_bytes) + packed_row_bytes;
+            size_t total_span = page_off + span_bytes;
+            size_t aligned_bytes = (total_span + page_sz - 1U) & ~(page_sz - 1U);
+            size_t msz = (page_off == 0U) ? ::malloc_size(dst_base) : 0U;
+            if ((page_off == 0U && aligned_bytes == span_bytes) || (msz >= aligned_bytes)) {
+                void *page_ptr = reinterpret_cast<void *>(addr - page_off);
+                out_mtl_buf = [ctx.device newBufferWithBytesNoCopy:page_ptr
+                                                            length:aligned_bytes
+                                                           options:MTLResourceStorageModeShared
+                                                       deallocator:nil];
+                if (out_mtl_buf != nil) {
+                    out_mtl_offset = page_off;
+                    dst_stride_px = static_cast<uint32_t>(static_cast<size_t>(dst_row_bytes) / px_bytes);
+                    zero_copy = true;
+                }
             }
         }
     }
@@ -1517,7 +1526,7 @@ static bool encode_and_run_metal_debayer(
     id<MTLComputePipelineState> pso = is_float32 ? ctx.pso_f32 : ctx.pso_u8;
     [enc setComputePipelineState:pso];
     [enc setBuffer:bayer_buf offset:0 atIndex:0];
-    [enc setBuffer:out_mtl_buf offset:0 atIndex:1];
+    [enc setBuffer:out_mtl_buf offset:out_mtl_offset atIndex:1];
     [enc setBytes:&p length:sizeof(p) atIndex:2];
     [enc setTexture:lut_tex atIndex:0];
     [enc setSamplerState:ctx.lut_sampler atIndex:0];
@@ -1530,7 +1539,26 @@ static bool encode_and_run_metal_debayer(
 
     if (!zero_copy) {
         const uint8_t *gpu_out = static_cast<const uint8_t *>([tls.dst_buf contents]);
-        if (dst_row_bytes == static_cast<int32_t>(packed_row_bytes)) {
+        if (dst_bytes >= (4U << 20) && dst_h >= 16U) {
+            const uint32_t kStrips = 8U;
+            const uint32_t rows_per = (dst_h + kStrips - 1U) / kStrips;
+            dispatch_apply(kStrips, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t si) {
+                uint32_t r0 = static_cast<uint32_t>(si) * rows_per;
+                if (r0 >= dst_h) return;
+                uint32_t r1 = std::min<uint32_t>(dst_h, r0 + rows_per);
+                if (dst_row_bytes == static_cast<int32_t>(packed_row_bytes)) {
+                    std::memcpy(dst_base + static_cast<size_t>(r0) * packed_row_bytes,
+                                gpu_out + static_cast<size_t>(r0) * packed_row_bytes,
+                                static_cast<size_t>(r1 - r0) * packed_row_bytes);
+                } else {
+                    for (uint32_t r = r0; r < r1; ++r) {
+                        std::memcpy(dst_base + static_cast<int64_t>(r) * dst_row_bytes,
+                                    gpu_out + static_cast<size_t>(r) * packed_row_bytes,
+                                    packed_row_bytes);
+                    }
+                }
+            });
+        } else if (dst_row_bytes == static_cast<int32_t>(packed_row_bytes)) {
             std::memcpy(dst_base, gpu_out, dst_bytes);
         } else {
             for (uint32_t r = 0; r < dst_h; ++r) {
@@ -1735,6 +1763,7 @@ static void build_fallback_preview_bayer(
     int                   previewW;
     int                   previewH;
     std::string           currentLutPath;
+    sraw::RawDecodeSettings initialSettings;
 }
 @property(nonatomic, assign) NSWindow        *window;
 @property(nonatomic, assign) NSImageView     *previewImageView;
@@ -1832,7 +1861,11 @@ static void build_fallback_preview_bayer(
 
 - (void)collectCurrentSettings:(sraw::RawDecodeSettings *)s {
     if (!s) return;
-    sraw::init_default_raw_settings(*s, self.asShotKelvin);
+    *s = initialSettings;
+    if (s->magic != sraw::kPrefsMagicSRWP) {
+        sraw::init_default_raw_settings(*s, self.asShotKelvin);
+    }
+    s->version            = 2U;
     s->color_space        = static_cast<uint32_t>([self.colorPopup indexOfSelectedItem]);
     s->exposure_ev        = static_cast<float>([self.expSlider doubleValue]);
     s->use_as_shot_wb     = ([self.asShotCheck state] == NSControlStateValueOn) ? 1U : 0U;
@@ -1854,6 +1887,9 @@ static void build_fallback_preview_bayer(
 
     sraw::RawDecodeSettings st{};
     [self collectCurrentSettings:&st];
+    if (st.target_iso == 0U && clipInfo.exposure_index >= 50U && clipInfo.exposure_index != clipInfo.iso) {
+        st.target_iso = clipInfo.exposure_index;
+    }
 
     uint32_t aw = clipInfo.active_w ? clipInfo.active_w : 4240U;
     uint32_t ah = clipInfo.active_h ? clipInfo.active_h : 2832U;
@@ -2055,6 +2091,7 @@ static void build_fallback_preview_bayer(
 
 - (void)onReset:(id)sender {
     (void)sender;
+    sraw::init_default_raw_settings(initialSettings, self.asShotKelvin);
     [self.colorPopup selectItemAtIndex:0];
     [self.expSlider setDoubleValue:0.0];
     [self.asShotCheck setState:NSControlStateValueOn];
@@ -2167,12 +2204,12 @@ bool metal_decode_and_debayer_to_bgra(
         static thread_local ThreadGpuBuffers tls;
         size_t bayer_bytes = static_cast<size_t>(width) * height * sizeof(uint16_t);
 
-        // 1. Check 8-slot process-wide GPU unpacked-Bayer LRU cache (0 disk I/O + 0 unpack on hit!)
+        // 1. Check 12-slot process-wide GPU unpacked-Bayer LRU cache (0 disk I/O + 0 unpack on hit!)
         if (bayer_cache_key != 0ULL) {
             id<MTLBuffer> cached_buf = nil;
             {
                 std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < MetalContext::kNumBayerSlots; ++i) {
                     if (ctx.bayer_slots[i].buf != nil &&
                         ctx.bayer_slots[i].key == bayer_cache_key &&
                         ctx.bayer_slots[i].width == width &&
@@ -2226,12 +2263,12 @@ bool metal_decode_and_debayer_to_bgra(
             is_float32, bottom_up, wb_premultiplied, settings, force_linear_709, clip_iso, tls);
         if (!ok) return false;
 
-        // 4. Publish completed GPU Bayer buffer into 8-slot LRU cache (safe against concurrent readers!)
+        // 4. Publish completed GPU Bayer buffer into 12-slot LRU cache (safe against concurrent readers!)
         if (bayer_cache_key != 0ULL) {
             std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
             int victim = 0;
             uint64_t oldest = UINT64_MAX;
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < MetalContext::kNumBayerSlots; ++i) {
                 if (ctx.bayer_slots[i].key == bayer_cache_key) {
                     victim = i;
                     break;
@@ -2240,6 +2277,103 @@ bool metal_decode_and_debayer_to_bgra(
                     victim = i;
                     break;
                 }
+                if (ctx.bayer_slots[i].last_use < oldest) {
+                    oldest = ctx.bayer_slots[i].last_use;
+                    victim = i;
+                }
+            }
+            ctx.bayer_slots[victim].buf      = unpacked_buf;
+            ctx.bayer_slots[victim].cap      = bayer_bytes;
+            ctx.bayer_slots[victim].key      = bayer_cache_key;
+            ctx.bayer_slots[victim].last_use = ++ctx.bayer_use_clock;
+            ctx.bayer_slots[victim].width    = width;
+            ctx.bayer_slots[victim].height   = height;
+        }
+        return true;
+    }
+}
+
+bool metal_prefetch_bayer_to_cache(
+    int fd,
+    uint64_t payload_file_off,
+    uint32_t payload_len,
+    uint32_t raw_fmt,
+    uint64_t bayer_cache_key,
+    uint32_t width,
+    uint32_t height)
+{
+    if (fd < 0 || payload_len == 0U || bayer_cache_key == 0ULL || width < 4U || height < 4U) return false;
+    if (raw_fmt == 7U && (width / 64U) > 128U) return false;
+    const MetalContext &ctx = metal_ctx();
+    if (!ctx.ok) return false;
+
+    size_t bayer_bytes = static_cast<size_t>(width) * height * sizeof(uint16_t);
+    int inflight_slot = -1;
+    {
+        std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
+        for (int i = 0; i < MetalContext::kNumBayerSlots; ++i) {
+            if (ctx.bayer_slots[i].buf != nil &&
+                ctx.bayer_slots[i].key == bayer_cache_key &&
+                ctx.bayer_slots[i].width == width &&
+                ctx.bayer_slots[i].height == height &&
+                ctx.bayer_slots[i].cap >= bayer_bytes) {
+                return true;
+            }
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (ctx.inflight_keys[i] == bayer_cache_key) return true;
+            if (inflight_slot < 0 && ctx.inflight_keys[i] == 0ULL) inflight_slot = i;
+        }
+        if (inflight_slot >= 0) ctx.inflight_keys[inflight_slot] = bayer_cache_key;
+    }
+    auto clear_inflight = [&]() {
+        if (inflight_slot >= 0) {
+            std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
+            if (ctx.inflight_keys[inflight_slot] == bayer_cache_key) {
+                ctx.inflight_keys[inflight_slot] = 0ULL;
+            }
+        }
+    };
+
+    @autoreleasepool {
+        static thread_local ThreadGpuBuffers tls;
+        if (!tls.comp_buf || tls.comp_cap < payload_len) {
+            size_t alloc_sz = std::max<size_t>(payload_len, 12212224U);
+            tls.comp_buf = [ctx.device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+            if (!tls.comp_buf) { tls.comp_cap = 0; clear_inflight(); return false; }
+            tls.comp_cap = alloc_sz;
+        }
+        if (!sraw::pread_exact(fd, [tls.comp_buf contents], payload_len, payload_file_off)) {
+            clear_inflight();
+            return false;
+        }
+
+        id<MTLBuffer> unpacked_buf = [ctx.device newBufferWithLength:bayer_bytes options:MTLResourceStorageModePrivate];
+        if (!unpacked_buf) { clear_inflight(); return false; }
+
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        if (!cmd || !encode_metal_unpack_commands(ctx, cmd, tls.comp_buf, payload_len, width, height, raw_fmt, unpacked_buf, tls)) {
+            clear_inflight();
+            return false;
+        }
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] != MTLCommandBufferStatusCompleted) {
+            clear_inflight();
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(ctx.bayer_cache_mu);
+            if (inflight_slot >= 0 && ctx.inflight_keys[inflight_slot] == bayer_cache_key) {
+                ctx.inflight_keys[inflight_slot] = 0ULL;
+                inflight_slot = -1;
+            }
+            int victim = 0;
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < MetalContext::kNumBayerSlots; ++i) {
+                if (ctx.bayer_slots[i].key == bayer_cache_key) { victim = i; break; }
+                if (ctx.bayer_slots[i].buf == nil) { victim = i; break; }
                 if (ctx.bayer_slots[i].last_use < oldest) {
                     oldest = ctx.bayer_slots[i].last_use;
                     victim = i;
@@ -2328,9 +2462,10 @@ bool show_source_settings_dialog(
             target.window = win;
             target.asShotKelvin = (clip.wb_kelvin >= 2000U && clip.wb_kelvin <= 12000U) ? clip.wb_kelvin : 5500U;
             target.outcome = NSModalResponseCancel;
-            target->clipFilePath = (clip_file_path && clip_file_path[0]) ? clip_file_path : "";
-            target->clipInfo     = clip;
-            target->autoColorMode = auto_detected_mode;
+            target->clipFilePath    = (clip_file_path && clip_file_path[0]) ? clip_file_path : "";
+            target->clipInfo        = clip;
+            target->autoColorMode   = auto_detected_mode;
+            target->initialSettings = *io_settings;
             if (io_settings->version >= 2U && io_settings->lut_path[0] != '\0') {
                 target->currentLutPath.assign(io_settings->lut_path,
                                               ::strnlen(io_settings->lut_path, sizeof(io_settings->lut_path)));
@@ -2366,9 +2501,13 @@ bool show_source_settings_dialog(
             if (clip.focal_length_x100 > 0U && clip.lens_model[0] == '\0') {
                 [lensMeta appendFormat:@"  •  %.1fmm", clip.focal_length_x100 / 100.0];
             }
-            NSString *isoStr = (clip.exposure_index >= 40U && clip.exposure_index != clip.iso)
-                ? [NSString stringWithFormat:@"ISO %u (%u EI)", clip.iso ? clip.iso : 800U, clip.exposure_index]
-                : [NSString stringWithFormat:@"ISO %u", clip.iso ? clip.iso : 800U];
+            uint32_t effBaseIso = clip.effective_base_iso();
+            uint32_t shotIso    = clip.iso ? clip.iso : effBaseIso;
+            NSString *isoStr = (clip.exposure_index >= 40U && clip.exposure_index != shotIso)
+                ? [NSString stringWithFormat:@"Base ISO %u (%u EI)", effBaseIso, clip.exposure_index]
+                : (shotIso != effBaseIso
+                       ? [NSString stringWithFormat:@"ISO %u (Base %u)", shotIso, effBaseIso]
+                       : [NSString stringWithFormat:@"Base ISO %u", effBaseIso]);
             NSString *sub = [NSString stringWithFormat:@"%@  •  %ux%u (%s)  •  %.3f fps  •  %@  •  %@  •  %u K (%s)  •  %s%@",
                              cname, clip.active_w, clip.active_h, fmt_name,
                              static_cast<double>(clip.fps_num) / std::max(1U, clip.fps_den),

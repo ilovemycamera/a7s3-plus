@@ -463,9 +463,19 @@ struct ClipInfo {
                (std::strncmp(gamma_equation, "rec2100-hlg", 11) == 0) ||
                (std::strncmp(gamma_equation, "hlg", 3) == 0);
     }
+    static uint32_t infer_dual_base_iso(uint32_t ref_iso, bool slog3, uint32_t lmode) {
+        if (lmode == 2U || lmode == 3U) {
+            return (ref_iso >= 12800U) ? 12800U : 800U;
+        }
+        if (slog3 || lmode == 1U) {
+            return (ref_iso >= 16000U) ? 16000U : 800U;
+        }
+        return (ref_iso >= 12800U) ? 12800U : 640U;
+    }
     uint32_t effective_base_iso() const {
         if (base_iso >= 40U && base_iso <= 512000U) return base_iso;
-        return (iso >= 40U && iso <= 512000U) ? iso : (is_slog3_clip() ? 800U : 640U);
+        uint32_t ref_iso = (iso >= 40U && iso <= 512000U) ? iso : (is_slog3_clip() ? 800U : 640U);
+        return infer_dual_base_iso(ref_iso, is_slog3_clip(), log_mode);
     }
     uint32_t effective_exposure_index() const {
         if (exposure_index >= 40U && exposure_index <= 512000U) return exposure_index;
@@ -1278,7 +1288,9 @@ static inline void enrich_clip_info_from_companion_sony_media(
     if (got_any) {
         info.has_ext_meta        = true;
         info.from_companion_rtmd = true;
-        if (info.base_iso == 0U) info.base_iso = info.iso;
+        if (info.base_iso == 0U) {
+            info.base_iso = ClipInfo::infer_dual_base_iso(info.iso, info.is_slog3_clip(), info.log_mode);
+        }
         if (info.exposure_index == 0U) info.exposure_index = info.iso;
     }
 }
@@ -1596,7 +1608,16 @@ static inline bool parse_sraw_clip(int fd, const std::string &sraw_path, ClipInf
         }
     }
 
-    // 4. For Sony CAMLV clips shot in camera AWB (wb_kelvin == 5500 default without explicit-WB bit 3),
+    // 4. Always bake native Sony IMX510 Dual Base ISO (640/12800 Normal, 800/12800 Cine EI, 800/16000 Flex S-Log3)
+    //    even on legacy pre-v1.5.0 clips or standalone takes without companion RTMD.
+    if (info.base_iso == 0U) {
+        info.base_iso = ClipInfo::infer_dual_base_iso(info.iso, info.is_slog3_clip(), info.log_mode);
+    }
+    if (info.exposure_index == 0U) {
+        info.exposure_index = info.iso;
+    }
+
+    // 5. For Sony CAMLV clips shot in camera AWB (wb_kelvin == 5500 default without explicit-WB bit 3),
     //    compute a 100% clip-constant Planckian Auto-WB once at clip open (zero frame-to-frame WB drift).
     if ((info.color_hint & 1U) != 0U && (info.color_hint & 8U) == 0U && info.wb_kelvin == 5500U) {
         info.wb_kelvin = estimate_camlv_clip_awb_kelvin(fd, info);
@@ -3887,7 +3908,8 @@ static inline bool read_wav_planar_f32(
     int64_t start_frame,
     int64_t num_frames,
     float **out_channels,
-    uint32_t num_out_ch)
+    uint32_t num_out_ch,
+    int opt_open_fd = -1)
 {
     if (!out_channels || num_frames <= 0 || num_out_ch == 0) return true;
     for (uint32_t c = 0; c < num_out_ch; ++c) {
@@ -3906,14 +3928,15 @@ static inline bool read_wav_planar_f32(
     int64_t to_read = std::min<int64_t>(num_frames - skip_lead, avail);
     if (to_read <= 0) return true;
 
-    int fd = ::open(wav.path.c_str(), O_RDONLY);
+    const bool owns_fd = (opt_open_fd < 0);
+    int fd = owns_fd ? ::open(wav.path.c_str(), O_RDONLY) : opt_open_fd;
     if (fd < 0) return false;
 
     size_t raw_bytes = static_cast<size_t>(to_read) * wav.block_align;
     std::vector<uint8_t> tmp(raw_bytes);
     uint64_t byte_off = wav.data_offset + static_cast<uint64_t>(start_frame) * wav.block_align;
     bool ok = pread_exact(fd, tmp.data(), raw_bytes, byte_off);
-    ::close(fd);
+    if (owns_fd) ::close(fd);
     if (!ok) return false;
 
     uint32_t ch_lim = std::min<uint32_t>(num_out_ch, wav.channels);
@@ -3952,7 +3975,8 @@ static inline bool read_mp4_planar_f32(
     int64_t start_frame,
     int64_t num_frames,
     float **out_channels,
-    uint32_t num_out_ch)
+    uint32_t num_out_ch,
+    int opt_open_fd = -1)
 {
     if (!out_channels || num_frames <= 0 || num_out_ch == 0) return true;
     for (uint32_t c = 0; c < num_out_ch; ++c) {
@@ -3971,7 +3995,8 @@ static inline bool read_mp4_planar_f32(
     int64_t to_read = std::min<int64_t>(num_frames - skip_lead, avail);
     if (to_read <= 0) return true;
 
-    int fd = ::open(mp4.path.c_str(), O_RDONLY);
+    const bool owns_fd = (opt_open_fd < 0);
+    int fd = owns_fd ? ::open(mp4.path.c_str(), O_RDONLY) : opt_open_fd;
     if (fd < 0) return false;
 
     uint64_t cur_pos = static_cast<uint64_t>(start_frame);
@@ -4002,7 +4027,7 @@ static inline bool read_mp4_planar_f32(
         size_t sub_bytes = static_cast<size_t>(sub_cnt) * mp4.block_align;
         tmp.resize(sub_bytes);
         if (!pread_exact(fd, tmp.data(), sub_bytes, it->file_offset + sub_off * mp4.block_align)) {
-            ::close(fd);
+            if (owns_fd) ::close(fd);
             return false;
         }
         for (uint64_t i = 0; i < sub_cnt; ++i) {
@@ -4028,7 +4053,7 @@ static inline bool read_mp4_planar_f32(
         dst_cursor += static_cast<int64_t>(sub_cnt);
         cur_pos += sub_cnt;
     }
-    ::close(fd);
+    if (owns_fd) ::close(fd);
     return true;
 }
 
@@ -4040,13 +4065,14 @@ static inline bool read_clip_audio_planar_f32(
     int64_t start_frame,
     int64_t num_frames,
     float **out_channels,
-    uint32_t num_out_ch)
+    uint32_t num_out_ch,
+    int opt_companion_fd = -1)
 {
     if (!clip.has_embedded_audio()) {
         if (clip.wav.valid) {
-            return read_wav_planar_f32(clip.wav, start_frame, num_frames, out_channels, num_out_ch);
+            return read_wav_planar_f32(clip.wav, start_frame, num_frames, out_channels, num_out_ch, opt_companion_fd);
         }
-        return read_mp4_planar_f32(clip.mp4_aud, start_frame, num_frames, out_channels, num_out_ch);
+        return read_mp4_planar_f32(clip.mp4_aud, start_frame, num_frames, out_channels, num_out_ch, opt_companion_fd);
     }
     if (!out_channels || num_frames <= 0 || num_out_ch == 0) return true;
     for (uint32_t c = 0; c < num_out_ch; ++c) {

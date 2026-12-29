@@ -434,7 +434,8 @@ static DfApi   g_df;
 static SenDmaTransferFn g_sen_dma_transfer = 0;
 
 static void ensure_apis_resolved(void) {
-    if (!g_sen_dma_transfer && g_host_ready) {
+    if (!g_host_ready || !g_host.find_module_base) return;
+    if (!g_sen_dma_transfer) {
         uint64_t sb = g_host.find_module_base("libsencore.so");
         if (sb) {
             g_sen_dma_transfer = (SenDmaTransferFn)(sb + 0x013d90ULL);
@@ -963,6 +964,16 @@ static int query_live_camera_fps(uint32_t *out_num, uint32_t *out_den, int *out_
     return 0;
 }
 
+static inline uint32_t infer_a7s3_dual_base_iso(uint32_t hw_iso, int is_slog3, uint32_t log_mode) {
+    if (log_mode == 2U || log_mode == 3U) {
+        return (hw_iso >= 6400U) ? 12800U : 800U;
+    }
+    if (is_slog3 || log_mode == 1U) {
+        return (hw_iso >= 16000U) ? 16000U : 800U;
+    }
+    return (hw_iso >= 12800U) ? 12800U : 640U;
+}
+
 static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
     LiveCamMeta m;
     sraw_zero(&m, sizeof(m));
@@ -1021,11 +1032,7 @@ static LiveCamMeta query_live_camera_meta(uint32_t fps_num, uint32_t fps_den) {
         } else {
             m.iso            = hw_iso;
             m.exposure_index = hw_iso;
-            if (m.is_slog3) {
-                m.base_iso = (hw_iso >= 16000U) ? 16000U : 800U;
-            } else {
-                m.base_iso = (hw_iso >= 12800U) ? 12800U : 640U;
-            }
+            m.base_iso       = infer_a7s3_dual_base_iso(hw_iso, m.is_slog3, lm);
         }
 
         // 2. Shutter Angle / Shutter Speed resolution
@@ -2172,7 +2179,7 @@ static void stamp_sraw_from_companion_media(const char *sraw_path) {
     }
 
     if (got_any) {
-        if (meta.base_iso == 0U) meta.base_iso = meta.iso;
+        if (meta.base_iso == 0U) meta.base_iso = infer_a7s3_dual_base_iso(meta.iso, meta.is_slog3, meta.log_mode);
         if (meta.exposure_index == 0U) meta.exposure_index = meta.iso;
         put_u32_le(hdr_buf + 88U, compute_color_hint_flags(&meta));
         if (ltc_bcd != 0U) {
@@ -2342,8 +2349,9 @@ struct RecSession {
     uint64_t clip_uid;
 
     // Ring buffer (power-of-two or modulo multiple of 4 MiB)
-    uint8_t *ring_mem;
-    uint64_t ring_bytes;
+    uint8_t          *ring_mem;
+    uint64_t          ring_bytes;
+    volatile uint64_t ring_prefaulted;
     volatile uint64_t write_pos;
     volatile uint64_t disk_pos;
     volatile int      capture_done;
@@ -3711,8 +3719,17 @@ static void *sraw_writer_thread(void *arg) {
     RecSession *ctx = (RecSession *)arg;
     uint64_t t_rate0 = now_ns();
     uint64_t bytes_rate0 = 0ULL;
+    const uint64_t kPrefaultStep = 8ULL * 1024ULL * 1024ULL;
 
     for (;;) {
+        uint64_t pf = ctx->ring_prefaulted;
+        if (pf < ctx->ring_bytes) {
+            uint64_t chunk = ((ctx->ring_bytes - pf) > kPrefaultStep) ? kPrefaultStep : (ctx->ring_bytes - pf);
+            prefault_anon_pages(ctx->ring_mem + pf, chunk);
+            __sync_synchronize();
+            ctx->ring_prefaulted = pf + chunk;
+        }
+
         uint64_t wp = ctx->write_pos;
         uint64_t dp = ctx->disk_pos;
         uint64_t avail = (wp >= dp) ? (wp - dp) : 0ULL;
@@ -4006,12 +4023,16 @@ static void *sraw_session_thread(void *) {
         ctx->aud_cap = aud_cap;
     }
 
-    // Pre-fault anonymous ring/index/audio pages during ARMING so VSYNC capture experiences 0 minor page-fault stalls!
-    prefault_anon_pages(ctx->ring_mem, ctx->ring_bytes);
+    // Pre-fault only the initial 8 MiB of ring_mem during ARMING (< 20 ms latency so Frame 0 starts in lockstep
+    // with simultaneous Cxxxx.MP4!) while sraw_writer_thread progressively pre-faults the remaining 60 MiB ahead!
+    const uint64_t kInitialRingPrefault = 8ULL * 1024ULL * 1024ULL;
+    uint64_t init_pf = (ctx->ring_bytes < kInitialRingPrefault) ? ctx->ring_bytes : kInitialRingPrefault;
+    prefault_anon_pages(ctx->ring_mem, init_pf);
+    ctx->ring_prefaulted = init_pf;
     prefault_anon_pages(ctx->idx_entries, (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes);
     if (lt_row_mr > 0 && (uint64_t)lt_row_mr < 0xfffffffffffff000ULL) prefault_anon_pages(ctx->lt_row_buf, ctx->lt_row_buf_bytes);
     if (ctx->aud_idx_entries) prefault_anon_pages(ctx->aud_idx_entries, (uint64_t)kSrawMaxIndexFrames * kSrawIndxEntryBytes);
-    if (ctx->aud_buf) prefault_anon_pages(ctx->aud_buf, ctx->aud_cap);
+    if (ctx->aud_buf) prefault_anon_pages(ctx->aud_buf, (ctx->aud_cap < 2097152U) ? ctx->aud_cap : 2097152U);
 
     // Read Sony local clock for SMPTE timecode, BWF TimeReference, and clip timestamp
     LocalTime ltm;
@@ -4183,10 +4204,27 @@ static void *sraw_session_thread(void *) {
     uint64_t last_hud_ns = g_rec_start_ns;
     int dmm_buf_toggle = 0;
     uint32_t lt_seq = 0U;
+    uint32_t nom_fps_int = (ctx->fps_den > 0U) ? (ctx->fps_num / ctx->fps_den) : 25U;
     uint64_t target_period_ns = (ctx->have_hw_fps && !ctx->is_sq_mode && ctx->fps_num > 0U)
                                     ? ((1000000000ULL * (uint64_t)ctx->fps_den) / (uint64_t)ctx->fps_num)
                                     : 0ULL;
-    uint64_t next_target_ns = 0ULL;
+    uint64_t vsync_period_ns = (nom_fps_int >= 95U)
+                                   ? ((ctx->fps_den == 1001U) ? 8341667ULL : 10000000ULL)
+                                   : ((ctx->fps_den == 1001U) ? 16683333ULL : 20000000ULL);
+    uint64_t last_live_edge_ns = 0ULL;
+    uint64_t last_trig_ns      = 0ULL;
+    int      last_trig_slot    = -1;
+    int      just_captured     = 0;
+    uint64_t cadence_origin_ns = 0ULL;
+    uint64_t cadence_step      = 0ULL;
+
+    auto compute_cadence_target = [](uint64_t origin_ns, uint64_t step, uint32_t fnum, uint32_t fden) -> uint64_t {
+        if (fnum == 0U) return origin_ns;
+        uint64_t prod = step * (uint64_t)fden;
+        uint64_t q    = prod / (uint64_t)fnum;
+        uint64_t r    = prod % (uint64_t)fnum;
+        return origin_ns + q * 1000000000ULL + (r * 1000000000ULL) / (uint64_t)fnum;
+    };
 
     while (!g_stop_requested && ctx->writer_err == 0) {
         // Stop automatically if user leaves Movie mode (cur_sys != 3) or libmpr.so closes MP4
@@ -4204,54 +4242,141 @@ static void *sraw_session_thread(void *) {
         }
 
         int triggered = -1;
-        for (int s = 0; s < (dual_slot ? 2 : 1); ++s) {
-            g_host.inv_dcache(probe_va, kProbeBytes);
-            if (fast_cp_read(dma_fd, direct_dma, slot_dma[s], probe_pa, kProbeBytes) == 0) {
+        uint64_t trig_ns = 0ULL;
+
+        // Post-encode dual-slot resync: DMA + NEON (~27 ms) often spans 1 intermediate 50/59.94 Hz VSYNC.
+        // Reconcile both ping-pong slot hashes using the true VSYNC period instead of a stale post-encode timestamp!
+        if (just_captured && dual_slot && last_trig_slot >= 0) {
+            just_captured = 0;
+            uint64_t cur_h[2] = { prev_head[0], prev_head[1] };
+            for (int s = 0; s < 2; ++s) {
                 g_host.inv_dcache(probe_va, kProbeBytes);
-                uint64_t h = fnv1a_64(probe_va, kProbeBytes);
-                if (h != prev_head[s]) {
-                    prev_head[s] = h;
-                    triggered = s;
-                    break;
+                if (fast_cp_read(dma_fd, direct_dma, slot_dma[s], probe_pa, kProbeBytes) == 0) {
+                    g_host.inv_dcache(probe_va, kProbeBytes);
+                    cur_h[s] = fnv1a_64(probe_va, kProbeBytes);
+                }
+            }
+            int prev_read_slot = 1 - last_trig_slot;
+            int chg_read = (cur_h[prev_read_slot] != prev_head[prev_read_slot]) ? 1 : 0;
+            int chg_trig = (cur_h[last_trig_slot] != prev_head[last_trig_slot]) ? 1 : 0;
+            if (chg_read && !chg_trig) {
+                // Exactly 1 VSYNC elapsed while encoding: CP finished last_trig_slot and is now writing prev_read_slot
+                prev_head[prev_read_slot] = cur_h[prev_read_slot];
+                uint64_t now_chk = now_ns();
+                uint64_t est_ns  = last_trig_ns + vsync_period_ns;
+                if (est_ns > now_chk) est_ns = now_chk;
+                triggered         = prev_read_slot;
+                trig_ns           = est_ns;
+                last_trig_slot    = triggered;
+                last_trig_ns      = est_ns;
+                last_live_edge_ns = 0ULL;
+            } else if (chg_read && chg_trig) {
+                uint64_t now_chk = now_ns();
+                if (now_chk < last_trig_ns + vsync_period_ns + (vsync_period_ns >> 1)) {
+                    // < 1.5 VSYNCs elapsed: last_trig_slot merely settled row 0; exactly 1 VSYNC occurred
+                    prev_head[0]      = cur_h[0];
+                    prev_head[1]      = cur_h[1];
+                    uint64_t est_ns   = last_trig_ns + vsync_period_ns;
+                    if (est_ns > now_chk) est_ns = now_chk;
+                    triggered         = prev_read_slot;
+                    trig_ns           = est_ns;
+                    last_trig_slot    = triggered;
+                    last_trig_ns      = est_ns;
+                    last_live_edge_ns = 0ULL;
+                } else {
+                    // >= 2 VSYNCs elapsed while encoding: update both hashes and recover the 2-VSYNC frame if due
+                    prev_head[0]      = cur_h[0];
+                    prev_head[1]      = cur_h[1];
+                    last_live_edge_ns = 0ULL;
+                    uint64_t nv = (vsync_period_ns > 0ULL)
+                                      ? ((now_chk - last_trig_ns + (vsync_period_ns >> 2)) / vsync_period_ns)
+                                      : 2ULL;
+                    if (nv == 2ULL) {
+                        uint64_t est_ns = last_trig_ns + 2ULL * vsync_period_ns;
+                        if (est_ns > now_chk) est_ns = now_chk;
+                        triggered    = last_trig_slot; // CP wrapped back to last_trig_slot -> prev_read_slot just finished!
+                        trig_ns      = est_ns;
+                        last_trig_ns = est_ns;
+                    } else {
+                        continue;
+                    }
+                }
+            } else if (!chg_read && chg_trig) {
+                prev_head[last_trig_slot] = cur_h[last_trig_slot];
+                last_live_edge_ns         = 0ULL;
+            }
+        }
+
+        if (triggered < 0) {
+            int first_s = (dual_slot && last_trig_slot >= 0) ? (1 - last_trig_slot) : 0;
+            for (int step_s = 0; step_s < (dual_slot ? 2 : 1); ++step_s) {
+                int s = dual_slot ? ((first_s + step_s) & 1) : 0;
+                g_host.inv_dcache(probe_va, kProbeBytes);
+                if (fast_cp_read(dma_fd, direct_dma, slot_dma[s], probe_pa, kProbeBytes) == 0) {
+                    g_host.inv_dcache(probe_va, kProbeBytes);
+                    uint64_t h = fnv1a_64(probe_va, kProbeBytes);
+                    if (h != prev_head[s]) {
+                        uint64_t edge_ns = now_ns();
+                        prev_head[s] = h;
+                        triggered    = s;
+                        trig_ns      = edge_ns;
+                        if (last_live_edge_ns != 0ULL && edge_ns > last_live_edge_ns) {
+                            uint64_t dt_edge = edge_ns - last_live_edge_ns;
+                            if (dt_edge >= 7500000ULL && dt_edge <= 46000000ULL) {
+                                vsync_period_ns = (vsync_period_ns * 3ULL + dt_edge + 2ULL) >> 2;
+                            }
+                        }
+                        last_live_edge_ns = edge_ns;
+                        last_trig_slot    = s;
+                        last_trig_ns      = edge_ns;
+                        // Refresh the completed opposite slot hash (6 us) and re-latch settled row-0 hash on slot[s]
+                        if (dual_slot) {
+                            int other = 1 - s;
+                            g_host.inv_dcache(probe_va, kProbeBytes);
+                            if (fast_cp_read(dma_fd, direct_dma, slot_dma[other], probe_pa, kProbeBytes) == 0) {
+                                g_host.inv_dcache(probe_va, kProbeBytes);
+                                prev_head[other] = fnv1a_64(probe_va, kProbeBytes);
+                            }
+                            g_host.inv_dcache(probe_va, kProbeBytes);
+                            if (fast_cp_read(dma_fd, direct_dma, slot_dma[s], probe_pa, kProbeBytes) == 0) {
+                                g_host.inv_dcache(probe_va, kProbeBytes);
+                                prev_head[s] = fnv1a_64(probe_va, kProbeBytes);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         }
 
         if (triggered < 0) {
-            sleep_us(450U);
+            sleep_us(350U);
             continue;
         }
 
-        // Phase-locked VSYNC cadence gate: decimates 50/59.94 Hz live-view VSYNCs down to exact Base Recording FPS
-        uint64_t trig_ns = now_ns();
-        if (target_period_ns >= 15000000ULL && next_target_ns != 0ULL &&
-            trig_ns + (target_period_ns * 3ULL) / 10ULL < next_target_ns) {
-            continue;
-        }
-
-        // CP just started writing slot[triggered] -> read_slot = (1 - triggered) just completed!
-        int read_slot = dual_slot ? (1 - triggered) : 0;
-        uint64_t pre_read_hash = prev_head[read_slot];
-        if (dual_slot) {
-            g_host.inv_dcache(probe_va, kProbeBytes);
-            if (fast_cp_read(dma_fd, direct_dma, slot_dma[read_slot], probe_pa, kProbeBytes) == 0) {
-                g_host.inv_dcache(probe_va, kProbeBytes);
-                uint64_t h_other = fnv1a_64(probe_va, kProbeBytes);
-                if (h_other != pre_read_hash) {
-                    // >1 VSYNC hiccup: resync both slots cleanly instead of reading a live slot
-                    prev_head[read_slot] = h_other;
+        // Drift-free phase-locked VSYNC cadence gate: decimates 50/59.94/120 Hz VSYNCs to exact Base Recording FPS
+        if (target_period_ns >= 15000000ULL) {
+            if (cadence_step == 0ULL) {
+                cadence_origin_ns = trig_ns;
+                cadence_step      = 1ULL;
+            } else {
+                uint64_t next_target_ns = compute_cadence_target(cadence_origin_ns, cadence_step, ctx->fps_num, ctx->fps_den);
+                uint64_t gate_margin_ns = (vsync_period_ns * 5ULL) >> 3; // 0.625 * T_vsync centers 2:2 and 3:2 pulldown windows
+                if (trig_ns + gate_margin_ns < next_target_ns) {
                     continue;
+                }
+                if (trig_ns > next_target_ns + target_period_ns * 3ULL) {
+                    cadence_origin_ns = trig_ns;
+                    cadence_step      = 1ULL;
+                } else {
+                    ++cadence_step;
                 }
             }
         }
 
-        if (target_period_ns >= 15000000ULL) {
-            if (next_target_ns == 0ULL || trig_ns > next_target_ns + target_period_ns * 2ULL) {
-                next_target_ns = trig_ns + target_period_ns;
-            } else {
-                next_target_ns += target_period_ns;
-            }
-        }
+        // CP is actively writing slot[triggered] -> read_slot = (1 - triggered) holds the completed frame!
+        int read_slot = dual_slot ? (1 - triggered) : 0;
+        uint64_t pre_read_hash = prev_head[read_slot];
 
         // Stream any newly arrived 48 kHz stereo PCM audio into the sequential .SRAW ring before checking video space
         flush_pending_audio_to_sraw_ring(ctx);
@@ -4263,6 +4388,16 @@ static void *sraw_session_thread(void *) {
             ++g_ring_drops;
             continue;
         }
+        // Guard: if write_pos ever catches up to background pre-faulting on burst startup, fault 8 MiB ahead
+        uint64_t pf_cur = ctx->ring_prefaulted;
+        if (pf_cur < ctx->ring_bytes && ctx->write_pos + rec_bytes + 4194304ULL > pf_cur) {
+            const uint64_t kStep = 8ULL * 1024ULL * 1024ULL;
+            uint64_t chunk = ((ctx->ring_bytes - pf_cur) > kStep) ? kStep : (ctx->ring_bytes - pf_cur);
+            prefault_anon_pages(ctx->ring_mem + pf_cur, chunk);
+            __sync_synchronize();
+            ctx->ring_prefaulted = pf_cur + chunk;
+        }
+        just_captured = 1;
 
         if ((ctx->idx_count & 7U) == 0U) {
             live_meta = query_live_camera_meta(ctx->fps_num, ctx->fps_den);

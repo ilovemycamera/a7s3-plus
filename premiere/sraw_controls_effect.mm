@@ -48,7 +48,7 @@
 
 #define SRAW_FX_MAJOR_VERSION 1
 #define SRAW_FX_MINOR_VERSION 5
-#define SRAW_FX_BUG_VERSION   0
+#define SRAW_FX_BUG_VERSION   1
 #define SRAW_FX_STAGE_VERSION PF_Stage_RELEASE
 #define SRAW_FX_BUILD_VERSION 0
 
@@ -65,7 +65,7 @@ static constexpr PF_OutFlags2 kSrawGlobalOutFlags2 =
 namespace {
 
 static constexpr uint32_t kIsoTable[] = {
-    0U,      // 1: As Shot
+    0U,      // 1: As Shot (Baked Base / Camera ISO)
     80U,     // 2
     100U,    // 3
     160U,    // 4
@@ -79,15 +79,16 @@ static constexpr uint32_t kIsoTable[] = {
     2500U,   // 12
     3200U,   // 13
     6400U,   // 14
-    12800U,  // 15 (High Base)
-    25600U,  // 16
-    51200U,  // 17
-    102400U  // 18
+    12800U,  // 15 (Dual-Base High)
+    16000U,  // 16 (S-Log3 High Base)
+    25600U,  // 17
+    51200U,  // 18
+    102400U  // 19
 };
 static constexpr int kNumIsoChoices = static_cast<int>(sizeof(kIsoTable) / sizeof(kIsoTable[0]));
 
 static constexpr const char *kIsoMenuStr =
-    "As Shot (Camera ISO)|"
+    "As Shot (Baked Base / Camera ISO)|"
     "ISO 80|"
     "ISO 100|"
     "ISO 160|"
@@ -101,23 +102,26 @@ static constexpr const char *kIsoMenuStr =
     "ISO 2500|"
     "ISO 3200|"
     "ISO 6400|"
-    "ISO 12800 (High Base)|"
+    "ISO 12800 (Dual-Base High)|"
+    "ISO 16000 (S-Log3 High Base)|"
     "ISO 25600|"
     "ISO 51200|"
     "ISO 102400";
 
 #ifndef SRAW_SOURCE_SETTINGS_MODE
 static constexpr uint32_t kBaseIsoTable[] = {
-    640U,   // 1: ISO 640 (Base Normal / PP Off)
-    800U,   // 2: ISO 800 (Base S-Log3)
-    1600U,  // 3
-    3200U,  // 4
-    12800U, // 5: ISO 12800 (High BaseNormal)
-    16000U  // 6: ISO 16000 (High Base S-Log3)
+    0U,     // 1: Auto (Baked From SRAW: 640 / 800)
+    640U,   // 2: ISO 640 (Base Normal / PP Off)
+    800U,   // 3: ISO 800 (Base S-Log3 / Cine EI)
+    1600U,  // 4
+    3200U,  // 5
+    12800U, // 6: ISO 12800 (Dual-Base High)
+    16000U  // 7: ISO 16000 (S-Log3 Flexible High Base)
 };
 static constexpr int kNumBaseIsoChoices = static_cast<int>(sizeof(kBaseIsoTable) / sizeof(kBaseIsoTable[0]));
 
 static constexpr const char *kBaseIsoMenuStr =
+    "Auto (Baked From SRAW: 640 / 800)|"
     "ISO 640 (Base Normal)|"
     "ISO 800 (Base S-Log3)|"
     "ISO 1600|"
@@ -176,7 +180,7 @@ struct SrawEffectSeqData {
     uint32_t is_slog3       = 0U;
     uint32_t raw_fmt        = 7U;
     uint32_t initialized    = 0U;
-    uint32_t reserved       = 0U;
+    uint32_t clip_base_iso  = 0U;          // Native Sony Dual Base ISO (640 / 800 / 12800 / 16000)
     char     clip_path[1024] = {0};
     char     lut_path[256]   = {0};
 };
@@ -463,6 +467,35 @@ static PF_Err ParamsSetup(
     return PF_Err_NONE;
 }
 
+#ifdef SRAW_SOURCE_SETTINGS_MODE
+static bool query_source_clip_metadata(PF_InData *in_data, SrawEffectSeqData *seq) {
+    if (!in_data || !seq || in_data->appl_id != 'PrMr' || !in_data->pica_basicP) return false;
+    const void *ssRaw = nullptr;
+    if (in_data->pica_basicP->AcquireSuite(kPFSourceSettingsSuite, kPFSourceSettingsSuiteVersion2, &ssRaw) != kSPNoError &&
+        in_data->pica_basicP->AcquireSuite(kPFSourceSettingsSuite, kPFSourceSettingsSuiteVersion1, &ssRaw) != kSPNoError) {
+        return false;
+    }
+    bool got = false;
+    auto *ss = reinterpret_cast<const PF_SourceSettingsSuite *>(ssRaw);
+    if (ss && ss->PerformSourceSettingsCommand) {
+        sraw::SourceSettingsCommandPacket pkt{};
+        if (ss->PerformSourceSettingsCommand(in_data->effect_ref, &pkt, sizeof(pkt)) == PF_Err_NONE &&
+            pkt.magic == sraw::kSourceCmdMagic) {
+            seq->clip_wb_kelvin = (pkt.clip_wb_kelvin >= 2000U && pkt.clip_wb_kelvin <= 12000U) ? pkt.clip_wb_kelvin : 5500U;
+            seq->is_slog3       = pkt.is_slog3;
+            seq->clip_base_iso  = pkt.clip_base_iso ? pkt.clip_base_iso : (pkt.is_slog3 ? 800U : 640U);
+            seq->clip_iso       = pkt.clip_exposure_index ? pkt.clip_exposure_index : (pkt.clip_iso ? pkt.clip_iso : seq->clip_base_iso);
+            seq->raw_fmt        = pkt.raw_fmt;
+            seq->initialized    = 1U;
+            std::strncpy(seq->clip_path, pkt.clip_path, sizeof(seq->clip_path) - 1U);
+            got = true;
+        }
+    }
+    in_data->pica_basicP->ReleaseSuite(kPFSourceSettingsSuite, kPFSourceSettingsSuiteVersion2);
+    return got;
+}
+#endif
+
 static PF_Err SequenceSetup(
     PF_InData *in_data,
     PF_OutData *out_data,
@@ -474,28 +507,10 @@ static PF_Err SequenceSetup(
     if (seq) {
         *seq = SrawEffectSeqData{};
 #ifdef SRAW_SOURCE_SETTINGS_MODE
-        if (in_data && in_data->appl_id == 'PrMr' && in_data->pica_basicP) {
-            const void *ssRaw = nullptr;
-            if (in_data->pica_basicP->AcquireSuite(kPFSourceSettingsSuite, kPFSourceSettingsSuiteVersion2, &ssRaw) == kSPNoError ||
-                in_data->pica_basicP->AcquireSuite(kPFSourceSettingsSuite, kPFSourceSettingsSuiteVersion1, &ssRaw) == kSPNoError) {
-                auto *ss = reinterpret_cast<const PF_SourceSettingsSuite *>(ssRaw);
-                if (ss && ss->PerformSourceSettingsCommand) {
-                    sraw::SourceSettingsCommandPacket pkt{};
-                    if (ss->PerformSourceSettingsCommand(in_data->effect_ref, &pkt, sizeof(pkt)) == PF_Err_NONE &&
-                        pkt.magic == sraw::kSourceCmdMagic) {
-                        seq->clip_wb_kelvin = (pkt.clip_wb_kelvin >= 2000U && pkt.clip_wb_kelvin <= 12000U) ? pkt.clip_wb_kelvin : 5500U;
-                        seq->clip_iso       = pkt.clip_iso ? pkt.clip_iso : 800U;
-                        seq->is_slog3       = pkt.is_slog3;
-                        seq->raw_fmt        = pkt.raw_fmt;
-                        seq->initialized    = 1U;
-                        std::strncpy(seq->clip_path, pkt.clip_path, sizeof(seq->clip_path) - 1U);
-                        if (params && params[PARAM_WB_KELVIN]) {
-                            params[PARAM_WB_KELVIN]->u.fs_d.value = static_cast<PF_FpLong>(seq->clip_wb_kelvin);
-                            params[PARAM_WB_KELVIN]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
-                        }
-                    }
-                }
-                in_data->pica_basicP->ReleaseSuite(kPFSourceSettingsSuite, kPFSourceSettingsSuiteVersion2);
+        if (query_source_clip_metadata(in_data, seq)) {
+            if (params && params[PARAM_WB_KELVIN]) {
+                params[PARAM_WB_KELVIN]->u.fs_d.value = static_cast<PF_FpLong>(seq->clip_wb_kelvin);
+                params[PARAM_WB_KELVIN]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
             }
         }
 #endif
@@ -554,6 +569,38 @@ static PF_Err UpdateParamsUI(
 
     bool lut_on = (params[PARAM_LUT_ENABLE]->u.bd.value != 0);
     set_disabled(PARAM_LUT_INTENSITY, !lut_on);
+
+#ifdef SRAW_SOURCE_SETTINGS_MODE
+    if (in_data->sequence_data) {
+        uint32_t base_iso = 0U, shot_iso = 0U, shot_wb_k = 0U;
+        SrawEffectSeqData *seq = lock_seq_data(in_data, in_data->sequence_data);
+        if (seq) {
+            if (seq->initialized == 0U || seq->clip_base_iso == 0U) {
+                (void)query_source_clip_metadata(in_data, seq);
+            }
+            base_iso = seq->clip_base_iso
+                           ? seq->clip_base_iso
+                           : sraw::ClipInfo::infer_dual_base_iso(seq->clip_iso, seq->is_slog3 != 0U, 0U);
+            shot_iso = seq->clip_iso ? seq->clip_iso : base_iso;
+            shot_wb_k = seq->clip_wb_kelvin;
+            unlock_seq_data(in_data, in_data->sequence_data);
+        }
+        if (base_iso > 0U && params[PARAM_TARGET_ISO]) {
+            PF_ParamDef iso_copy = *params[PARAM_TARGET_ISO];
+            if (shot_iso != base_iso) {
+                std::snprintf(iso_copy.PF_DEF_NAME, sizeof(iso_copy.PF_DEF_NAME), "ISO (Shot %u / Base %u)", shot_iso, base_iso);
+            } else {
+                std::snprintf(iso_copy.PF_DEF_NAME, sizeof(iso_copy.PF_DEF_NAME), "ISO (Baked Base %u)", base_iso);
+            }
+            pu->PF_UpdateParamUI(in_data->effect_ref, PARAM_TARGET_ISO, &iso_copy);
+        }
+        if (shot_wb_k >= 2000U && shot_wb_k <= 12000U && params[PARAM_WB_MODE]) {
+            PF_ParamDef wb_copy = *params[PARAM_WB_MODE];
+            std::snprintf(wb_copy.PF_DEF_NAME, sizeof(wb_copy.PF_DEF_NAME), "White Balance (%uK)", shot_wb_k);
+            pu->PF_UpdateParamUI(in_data->effect_ref, PARAM_WB_MODE, &wb_copy);
+        }
+    }
+#endif
 
     in_data->pica_basicP->ReleaseSuite(kPFParamUtilsSuite, kPFParamUtilsSuiteVersion3);
     (void)out_data;
@@ -716,6 +763,17 @@ static PF_Err UserChangedParam(
         if (sraw::show_source_settings_dialog(disp.c_str(), cpath.c_str(), ci, auto_m, &working)) {
             params[PARAM_COLOR_PROFILE]->u.pd.value = static_cast<A_long>(std::min<uint32_t>(working.color_space, 4U) + 1U);
             params[PARAM_COLOR_PROFILE]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+            int matched_iso_idx = 1;
+            if (working.target_iso >= 50U) {
+                for (int ii = 1; ii < kNumIsoChoices; ++ii) {
+                    if (kIsoTable[ii] == working.target_iso) {
+                        matched_iso_idx = ii + 1;
+                        break;
+                    }
+                }
+            }
+            params[PARAM_TARGET_ISO]->u.pd.value = matched_iso_idx;
+            params[PARAM_TARGET_ISO]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
             params[PARAM_EXPOSURE_EV]->u.fs_d.value = working.exposure_ev;
             params[PARAM_EXPOSURE_EV]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
             params[PARAM_WB_MODE]->u.pd.value = working.use_as_shot_wb ? 1 : 2;
@@ -726,6 +784,10 @@ static PF_Err UserChangedParam(
             params[PARAM_WB_TINT]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
             params[PARAM_HIGHLIGHT_REC]->u.fs_d.value = working.highlight_recovery * 100.0f;
             params[PARAM_HIGHLIGHT_REC]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+            params[PARAM_CONTRAST]->u.fs_d.value = working.contrast;
+            params[PARAM_CONTRAST]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+            params[PARAM_SATURATION]->u.fs_d.value = working.saturation;
+            params[PARAM_SATURATION]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
             params[PARAM_METAL_GPU]->u.bd.value = working.use_metal_gpu ? TRUE : FALSE;
             params[PARAM_METAL_GPU]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
             params[PARAM_LUT_ENABLE]->u.bd.value = working.lut_enabled ? TRUE : FALSE;
@@ -785,6 +847,10 @@ static PF_Err Render(
     int base_iso_idx = std::clamp<int>(params[PARAM_SHOT_BASE_ISO]->u.pd.value, 1, kNumBaseIsoChoices);
     int tgt_iso_idx  = std::clamp<int>(params[PARAM_TARGET_ISO]->u.pd.value, 1, kNumIsoChoices);
     uint32_t base_iso = kBaseIsoTable[base_iso_idx - 1];
+    if (base_iso == 0U) {
+        // Auto (Baked From SRAW): S-Log3 input transforms (2, 3) use Sony S-Log3 Base ISO 800; Rec.709 / S-Cinetone use Base ISO 640
+        base_iso = (xform == 2 || xform == 3) ? 800U : 640U;
+    }
     uint32_t tgt_iso  = kIsoTable[tgt_iso_idx - 1];
     float iso_gain    = (tgt_iso >= 50U && base_iso >= 50U) ? (static_cast<float>(tgt_iso) / static_cast<float>(base_iso)) : 1.0f;
 

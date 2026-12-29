@@ -24,6 +24,7 @@
 #include "sraw_source_cmd.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -35,10 +36,11 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #endif
 
 static constexpr csSDK_uint32 kSrawFileType = 'SRAW';
-static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1500;
+static constexpr csSDK_int32  kSrawPipelineCacheSalt = 0x1501;
 
 extern "C" DllExport PREMPLUGENTRY xImportEntry(
     csSDK_int32 selector,
@@ -127,15 +129,39 @@ static sraw::ColorOutputMode detect_color_mode(const std::string &path, const sr
     return sraw::COLOR_REC709_SCENE;
 }
 
+struct SharedFd {
+    int fd = -1;
+    explicit SharedFd(int f) : fd(f) {}
+    ~SharedFd() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    SharedFd(const SharedFd &) = delete;
+    SharedFd &operator=(const SharedFd &) = delete;
+};
+
+#ifdef __APPLE__
+static std::atomic<int> g_prefetch_inflight{0};
+
+static dispatch_queue_t sraw_prefetch_queue() {
+    static dispatch_queue_t q = dispatch_queue_create("org.a7s3plus.sraw.prefetch", DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+#endif
+
 struct SrawPrivateState {
-    std::string            path;
-    int                    fd = -1;
-    int64_t                mtime_sec = 0;
-    sraw::ClipInfo         clip;
-    sraw::ColorOutputMode  color_mode = sraw::COLOR_REC709_SCENE;
-    csSDK_int32            importer_id = 0;
-    PrAudioSample          audio_pos = 0;
-    std::mutex             io_mu;
+    std::string               path;
+    std::shared_ptr<SharedFd> sfd;
+    std::shared_ptr<SharedFd> companion_aud_sfd;
+    int64_t                   mtime_sec = 0;
+    sraw::ClipInfo            clip;
+    sraw::ColorOutputMode     color_mode = sraw::COLOR_REC709_SCENE;
+    csSDK_int32               importer_id = 0;
+    PrAudioSample             audio_pos = 0;
+    std::atomic<int64_t>      last_video_frame{-2};
+    std::mutex                io_mu;
 
     SPBasicSuite          *basic_suite = nullptr;
     PrSDKPPixCreatorSuite *ppix_creator = nullptr;
@@ -148,18 +174,36 @@ struct SrawPrivateState {
         release_suites();
     }
 
-    int ensure_fd() {
-        if (fd >= 0) return fd;
+    // Caller holds io_mu
+    int ensure_fd_locked() {
+        if (sfd && sfd->fd >= 0) return sfd->fd;
         if (path.empty()) return -1;
-        fd = ::open(path.c_str(), O_RDONLY);
-        return fd;
+        int nfd = ::open(path.c_str(), O_RDONLY);
+        if (nfd < 0) return -1;
+        sfd = std::make_shared<SharedFd>(nfd);
+        return nfd;
+    }
+
+    std::shared_ptr<SharedFd> acquire_shared_fd() {
+        std::lock_guard<std::mutex> lk(io_mu);
+        if (ensure_fd_locked() < 0) return nullptr;
+        return sfd;
+    }
+
+    std::shared_ptr<SharedFd> acquire_companion_audio_fd() {
+        std::lock_guard<std::mutex> lk(io_mu);
+        if (companion_aud_sfd && companion_aud_sfd->fd >= 0) return companion_aud_sfd;
+        const std::string &apath = clip.wav.valid ? clip.wav.path : (clip.mp4_aud.valid ? clip.mp4_aud.path : std::string{});
+        if (apath.empty()) return nullptr;
+        int afd = ::open(apath.c_str(), O_RDONLY);
+        if (afd < 0) return nullptr;
+        companion_aud_sfd = std::make_shared<SharedFd>(afd);
+        return companion_aud_sfd;
     }
 
     void close_fd() {
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
+        sfd.reset();
+        companion_aud_sfd.reset();
     }
 
     void acquire_suites(imStdParms *stdParms) {
@@ -334,13 +378,15 @@ static prMALError on_perform_source_settings_cmd(
         }
     }
 
-    pkt->magic          = sraw::kSourceCmdMagic;
-    pkt->clip_wb_kelvin = (ci.valid && ci.wb_kelvin >= 2000U && ci.wb_kelvin <= 12000U) ? ci.wb_kelvin : 5500U;
-    pkt->clip_iso       = (ci.valid && ci.iso > 0U) ? ci.iso : 800U;
-    pkt->is_slog3       = (ci.valid && ((ci.color_hint & 4U) != 0U)) ? 1U : 0U;
-    pkt->raw_fmt        = ci.valid ? ci.raw_fmt : 7U;
-    pkt->active_w       = (ci.valid && ci.active_w > 0U) ? ci.active_w : 4240U;
-    pkt->active_h       = (ci.valid && ci.active_h > 0U) ? ci.active_h : 2832U;
+    pkt->magic               = sraw::kSourceCmdMagic;
+    pkt->clip_wb_kelvin      = (ci.valid && ci.wb_kelvin >= 2000U && ci.wb_kelvin <= 12000U) ? ci.wb_kelvin : 5500U;
+    pkt->clip_iso            = (ci.valid && ci.iso > 0U) ? ci.iso : 800U;
+    pkt->clip_base_iso       = ci.valid ? ci.effective_base_iso() : 800U;
+    pkt->clip_exposure_index = ci.valid ? ci.effective_exposure_index() : pkt->clip_iso;
+    pkt->is_slog3            = (ci.valid && ci.is_slog3_clip()) ? 1U : 0U;
+    pkt->raw_fmt             = ci.valid ? ci.raw_fmt : 7U;
+    pkt->active_w            = (ci.valid && ci.active_w > 0U) ? ci.active_w : 4240U;
+    pkt->active_h            = (ci.valid && ci.active_h > 0U) ? ci.active_h : 2832U;
     std::memset(pkt->clip_path, 0, sizeof(pkt->clip_path));
     if (!path.empty()) {
         std::strncpy(pkt->clip_path, path.c_str(), sizeof(pkt->clip_path) - 1U);
@@ -446,9 +492,12 @@ static prMALError on_open_file8(imStdParms *stdParms, imFileRef *outFileRef, imF
         ::close(fd);
         return imMemErr;
     }
-    st->close_fd();
-    st->path = path;
-    st->fd = fd;
+    {
+        std::lock_guard<std::mutex> lk(st->io_mu);
+        st->close_fd();
+        st->path = path;
+        st->sfd  = std::make_shared<SharedFd>(fd);
+    }
 
     imFileRef handle = reinterpret_cast<imFileRef>(static_cast<intptr_t>(fd + 1));
     *outFileRef = handle;
@@ -471,6 +520,11 @@ static prMALError on_quiet_file(imFileRef *fileRef, void *priv) {
 }
 
 static prMALError on_close_file(imStdParms *stdParms, imFileRef *fileRef, void *priv) {
+#ifdef __APPLE__
+    if (g_prefetch_inflight.load(std::memory_order_acquire) > 0) {
+        dispatch_sync(sraw_prefetch_queue(), ^{});
+    }
+#endif
     on_quiet_file(fileRef, priv);
     destroy_state(stdParms, priv);
     return malNoError;
@@ -492,7 +546,7 @@ static prMALError on_get_info8(imStdParms *stdParms, imFileAccessRec8 *accessRec
         st->path = path;
         st->clip = sraw::ClipInfo{};
     }
-    int fd = st->ensure_fd();
+    int fd = st->ensure_fd_locked();
     if (fd < 0) return imBadFile;
 
     if (!st->clip.valid) {
@@ -613,12 +667,20 @@ static prMALError on_get_time_info8(imTimeInfoRec8 *rec) {
         }
     }
     std::string gamma_lbl = st->clip.friendly_gamma_label();
+    uint32_t base_iso = st->clip.effective_base_iso();
+    uint32_t shot_ei  = st->clip.effective_exposure_index();
+    char iso_desc[48] = {0};
+    if (shot_ei != base_iso) {
+        std::snprintf(iso_desc, sizeof(iso_desc), "ISO %u [Base %u]", shot_ei, base_iso);
+    } else {
+        std::snprintf(iso_desc, sizeof(iso_desc), "Base ISO %u", base_iso);
+    }
     std::snprintf(rec->logcomment, sizeof(rec->logcomment),
-                  "Sony %u-bit %s (%ux%u, ISO %u, %u/%us, %uK WB, %s%s)",
+                  "Sony %u-bit %s (%ux%u, %s, %u/%us, %uK WB, %s%s)",
                   st->clip.bit_depth,
                   fmt_desc,
                   st->clip.active_w, st->clip.active_h,
-                  st->clip.effective_exposure_index(), st->clip.shutter_num, st->clip.shutter_den,
+                  iso_desc, st->clip.shutter_num, st->clip.shutter_den,
                   st->clip.wb_kelvin,
                   gamma_lbl.c_str(),
                   lens_str);
@@ -655,7 +717,14 @@ static prMALError on_analysis(imAnalysisRec *rec) {
     const char *aud_label = st->clip.has_embedded_audio() ? " + Embedded 48kHz Audio"
                           : (st->clip.wav.valid ? " + Synced BWF WAV"
                           : (st->clip.mp4_aud.valid ? " + Synced MP4 48kHz Audio" : ""));
+    uint32_t base_iso = st->clip.effective_base_iso();
     uint32_t disp_iso = (prefs && prefs->target_iso >= 50U) ? prefs->target_iso : st->clip.effective_exposure_index();
+    char iso_part[48] = {0};
+    if (disp_iso != base_iso) {
+        std::snprintf(iso_part, sizeof(iso_part), "ISO %u [Base %u]", disp_iso, base_iso);
+    } else {
+        std::snprintf(iso_part, sizeof(iso_part), "Base ISO %u", base_iso);
+    }
     uint32_t disp_k = (prefs && !prefs->use_as_shot_wb)
                           ? static_cast<uint32_t>(std::lround(prefs->wb_kelvin))
                           : st->clip.wb_kelvin;
@@ -672,12 +741,12 @@ static prMALError on_analysis(imAnalysisRec *rec) {
     }
 
     std::snprintf(rec->buffer, static_cast<size_t>(rec->buffersize),
-                  "Sony %u-bit %s (%s%s, ISO %u, %+.2f EV, %uK WB%s), %zu frames%s",
+                  "Sony %u-bit %s (%s%s, %s, %+.2f EV, %uK WB%s), %zu frames%s",
                   st->clip.bit_depth,
                   fmt_short,
                   cs_label,
                   lut_label,
-                  disp_iso,
+                  iso_part,
                   ev,
                   disp_k,
                   lens_part,
@@ -756,24 +825,27 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
         }
     }
 
-    // Prefer unclamped BGRA_4444_32f (preserving active S-Cinetone / S-Log3 / 3D LUT color science) first,
-    // BGRA_4444_8u second, and only fall back to BGRA_4444_32f_Linear if Premiere accepts nothing else.
+    // Respect Premiere Pro's own render-pass format order between BGRA_4444_8u (real-time Program Monitor playback,
+    // 4x lower memory traffic & 0 CPU float->8u conversion!) and BGRA_4444_32f (Lumetri / Deep Color / Export),
+    // falling back to BGRA_4444_32f_Linear only if Premiere offers neither 32f nor 8u.
     imFrameFormat chosen = rec->inFrameFormats[0];
     bool matched_fmt = false;
-    const PrPixelFormat kPrefOrder[3] = {
-        PrPixelFormat_BGRA_4444_32f,
-        PrPixelFormat_BGRA_4444_8u,
-        PrPixelFormat_BGRA_4444_32f_Linear
-    };
-    for (PrPixelFormat target_pf : kPrefOrder) {
+    for (csSDK_int32 i = 0; i < rec->inNumFrameFormats; ++i) {
+        PrPixelFormat pf = rec->inFrameFormats[i].inPixelFormat;
+        if (pf == PrPixelFormat_BGRA_4444_32f || pf == PrPixelFormat_BGRA_4444_8u) {
+            chosen = rec->inFrameFormats[i];
+            matched_fmt = true;
+            break;
+        }
+    }
+    if (!matched_fmt) {
         for (csSDK_int32 i = 0; i < rec->inNumFrameFormats; ++i) {
-            if (rec->inFrameFormats[i].inPixelFormat == target_pf) {
+            if (rec->inFrameFormats[i].inPixelFormat == PrPixelFormat_BGRA_4444_32f_Linear) {
                 chosen = rec->inFrameFormats[i];
                 matched_fmt = true;
                 break;
             }
         }
-        if (matched_fmt) break;
     }
     if (!matched_fmt) {
         chosen.inPixelFormat = PrPixelFormat_BGRA_4444_32f;
@@ -806,14 +878,27 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
     bool wb_pre = ((st->clip.color_hint & 1U) != 0U);
     bool want_gpu = (!prefs || prefs->use_metal_gpu != 0U);
 
+    // Normalize negative PPix row_bytes so Apple Metal GPU handles 100% of Premiere top-down & bottom-up PPix buffers!
+    uint8_t    *gpu_dst_ptr   = reinterpret_cast<uint8_t *>(pix_ptr);
+    csSDK_int32 gpu_row_bytes = row_bytes;
+    bool        gpu_bottom_up = bottom_up;
+    if (row_bytes < 0) {
+        gpu_row_bytes = -row_bytes;
+        gpu_dst_ptr   = reinterpret_cast<uint8_t *>(pix_ptr) + static_cast<int64_t>(dst_h - 1U) * row_bytes;
+        gpu_bottom_up = true;
+    }
+
     const sraw::FrameEntry &fe = st->clip.frames[static_cast<size_t>(frame_idx)];
     const uint64_t bayer_key = sraw::make_bayer_cache_key(
         st->path, st->clip.file_size, st->mtime_sec, static_cast<uint32_t>(frame_idx));
 
+    int64_t prev_f = st->last_video_frame.exchange(frame_idx, std::memory_order_relaxed);
+    bool sequential_play = (frame_idx == 0 || (prev_f >= 0 && frame_idx > prev_f && (frame_idx - prev_f) <= 2));
+
     bool gpu_done = false;
 #ifdef __APPLE__
-    if (want_gpu && row_bytes > 0) {
-        // 1. Lock-free GPU Bayer LRU cache hit path (0 disk I/O + 0 unpack + zero-copy output!)
+    if (want_gpu && gpu_row_bytes > 0) {
+        // 1. Lock-free GPU Bayer LRU cache hit path (0 disk I/O + 0 unpack!)
         gpu_done = sraw::metal_decode_and_debayer_to_bgra(
             -1, 0ULL, 0U, nullptr,
             st->clip.raw_fmt,
@@ -826,24 +911,24 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
             st->clip.white_level,
             st->clip.wb_kelvin,
             st->color_mode,
-            reinterpret_cast<uint8_t *>(pix_ptr),
-            row_bytes,
+            gpu_dst_ptr,
+            gpu_row_bytes,
             dst_w,
             dst_h,
             is_f32,
-            bottom_up,
+            gpu_bottom_up,
             wb_pre,
             prefs,
             force_lin709,
             st->clip.iso);
 
-        // 2. Cold GPU unpack + debayer in a single Metal command buffer
+        // 2. Cold GPU unpack + debayer in a single Metal command buffer (lock-free pread via refcounted SharedFd!)
+        std::shared_ptr<SharedFd> sfd;
         if (!gpu_done) {
-            std::lock_guard<std::mutex> lk(st->io_mu);
-            int fd = st->ensure_fd();
-            if (fd >= 0) {
+            sfd = st->acquire_shared_fd();
+            if (sfd && sfd->fd >= 0) {
                 gpu_done = sraw::metal_decode_and_debayer_to_bgra(
-                    fd,
+                    sfd->fd,
                     fe.file_offset + st->clip.frame_hdr_size,
                     fe.payload_len,
                     nullptr,
@@ -857,29 +942,67 @@ static prMALError on_get_source_video(imStdParms *stdParms, imSourceVideoRec *re
                     st->clip.white_level,
                     st->clip.wb_kelvin,
                     st->color_mode,
-                    reinterpret_cast<uint8_t *>(pix_ptr),
-                    row_bytes,
+                    gpu_dst_ptr,
+                    gpu_row_bytes,
                     dst_w,
                     dst_h,
                     is_f32,
-                    bottom_up,
+                    gpu_bottom_up,
                     wb_pre,
                     prefs,
                     force_lin709,
                     st->clip.iso);
             }
         }
+
+        // 3. Asynchronous 2-frame read-ahead GPU Bayer prefetch for silky-smooth 24/25/50/60p sequential playback!
+        if (gpu_done && sequential_play &&
+            static_cast<size_t>(frame_idx + 1) < st->clip.frames.size() &&
+            g_prefetch_inflight.load(std::memory_order_relaxed) < 2) {
+            if (!sfd) sfd = st->acquire_shared_fd();
+            if (sfd && sfd->fd >= 0) {
+                struct PrefetchItem {
+                    uint64_t off;
+                    uint32_t len;
+                    uint64_t key;
+                };
+                PrefetchItem items[2]{};
+                int n_items = 0;
+                for (int64_t ahead = 1; ahead <= 2; ++ahead) {
+                    size_t nf = static_cast<size_t>(frame_idx + ahead);
+                    if (nf >= st->clip.frames.size()) break;
+                    const sraw::FrameEntry &nfe = st->clip.frames[nf];
+                    items[n_items++] = PrefetchItem{
+                        nfe.file_offset + st->clip.frame_hdr_size,
+                        nfe.payload_len,
+                        sraw::make_bayer_cache_key(st->path, st->clip.file_size, st->mtime_sec, static_cast<uint32_t>(nf))
+                    };
+                }
+                if (n_items > 0) {
+                    uint32_t p_fmt = st->clip.raw_fmt;
+                    uint32_t p_w   = st->clip.width;
+                    uint32_t p_h   = st->clip.height;
+                    PrefetchItem it0 = items[0];
+                    PrefetchItem it1 = items[1];
+                    g_prefetch_inflight.fetch_add(1, std::memory_order_relaxed);
+                    dispatch_async(sraw_prefetch_queue(), ^{
+                        sraw::metal_prefetch_bayer_to_cache(sfd->fd, it0.off, it0.len, p_fmt, it0.key, p_w, p_h);
+                        if (n_items > 1) {
+                            sraw::metal_prefetch_bayer_to_cache(sfd->fd, it1.off, it1.len, p_fmt, it1.key, p_w, p_h);
+                        }
+                        g_prefetch_inflight.fetch_sub(1, std::memory_order_relaxed);
+                    });
+                }
+            }
+        }
     }
 #endif
     if (!gpu_done) {
         std::shared_ptr<const std::vector<uint16_t>> bayer;
-        {
-            std::lock_guard<std::mutex> lk(st->io_mu);
-            int fd = st->ensure_fd();
-            if (fd >= 0) {
-                bayer = sraw::get_cached_or_decode_bayer_u16(
-                    fd, st->clip, static_cast<uint32_t>(frame_idx), bayer_key);
-            }
+        std::shared_ptr<SharedFd> sfd = st->acquire_shared_fd();
+        if (sfd && sfd->fd >= 0) {
+            bayer = sraw::get_cached_or_decode_bayer_u16(
+                sfd->fd, st->clip, static_cast<uint32_t>(frame_idx), bayer_key);
         }
         if (!bayer || bayer->empty()) {
             st->ppix_suite->Dispose(*rec->outFrame);
@@ -930,14 +1053,20 @@ static prMALError on_import_audio7(imImportAudioRec7 *audioRec) {
     st->audio_pos = static_cast<PrAudioSample>(
         std::min<int64_t>(static_cast<int64_t>(tot_frames), start_pos + req_frames));
 
+    std::shared_ptr<SharedFd> sraw_sfd;
+    std::shared_ptr<SharedFd> comp_sfd;
     int sfd = -1;
+    int cfd = -1;
     if (st->clip.has_embedded_audio()) {
-        std::lock_guard<std::mutex> lk(st->io_mu);
-        sfd = st->ensure_fd();
-        if (sfd < 0) return imDiskErr;
+        sraw_sfd = st->acquire_shared_fd();
+        if (!sraw_sfd || sraw_sfd->fd < 0) return imDiskErr;
+        sfd = sraw_sfd->fd;
+    } else {
+        comp_sfd = st->acquire_companion_audio_fd();
+        if (comp_sfd) cfd = comp_sfd->fd;
     }
     if (!sraw::read_clip_audio_planar_f32(sfd, st->clip, start_pos, req_frames,
-                                          audioRec->buffer, st->clip.effective_audio_channels())) {
+                                          audioRec->buffer, st->clip.effective_audio_channels(), cfd)) {
         return imDiskErr;
     }
     return malNoError;
@@ -956,6 +1085,9 @@ extern "C" DllExport PREMPLUGENTRY xImportEntry(
             case imInit:
                 return on_init(stdParms, reinterpret_cast<imImportInfoRec *>(param1));
             case imShutdown:
+#ifdef __APPLE__
+                dispatch_sync(sraw_prefetch_queue(), ^{});
+#endif
                 return malNoError;
             case imGetSupports7:
                 return malSupports7;

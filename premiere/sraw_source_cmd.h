@@ -19,15 +19,17 @@ enum SourceCommandOp : uint32_t {
 };
 
 struct SourceSettingsCommandPacket {
-    uint32_t          magic          = kSourceCmdMagic;
-    uint32_t          op             = SRC_CMD_QUERY_CLIP_DEFAULTS;
-    uint32_t          clip_wb_kelvin = 5500U;
-    uint32_t          clip_iso       = 800U;
-    uint32_t          is_slog3       = 0U;
-    uint32_t          raw_fmt        = 5U;
-    uint32_t          active_w       = 4240U;
-    uint32_t          active_h       = 2832U;
-    char              clip_path[1024] = {0};
+    uint32_t          magic               = kSourceCmdMagic;
+    uint32_t          op                  = SRC_CMD_QUERY_CLIP_DEFAULTS;
+    uint32_t          clip_wb_kelvin      = 5500U;
+    uint32_t          clip_iso            = 800U;
+    uint32_t          clip_base_iso       = 800U;
+    uint32_t          clip_exposure_index = 800U;
+    uint32_t          is_slog3            = 0U;
+    uint32_t          raw_fmt             = 7U;
+    uint32_t          active_w            = 4240U;
+    uint32_t          active_h            = 2832U;
+    char              clip_path[1024]     = {0};
     RawDecodeSettings default_prefs{};
 };
 

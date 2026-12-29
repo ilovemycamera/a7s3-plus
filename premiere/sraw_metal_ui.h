@@ -58,6 +58,16 @@ bool metal_decode_and_debayer_to_bgra(
     bool force_linear_709,
     uint32_t clip_iso = 800U);
 
+// Unpack compressed .SRAW frame directly into the 12-slot Metal GPU Bayer LRU cache (for background read-ahead prefetch)
+bool metal_prefetch_bayer_to_cache(
+    int fd,
+    uint64_t payload_file_off,
+    uint32_t payload_len,
+    uint32_t raw_fmt,
+    uint64_t bayer_cache_key,
+    uint32_t width,
+    uint32_t height);
+
 // Unpack compressed .SRAW frame directly on Apple Metal GPU into out_bayer (for parity verification & benchmarks)
 bool metal_unpack_bayer_u16(
     const uint8_t *payload,

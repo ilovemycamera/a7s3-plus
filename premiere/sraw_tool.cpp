@@ -432,10 +432,13 @@ static bool generate_test_sraw(
 struct MockPPix {
     csSDK_int32   w;
     csSDK_int32   h;
+    csSDK_int32   pos_stride;
     csSDK_int32   row_bytes;
     PrPixelFormat fmt;
     std::vector<uint8_t> data;
 };
+
+static bool g_mock_negative_row_bytes = false;
 
 static prSuiteError mock_CreatePPix(
     PPixHand *outPPix,
@@ -449,8 +452,9 @@ static prSuiteError mock_CreatePPix(
     p->h = bounds->bottom - bounds->top;
     p->fmt = pixelFormat;
     int bpp = (pixelFormat == PrPixelFormat_BGRA_4444_8u) ? 4 : 16;
-    p->row_bytes = p->w * bpp;
-    p->data.resize(static_cast<size_t>(p->row_bytes) * p->h, 0);
+    p->pos_stride = p->w * bpp;
+    p->row_bytes  = g_mock_negative_row_bytes ? -p->pos_stride : p->pos_stride;
+    p->data.resize(static_cast<size_t>(p->pos_stride) * p->h, 0);
     *outPPix = reinterpret_cast<PPixHand>(p);
     return suiteError_NoError;
 }
@@ -463,7 +467,11 @@ static prSuiteError mock_DisposePPix(PPixHand ppix) {
 static prSuiteError mock_GetPixels(PPixHand ppix, PrPPixBufferAccess, char **outAddr) {
     auto *p = reinterpret_cast<MockPPix *>(ppix);
     if (!p || !outAddr) return suiteError_InvalidParms;
-    *outAddr = reinterpret_cast<char *>(p->data.data());
+    if (p->row_bytes < 0 && p->h > 0) {
+        *outAddr = reinterpret_cast<char *>(p->data.data() + static_cast<size_t>(p->h - 1) * p->pos_stride);
+    } else {
+        *outAddr = reinterpret_cast<char *>(p->data.data());
+    }
     return suiteError_NoError;
 }
 
@@ -614,7 +622,13 @@ static int run_plugin_abi_test(const std::string &exec_path, const std::string &
     ssCmdRec.inDataSize    = static_cast<csSDK_int32>(sizeof(cmdPkt));
     ssCmdRec.inPrivateData = infoRec.privatedata;
     assert(entry(imPerformSourceSettingsCommand, &parms, &openRec.fileinfo, &ssCmdRec) == malNoError);
-    assert(cmdPkt.magic == sraw::kSourceCmdMagic && cmdPkt.clip_iso > 0U && cmdPkt.clip_wb_kelvin >= 2000U);
+    assert(cmdPkt.magic == sraw::kSourceCmdMagic && cmdPkt.clip_iso > 0U &&
+           cmdPkt.clip_base_iso >= 400U && cmdPkt.clip_wb_kelvin >= 2000U);
+    assert(sraw::ClipInfo::infer_dual_base_iso(3200U, false, 0U) == 640U);
+    assert(sraw::ClipInfo::infer_dual_base_iso(12800U, false, 0U) == 12800U);
+    assert(sraw::ClipInfo::infer_dual_base_iso(3200U, true, 1U) == 800U);
+    assert(sraw::ClipInfo::infer_dual_base_iso(20000U, true, 1U) == 16000U);
+    assert(sraw::ClipInfo::infer_dual_base_iso(12800U, true, 3U) == 12800U);
 
     // 4b. Verify firstTime silent imGetPrefs8 initialization + Exposure EV / S-Log3 Source Settings rendering!
     imGetPrefsRec prefsRec = {};
@@ -655,7 +669,36 @@ static int run_plugin_abi_test(const std::string &exec_path, const std::string &
         max_val = std::max({max_val, fpx[i], fpx[i + 1], fpx[i + 2]});
         assert(std::isfinite(fpx[i]) && std::isfinite(fpx[i + 1]) && std::isfinite(fpx[i + 2]));
     }
+
+    // 6b. Verify negative row_bytes PPix Metal GPU path produces bit-exact bottom-up memory layout vs positive row_bytes!
+    g_mock_negative_row_bytes = true;
+    PPixHand out32f_neg = nullptr;
+    srcRec.outFrame = &out32f_neg;
+    assert(entry(imGetSourceVideo, &parms, fileRef, &srcRec) == malNoError && out32f_neg != nullptr);
+    g_mock_negative_row_bytes = false;
+    auto *p32_neg = reinterpret_cast<MockPPix *>(out32f_neg);
+    assert(p32_neg->row_bytes < 0 && p32_neg->data.size() == p32->data.size());
+    assert(std::memcmp(p32_neg->data.data(), p32->data.data(), p32->data.size()) == 0);
+    mock_DisposePPix(out32f_neg);
     mock_DisposePPix(out32f);
+
+    // 6c. Verify Premiere playback format priority: when Premiere asks [BGRA_8u, BGRA_32f], importer honors BGRA_8u!
+    imFrameFormat reqPlayList[2] = {};
+    reqPlayList[0].inPixelFormat = PrPixelFormat_BGRA_4444_8u;
+    reqPlayList[0].inFrameWidth  = infoRec.vidInfo.imageWidth;
+    reqPlayList[0].inFrameHeight = infoRec.vidInfo.imageHeight;
+    reqPlayList[1].inPixelFormat = PrPixelFormat_BGRA_4444_32f;
+    reqPlayList[1].inFrameWidth  = infoRec.vidInfo.imageWidth;
+    reqPlayList[1].inFrameHeight = infoRec.vidInfo.imageHeight;
+    PPixHand outPlay8u = nullptr;
+    srcRec.inFrameFormats    = reqPlayList;
+    srcRec.inNumFrameFormats = 2;
+    srcRec.outFrame          = &outPlay8u;
+    assert(entry(imGetSourceVideo, &parms, fileRef, &srcRec) == malNoError && outPlay8u != nullptr);
+    assert(reinterpret_cast<MockPPix *>(outPlay8u)->fmt == PrPixelFormat_BGRA_4444_8u);
+    mock_DisposePPix(outPlay8u);
+    srcRec.inFrameFormats    = &req32f;
+    srcRec.inNumFrameFormats = 1;
 
     // Verify Source Settings -2.0 EV exposure pull-down changes 32f pixel output cleanly
     customPrefs.exposure_ev = -2.0f;
@@ -1619,27 +1662,58 @@ int main(int argc, char **argv) {
                     aw, ah, true, true, wb_pre, &st, false, ci.iso);
             }
             gpu_cached_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count() / iters;
+
+            // 5. v1.5.1 Premiere Real-Time Playback (Prefetched GPU Bayer Cache + BGRA_4444_8u pooled PPix output)
+            for (int i = 0; i < std::min<int>(8, static_cast<int>(ci.frames.size())); ++i) {
+                const auto &pffe = ci.frames[static_cast<size_t>(i)];
+                uint64_t pk = sraw::make_bayer_cache_key(argv[2], ci.file_size, 99, static_cast<uint32_t>(i));
+                (void)sraw::metal_prefetch_bayer_to_cache(
+                    fd, pffe.file_offset + ci.frame_hdr_size, pffe.payload_len, ci.raw_fmt, pk, ci.width, ci.height);
+            }
+            double play_8u_ms = 0.0;
+            {
+                const size_t n_pf = std::min<size_t>(8U, ci.frames.size());
+                auto tp0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) {
+                    uint32_t fi = static_cast<uint32_t>(static_cast<size_t>(i) % n_pf);
+                    uint64_t pk = sraw::make_bayer_cache_key(argv[2], ci.file_size, 99, fi);
+                    (void)sraw::metal_decode_and_debayer_to_bgra(
+                        -1, 0ULL, 0U, nullptr,
+                        ci.raw_fmt, pk, ci.width, ci.height, aw, ah,
+                        ci.black_level, ci.white_level, ci.wb_kelvin, cm,
+                        unaligned_ptr, static_cast<int32_t>(aw * 4U),
+                        aw, ah, false /* BGRA_4444_8u */, true, wb_pre, &st, false, ci.iso);
+                }
+                play_8u_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count() / iters;
+            }
+            std::free(unaligned_mem);
+            std::free(out_mem);
+            ::close(fd);
+
+            const char *fstr = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 5U) ? "RDC5-LTv2" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : (ci.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
+            double avg_mb = 0.0;
+            for (const auto &fe : ci.frames) avg_mb += fe.payload_len;
+            avg_mb = (avg_mb / std::max<size_t>(1U, ci.frames.size())) / (1024.0 * 1024.0);
+            std::printf("BENCH %s (%ux%u %s, %.2f MB/frame):\n"
+                        "  CPU Full (unpack + debayer 32f)          : %7.2f ms/frame (%6.1f fps)\n"
+                        "  v1.3 Hybrid (CPU unpack + Metal 32f)     : %7.2f ms/frame (%6.1f fps)\n"
+                        "  v1.4 Metal Cold (GPU unpack + ZC 32f)    : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n"
+                        "  v1.5.1 Premiere Playback (Prefetch + 8u) : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n"
+                        "  v1.5.1 Metal Live Grade (12f LRU ZC 32f) : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n",
+                        argv[2], aw, ah, fstr, avg_mb,
+                        cpu_ms, 1000.0 / std::max(0.01, cpu_ms),
+                        old_hybrid_ms, 1000.0 / std::max(0.01, old_hybrid_ms),
+                        gpu_cold_ms, 1000.0 / std::max(0.01, gpu_cold_ms),
+                        old_hybrid_ms / std::max(0.01, gpu_cold_ms),
+                        play_8u_ms, 1000.0 / std::max(0.01, play_8u_ms),
+                        old_hybrid_ms / std::max(0.01, play_8u_ms),
+                        gpu_cached_ms, 1000.0 / std::max(0.01, gpu_cached_ms),
+                        old_hybrid_ms / std::max(0.01, gpu_cached_ms));
+            return 0;
         }
         std::free(unaligned_mem);
         std::free(out_mem);
         ::close(fd);
-
-        const char *fstr = (ci.raw_fmt == 4U) ? "RDC4-LT" : (ci.raw_fmt == 5U) ? "RDC5-LTv2" : (ci.raw_fmt == 6U) ? "RDC6-HQ" : (ci.raw_fmt == 7U) ? "RDC7-LTv3" : "RAW16";
-        double avg_mb = 0.0;
-        for (const auto &fe : ci.frames) avg_mb += fe.payload_len;
-        avg_mb = (avg_mb / std::max<size_t>(1U, ci.frames.size())) / (1024.0 * 1024.0);
-        std::printf("BENCH %s (%ux%u %s, %.2f MB/frame -> BGRA_4444_32f):\n"
-                    "  CPU Full (unpack + debayer)      : %7.2f ms/frame (%6.1f fps)\n"
-                    "  v1.3 Hybrid (CPU unpack + Metal) : %7.2f ms/frame (%6.1f fps)\n"
-                    "  v1.4 Metal Cold (GPU unpack+ZC)  : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n"
-                    "  v1.4 Metal Live Grade (8f LRU)   : %7.2f ms/frame (%6.1f fps)  [%.2fx vs v1.3]\n",
-                    argv[2], aw, ah, fstr, avg_mb,
-                    cpu_ms, 1000.0 / std::max(0.01, cpu_ms),
-                    old_hybrid_ms, 1000.0 / std::max(0.01, old_hybrid_ms),
-                    gpu_cold_ms, 1000.0 / std::max(0.01, gpu_cold_ms),
-                    old_hybrid_ms / std::max(0.01, gpu_cold_ms),
-                    gpu_cached_ms, 1000.0 / std::max(0.01, gpu_cached_ms),
-                    old_hybrid_ms / std::max(0.01, gpu_cached_ms));
         return 0;
     }
 
