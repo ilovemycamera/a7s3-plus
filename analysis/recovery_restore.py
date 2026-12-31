@@ -29,7 +29,7 @@ def cb(camera):
         'rm -f /tmp/jiritsu/gzpart_* /tmp/jiritsu/dpart_* /tmp/jiritsu/p2part_* /tmp/jiritsu/st2_* '
         '/tmp/jiritsu/stage_* /tmp/jiritsu/yc-frame.bin /tmp/jiritsu/raw-sample.bin '
         '/tmp/jiritsu/og_menu_daemon_hot_*.so 2>/dev/null; '
-        'if [ -f /tmp/jiritsu/doom1.wad ] && [ "$(wc -c < /tmp/jiritsu/doom1.wad 2>/dev/null || echo 0)" -gt 8500000 ]; then '
+        'if [ -f /tmp/jiritsu/doom1.wad ] && [ "$(/bin/busybox wc -c < /tmp/jiritsu/doom1.wad 2>/dev/null || echo 0)" -gt 8500000 ]; then '
         'rm -f /tmp/jiritsu/doom1.wad; fi; '
         'printf "3\\n" > /setting/mode/dmode; '
         ': > /setting/mode/preload; '

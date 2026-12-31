@@ -203,18 +203,20 @@ def upload_chunked_gz(camera, gz_path: Path, remote_target: str, expected_size: 
         if len(raw_gz) >= 18:
             expected_size = struct.unpack('<I', raw_gz[-4:])[0]
     if expected_size > 0:
-        chk = run_script(camera, f"wc -c < {remote_target} 2>/dev/null || echo 0", wait=1.2).strip().splitlines()
+        chk = run_script(camera, f"/bin/busybox wc -c < {remote_target} 2>/dev/null || echo 0", wait=1.2).strip().splitlines()
         cur_sz = int(chk[-1].strip()) if chk and chk[-1].strip().isdigit() else 0
         if cur_sz == expected_size:
             print(f'{remote_target} already present ({expected_size} bytes), skipping upload')
             return
     data = gz_path.read_bytes()
     # Remove any old target or leftover chunks first, then verify /tmp/jiritsu has enough free space
-    df_txt = run_script(
+    df_raw = run_script(
         camera,
-        f"rm -f {remote_target} /tmp/jiritsu/gzpart_*; df -Pk /tmp/jiritsu | tail -n 1",
+        f"rm -f {remote_target} /tmp/jiritsu/gzpart_*; df -Pk /tmp/jiritsu",
         wait=1.2,
     ).strip()
+    df_lines = [ln.strip() for ln in df_raw.splitlines() if ln.strip()]
+    df_txt = df_lines[-1] if df_lines else ''
     df_parts = df_txt.split()
     if len(df_parts) >= 4 and df_parts[3].isdigit():
         avail_bytes = int(df_parts[3]) * 1024
@@ -240,7 +242,7 @@ def upload_chunked_gz(camera, gz_path: Path, remote_target: str, expected_size: 
         f'(for f in /tmp/jiritsu/gzpart_*; do [ -f "$f" ] || continue; cat "$f"; rm -f "$f"; done) '
         f'| /bin/busybox gunzip -c > {remote_target} 2>/dev/null; '
         f'rm -f /tmp/jiritsu/gzpart_*; chmod 755 {remote_target} 2>/dev/null; '
-        f'wc -c < {remote_target} 2>/dev/null || echo 0',
+        f'/bin/busybox wc -c < {remote_target} 2>/dev/null || echo 0',
         wait=unpack_wait,
     ).strip()
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -270,7 +272,7 @@ def upload_bytes_24k_gz(camera, raw_bytes: bytes, remote_target: str):
         f'(for f in /tmp/jiritsu/dpart_*; do [ -f "$f" ] || continue; cat "$f"; rm -f "$f"; done) '
         f'| /bin/busybox gunzip -c > {remote_target}; '
         f'rm -f /tmp/jiritsu/dpart_*; chmod 755 {remote_target}; '
-        f'wc -c < {remote_target} 2>/dev/null || echo 0',
+        f'/bin/busybox wc -c < {remote_target} 2>/dev/null || echo 0',
         wait=unpack_wait,
     ).strip()
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -290,9 +292,9 @@ def runner(camera):
         camera,
         'rm -f /tmp/jiritsu/gzpart_* /tmp/jiritsu/dpart_* /tmp/jiritsu/p2part_* /tmp/jiritsu/st2_* '
         '/tmp/jiritsu/stage_* /tmp/jiritsu/yc-frame.bin /tmp/jiritsu/raw-sample.bin 2>/dev/null; '
-        'if [ -f /tmp/jiritsu/doom1.wad ] && [ "$(wc -c < /tmp/jiritsu/doom1.wad 2>/dev/null || echo 0)" -gt 8500000 ]; then '
+        'if [ -f /tmp/jiritsu/doom1.wad ] && [ "$(/bin/busybox wc -c < /tmp/jiritsu/doom1.wad 2>/dev/null || echo 0)" -gt 8500000 ]; then '
         'echo PURGED_OVERSIZED_WAD; rm -f /tmp/jiritsu/doom1.wad; fi; '
-        'df -Pk /tmp/jiritsu | tail -n 1',
+        'df -Pk /tmp/jiritsu',
         wait=1.2,
     ).strip()
     print(f'=== JIRITSU STORAGE CHECK ===\n{cleanup_info}')
@@ -480,8 +482,7 @@ def runner(camera):
         prev_vdf = (read_file(camera, '/tmp/jiritsu/vdf-log.txt') or b'').decode('ascii', 'replace').strip()
         print(f'=== PREV OG MENU DAEMON LOG ===\n{prev_dmn}')
         print(f'=== PREV VDF LOG ===\n{prev_vdf}')
-        if not FORCE_RELOAD:
-            run_script(camera, 'rm -f /tmp/menu_repair_ram.ok /tmp_wbshd/menu_repair_ram.ok', wait=0.5)
+        run_script(camera, 'rm -f /tmp/menu_repair_ram.ok /tmp_wbshd/menu_repair_ram.ok', wait=0.5)
         ensure_base_loaded(camera)
         og_loaded = run_script(
             camera,
