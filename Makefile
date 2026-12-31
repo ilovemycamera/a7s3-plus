@@ -31,10 +31,12 @@ all: core doom
 core: $(CORE_TARGETS)
 
 runtime/cp_opengate_patch.so: runtime/cp_opengate_patch.cpp runtime/cp_og_patches.h
-	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@
+	$(CLANGXX) $(CXXFLAGS) -ffreestanding -fno-builtin -Wl,-init,_init $< -o $@
+	@if [ -n "$(OBJCOPY)" ]; then "$(OBJCOPY)" --remove-section=.comment $@; fi
 
-runtime/menu_repair.so: runtime/menu_repair.cpp
-	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@
+runtime/menu_repair.so: runtime/menu_repair.cpp runtime/uxc_multilang_patch.h
+	$(CLANGXX) $(CXXFLAGS) -ffreestanding -fno-builtin -Wl,-init,_init $< -o $@
+	@if [ -n "$(OBJCOPY)" ]; then "$(OBJCOPY)" --remove-section=.comment $@; fi
 
 runtime/high_res_display_v10.so: runtime/high_res_display_v10.cpp
 	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@
@@ -45,7 +47,7 @@ runtime/big6_key_hook.so: runtime/big6_key_hook.cpp runtime/big6_key_hook.s
 runtime/og_menu_loader.so: runtime/og_menu_loader.cpp
 	$(CLANGXX) $(CXXFLAGS) -Wl,-init,_init $< -o $@
 
-runtime/og_menu_daemon_v15.so: runtime/og_menu_daemon.cpp runtime/cp_og_patches.h runtime/og_2560_patches.h runtime/exposure_assist_core.h runtime/sraw_recorder.h
+runtime/og_menu_daemon_v15.so: runtime/og_menu_daemon.cpp runtime/cp_og_patches.h runtime/og_2560_patches.h runtime/exposure_assist_core.h runtime/sraw_recorder.h runtime/uxc_multilang_patch.h
 	$(CLANGXX) $(CXXFLAGS) -ffreestanding -fno-builtin -Wl,-init,_init -Wl,--unresolved-symbols=ignore-all $< -o $@
 	@if [ -n "$(OBJCOPY)" ]; then "$(OBJCOPY)" --remove-section=.comment $@; fi
 

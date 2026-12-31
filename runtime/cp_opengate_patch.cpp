@@ -327,6 +327,33 @@ extern "C" __attribute__((visibility("default"))) void _init(void) {
                     write_str("\n");
                 }
 
+                // Surgical NTSC/PAL-preserving DrvParam[10..13] (0820, 2820, 08c0, 28c0)
+                for (uint32_t k = 0; k < 4U; ++k) {
+                    uint32_t drv_addr = kCpDrvParam4kBase + k * kCpDrvParamStride;
+                    uint32_t aligned_start = drv_addr & ~0x3fU;
+                    uint32_t aligned_end = (drv_addr + kCpDrvParamStride + 0x3fU) & ~0x3fU;
+                    uint32_t aligned_size = aligned_end - aligned_start;
+                    uint32_t offset = drv_addr - aligned_start;
+                    for (uint32_t i = 0; i < aligned_size; ++i) buf[i] = 0;
+                    if (my_sen_dma_transfer(0, aligned_start, dmm_phys, aligned_size) != 0) continue;
+                    if (mode == 1 || mode == 2) {
+                        if (cp_patch_drvparam_4k_entry(buf + offset, k, (mode == 1) ? 1 : 0, 0, 0) == 0) {
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            my_sen_dma_transfer(1, dmm_phys, aligned_start, aligned_size);
+                            for (uint32_t i = 0; i < aligned_size; ++i) buf[i] = 0;
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            my_sen_dma_transfer(0, aligned_start, dmm_phys, aligned_size);
+                        }
+                    }
+                    uint16_t cur_h = *(const uint16_t *)(buf + offset + 0x62U);
+                    write_str("[DrvParam_");
+                    write_hex32(kCp4kModeIds[k]);
+                    write_str(" @ ");
+                    write_hex32(drv_addr);
+                    write_str("]: ");
+                    write_str(cur_h == 2832U ? "OG_3x2\n" : (cur_h == 2392U ? "STOCK_16x9\n" : "OTHER\n"));
+                }
+
                 sc4(215, map_res, 4096 + page_off, 0, 0);
             }
             sc4(57, mem_fd, 0, 0, 0);

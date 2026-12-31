@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / 'sony-pmca-re'))
 sys.path.insert(0, str(ROOT / 'analysis'))
 
 import usb.core  # noqa: E402
-from stand import complete, unmount_pmhome, run_script  # noqa: E402
+from stand import complete, unmount_pmhome, run_script, write_file  # noqa: E402
 from pmca.commands.usb import senserShellCommand  # noqa: E402
 
 done = False
@@ -22,15 +22,22 @@ done = False
 def cb(camera):
     global done
     complete(camera)
+    write_file(camera, '/tmp/jiritsu/a7c2-exec.out', b'ok\n')
     out = run_script(
         camera,
         'rm -f /etc/ld.so.preload; '
+        'rm -f /tmp/jiritsu/gzpart_* /tmp/jiritsu/dpart_* /tmp/jiritsu/p2part_* /tmp/jiritsu/st2_* '
+        '/tmp/jiritsu/stage_* /tmp/jiritsu/yc-frame.bin /tmp/jiritsu/raw-sample.bin '
+        '/tmp/jiritsu/og_menu_daemon_hot_*.so 2>/dev/null; '
+        'if [ -f /tmp/jiritsu/doom1.wad ] && [ "$(wc -c < /tmp/jiritsu/doom1.wad 2>/dev/null || echo 0)" -gt 8500000 ]; then '
+        'rm -f /tmp/jiritsu/doom1.wad; fi; '
         'printf "3\\n" > /setting/mode/dmode; '
         ': > /setting/mode/preload; '
         '/bin/busybox sync; '
         'echo RESTORE_MARKER; ls -la /etc/ld.so.preload 2>&1; '
+        'df -Pk /tmp/jiritsu 2>&1; '
         'echo dmode=$(cat /setting/mode/dmode); echo preload=[$(cat /setting/mode/preload)]',
-        wait=1.5,
+        wait=1.8,
     )
     print('=== RESTORE OUTPUT ===')
     print(out)

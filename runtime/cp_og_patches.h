@@ -61,14 +61,26 @@ static const uint8_t patch_23_og[1] = { 0x1a };
 static const uint8_t patch_24_stock[1] = { 0x05 };
 static const uint8_t patch_24_og[1] = { 0x1a };
 
-static const CpPatch kCpPatches[25] = {
+static const CpPatch kCpPatches[42] = {
     { "0820_L_CLV", 0x00bcfff8U, 3000U, patch_0_stock, patch_0_og },
     { "0820_R_CLV", 0x00bd0bb0U, 3000U, patch_1_stock, patch_1_og },
-    { "DrvParam_10", 0x01fe129cU, 348U, patch_2_stock, patch_2_og },
-    { "t14_10", 0x00c7078cU, 20U, patch_3_stock, patch_3_og },
-    { "t20_10", 0x00d6886cU, 14U, patch_4_stock, patch_4_og },
-    { "t34_10", 0x00d67d7cU, 38U, patch_5_stock, patch_5_og },
-    { "t38_10", 0x00d6836cU, 38U, patch_6_stock, patch_6_og },
+    // All 4 4K Movie IMX510 sensor modes (idx 10..13: 0x0820 Low 24-30p, 0x2820 High 24-30p, 0x08c0 Low 50/59.94p, 0x28c0 High 50/59.94p)
+    { "t14_10_0820", 0x00c7078cU + 0U * 20U, 20U, patch_3_stock, patch_3_og },
+    { "t14_11_2820", 0x00c7078cU + 1U * 20U, 20U, patch_3_stock, patch_3_og },
+    { "t14_12_08c0", 0x00c7078cU + 2U * 20U, 20U, patch_3_stock, patch_3_og },
+    { "t14_13_28c0", 0x00c7078cU + 3U * 20U, 20U, patch_3_stock, patch_3_og },
+    { "t20_10_0820", 0x00d6886cU + 0U * 14U, 14U, patch_4_stock, patch_4_og },
+    { "t20_11_2820", 0x00d6886cU + 1U * 14U, 14U, patch_4_stock, patch_4_og },
+    { "t20_12_08c0", 0x00d6886cU + 2U * 14U, 14U, patch_4_stock, patch_4_og },
+    { "t20_13_28c0", 0x00d6886cU + 3U * 14U, 14U, patch_4_stock, patch_4_og },
+    { "t34_10_0820", 0x00d67d7cU + 0U * 38U, 38U, patch_5_stock, patch_5_og },
+    { "t34_11_2820", 0x00d67d7cU + 1U * 38U, 38U, patch_5_stock, patch_5_og },
+    { "t34_12_08c0", 0x00d67d7cU + 2U * 38U, 38U, patch_5_stock, patch_5_og },
+    { "t34_13_28c0", 0x00d67d7cU + 3U * 38U, 38U, patch_5_stock, patch_5_og },
+    { "t38_10_0820", 0x00d6836cU + 0U * 38U, 38U, patch_6_stock, patch_6_og },
+    { "t38_11_2820", 0x00d6836cU + 1U * 38U, 38U, patch_6_stock, patch_6_og },
+    { "t38_12_08c0", 0x00d6836cU + 2U * 38U, 38U, patch_6_stock, patch_6_og },
+    { "t38_13_28c0", 0x00d6836cU + 3U * 38U, 38U, patch_6_stock, patch_6_og },
     { "spi_row1_col11", 0x00f2eb97U, 1U, patch_7_stock, patch_7_og },
     { "spi_row6_col11", 0x00f2ebe7U, 1U, patch_8_stock, patch_8_og },
     { "spi_row7_col11", 0x00f2ebf7U, 1U, patch_9_stock, patch_9_og },
@@ -79,8 +91,14 @@ static const CpPatch kCpPatches[25] = {
     { "spi_data_reg0a", 0x01019c12U, 1U, patch_14_stock, patch_14_og },
     { "spi_data_reg25", 0x01019c7eU, 1U, patch_15_stock, patch_15_og },
     { "spi_data_reg48", 0x01019ccaU, 1U, patch_16_stock, patch_16_og },
-    { "size_class_0820", 0x00c754acU, 4U, patch_17_stock, patch_17_og },
-    { "crop_table_0820", 0x00c1800eU, 2U, patch_18_stock, patch_18_og },
+    { "size_class_0820", 0x00c754acU + 0U * 8U, 4U, patch_17_stock, patch_17_og },
+    { "size_class_2820", 0x00c754acU + 1U * 8U, 4U, patch_17_stock, patch_17_og },
+    { "size_class_08c0", 0x00c754acU + 2U * 8U, 4U, patch_17_stock, patch_17_og },
+    { "size_class_28c0", 0x00c754acU + 3U * 8U, 4U, patch_17_stock, patch_17_og },
+    { "crop_table_0820", 0x00c1800eU + 0U * 12U, 2U, patch_18_stock, patch_18_og },
+    { "crop_table_2820", 0x00c1800eU + 1U * 12U, 2U, patch_18_stock, patch_18_og },
+    { "crop_table_08c0", 0x00c1800eU + 2U * 12U, 2U, patch_18_stock, patch_18_og },
+    { "crop_table_28c0", 0x00c1800eU + 3U * 12U, 2U, patch_18_stock, patch_18_og },
     { "aspect_map_31a6e8", 0x004226e8U, 28U, patch_19_stock, patch_19_og },
     { "aspect_override_14a59a2", 0x014a59a2U, 1U, patch_20_stock, patch_20_og },
     { "aspect_tables_31eb68", 0x00426b68U, 120U, patch_21_stock, patch_21_og },
@@ -88,3 +106,85 @@ static const CpPatch kCpPatches[25] = {
     { "spi_row4_col11", 0x00f2ebc7U, 1U, patch_23_stock, patch_23_og },
     { "spi_data_reg04", 0x01019bfaU, 1U, patch_24_stock, patch_24_og },
 };
+
+// Surgical NTSC/PAL-preserving DrvParam[10..13] (0x01fe129c + k * 0x15c) 3:2 Open Gate patcher.
+// Preserves boot-computed NTSC (23.98p/29.97p/59.94p) and PAL (25p/50p) HMAX/VMAX/frame-period fields
+// across Low Base ISO (0x0820 / 0x08c0) and High Base ISO 12800 (0x2820 / 0x28c0) instead of overwriting
+// all 348 bytes with a single PAL 50 Hz snapshot.
+static const uint32_t kCpDrvParam4kBase = 0x01fe129cU;
+static const uint32_t kCpDrvParamStride = 0x0000015cU;
+static const uint32_t kCp4kModeIds[4] = { 0x00000820U, 0x00002820U, 0x000008c0U, 0x000028c0U };
+static const uint16_t kCpDrvTimingOffs[8] = { 0x00e6U, 0x00e8U, 0x00eaU, 0x00ecU, 0x014aU, 0x014cU, 0x014eU, 0x0150U };
+
+static inline int cp_patch_drvparam_4k_entry(
+    uint8_t *drv, uint32_t k, int enable_og, uint16_t (*saved_timing)[8], int *saved_valid)
+{
+    if (!drv || k >= 4U) return -1;
+    uint32_t mid = *reinterpret_cast<const uint32_t *>(drv + 0x20U);
+    if (mid != kCp4kModeIds[k]) return -1;
+
+    uint16_t cur_h = *reinterpret_cast<const uint16_t *>(drv + 0x62U);
+    if (cur_h != 2392U && cur_h != 2832U) return -1;
+
+    if (cur_h == 2392U && saved_timing && saved_valid && !saved_valid[k]) {
+        for (int i = 0; i < 8; ++i) {
+            saved_timing[k][i] = *reinterpret_cast<const uint16_t *>(drv + kCpDrvTimingOffs[i]);
+        }
+        saved_valid[k] = 1;
+    }
+
+    uint16_t st[8];
+    int have_st = (saved_timing && saved_valid && saved_valid[k]) ? 1 : 0;
+    if (have_st) {
+        for (int i = 0; i < 8; ++i) st[i] = saved_timing[k][i];
+    } else if (cur_h == 2392U) {
+        for (int i = 0; i < 8; ++i) st[i] = *reinterpret_cast<const uint16_t *>(drv + kCpDrvTimingOffs[i]);
+        have_st = 1;
+    }
+
+    const uint8_t *t34 = enable_og ? patch_5_og : patch_5_stock;
+    const uint8_t *t38 = enable_og ? patch_6_og : patch_6_stock;
+    const uint8_t *t14 = enable_og ? patch_3_og : patch_3_stock;
+    for (uint32_t i = 0; i < 38U; ++i) drv[0x48U + i] = t34[i];
+    for (uint32_t i = 0; i < 38U; ++i) drv[0x6eU + i] = t38[i];
+    for (uint32_t i = 0; i < 20U; ++i) drv[0xf8U + i] = t14[i];
+    *reinterpret_cast<uint16_t *>(drv + 0x0f2U) = enable_og ? 0U : 220U;
+    *reinterpret_cast<uint16_t *>(drv + 0x156U) = enable_og ? 37U : 235U;
+
+    if (enable_og) {
+        if (have_st) {
+            *reinterpret_cast<uint16_t *>(drv + 0x0e6U) = (uint16_t)(((uint32_t)st[0] * 254U + 75U) / 151U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0e8U) = (uint16_t)(((uint32_t)st[1] * 2832U + 1196U) / 2392U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0eaU) = (uint16_t)(((uint32_t)st[2] * 254U + 75U) / 151U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0ecU) = (uint16_t)(((uint32_t)st[3] * 2832U + 1196U) / 2392U);
+            *reinterpret_cast<uint16_t *>(drv + 0x14aU) = (uint16_t)(((uint32_t)st[4] * 42U + 22U) / 44U);
+            *reinterpret_cast<uint16_t *>(drv + 0x14cU) = (uint16_t)(((uint32_t)st[5] * 55U + 24U) / 48U);
+            *reinterpret_cast<uint16_t *>(drv + 0x14eU) = (uint16_t)(((uint32_t)st[6] * 42U + 22U) / 44U);
+            *reinterpret_cast<uint16_t *>(drv + 0x150U) = (uint16_t)(((uint32_t)st[7] * 55U + 24U) / 48U);
+        }
+    } else {
+        if (have_st) {
+            for (int i = 0; i < 8; ++i) {
+                *reinterpret_cast<uint16_t *>(drv + kCpDrvTimingOffs[i]) = st[i];
+            }
+        } else if (cur_h == 2832U) {
+            uint16_t e6  = *reinterpret_cast<const uint16_t *>(drv + 0x0e6U);
+            uint16_t e8  = *reinterpret_cast<const uint16_t *>(drv + 0x0e8U);
+            uint16_t ea  = *reinterpret_cast<const uint16_t *>(drv + 0x0eaU);
+            uint16_t ec  = *reinterpret_cast<const uint16_t *>(drv + 0x0ecU);
+            uint16_t t4a = *reinterpret_cast<const uint16_t *>(drv + 0x14aU);
+            uint16_t t4c = *reinterpret_cast<const uint16_t *>(drv + 0x14cU);
+            uint16_t t4e = *reinterpret_cast<const uint16_t *>(drv + 0x14eU);
+            uint16_t t50 = *reinterpret_cast<const uint16_t *>(drv + 0x150U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0e6U) = (uint16_t)(((uint32_t)e6 * 151U + 127U) / 254U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0e8U) = (uint16_t)(((uint32_t)e8 * 2392U + 1416U) / 2832U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0eaU) = (uint16_t)(((uint32_t)ea * 151U + 127U) / 254U);
+            *reinterpret_cast<uint16_t *>(drv + 0x0ecU) = (uint16_t)(((uint32_t)ec * 2392U + 1416U) / 2832U);
+            *reinterpret_cast<uint16_t *>(drv + 0x14aU) = (uint16_t)(((uint32_t)t4a * 44U + 21U) / 42U);
+            *reinterpret_cast<uint16_t *>(drv + 0x14cU) = (uint16_t)(((uint32_t)t4c * 48U + 27U) / 55U);
+            *reinterpret_cast<uint16_t *>(drv + 0x14eU) = (uint16_t)(((uint32_t)t4e * 44U + 21U) / 42U);
+            *reinterpret_cast<uint16_t *>(drv + 0x150U) = (uint16_t)(((uint32_t)t50 * 48U + 27U) / 55U);
+        }
+    }
+    return 0;
+}

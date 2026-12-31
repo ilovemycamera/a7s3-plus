@@ -66,7 +66,7 @@ JIRITSU_ERRORS = {
     0x10000008: 'file open failed on camera',
     0x10000009: 'short file write on camera',
     0x1000000d: 'mkdir /tmp/jiritsu failed',
-    0x1000000f: '/tmp/jiritsu partition full (>24 MiB)',
+    0x1000000f: '/tmp/jiritsu partition full (>24 MiB) — run "./install_clean_camera.sh --recover" to free space',
     0x10000015: 'DMM buffer alloc failed (set camera to idle Movie mode, close menu/playback)',
     0x1000001c: 'parent directory creation failed',
     0x10000201: 'invalid Jiritsu parameter',
@@ -157,7 +157,40 @@ def write_file(camera, path, data):
     return call(camera, SET_FILE2, b'\x00\xff\x00' + data)[:4]
 
 
-def run_script(camera, script, wait=4.0):
+def emergency_free_jiritsu_space(camera) -> int:
+    """Truncate existing oversized/temp files on /tmp/jiritsu via SET_FILE2 when libJit fails with ENOSPC (0x1000000f)."""
+    freed = 0
+    write_file(camera, BASE + 'a7c2-exec.out', b'ok\n')
+    fixed_candidates = (
+        BASE + 'string_english_f.uxc',
+        BASE + 'yc-frame.bin',
+        BASE + 'raw-sample.bin',
+        BASE + 'stage_og_menu_daemon.so',
+        BASE + 'stage_menu_repair.so',
+        BASE + 'doom1.wad',
+    )
+    for path in fixed_candidates:
+        blob = read_file(camera, path, limit=20_000_000)
+        if blob is not None and len(blob) > 1024:
+            if write_file(camera, path, b'') == b'\x00\x00\x00\x00':
+                freed += len(blob)
+    for prefix, max_idx in (('gzpart_', 640), ('dpart_', 64), ('p2part_', 64), ('st2_', 64)):
+        misses = 0
+        for idx in range(max_idx):
+            path = f'{BASE}{prefix}{idx:03d}'
+            blob = read_file(camera, path, limit=200_000)
+            if blob is None:
+                misses += 1
+                if misses >= 3:
+                    break
+                continue
+            misses = 0
+            if len(blob) > 0 and write_file(camera, path, b'') == b'\x00\x00\x00\x00':
+                freed += len(blob)
+    return freed
+
+
+def run_script(camera, script, wait=4.0, _retried_enospc=False):
     if not script.endswith('\n'):
         script += '\n'
     script += f'echo "A7JIT001 {NONCE} $?" > {BASE}a7c2-exec.status\n'
@@ -168,6 +201,10 @@ def run_script(camera, script, wait=4.0):
     r_stat = write_file(camera, BASE + 'a7c2-exec.status', b'A7JIT000 pending\n')
     r_req = write_file(camera, REQUEST, payload)
     if r_req != b'\x00\x00\x00\x00':
+        if r_req == b'\x0f\x00\x00\x10' and not _retried_enospc:
+            freed = emergency_free_jiritsu_space(camera)
+            print(f'[RECOVERY] /tmp/jiritsu full (0x1000000f); truncated {freed} bytes of temp files and retrying...')
+            return run_script(camera, script, wait=wait, _retried_enospc=True)
         raise RuntimeError(
             f'write REQUEST failed: {format_jiritsu_status(r_req)} '
             f'(start={format_jiritsu_status(r_start)}, status={format_jiritsu_status(r_stat)})'
@@ -180,6 +217,10 @@ def run_script(camera, script, wait=4.0):
         )
     result = write_file(camera, LIBJIT, PAYLOAD)
     if result != b'\x00\x00\x00\x00':
+        if result == b'\x0f\x00\x00\x10' and not _retried_enospc:
+            freed = emergency_free_jiritsu_space(camera)
+            print(f'[RECOVERY] libJit ENOSPC (0x1000000f); truncated {freed} bytes of temp files and retrying...')
+            return run_script(camera, script, wait=wait, _retried_enospc=True)
         raise RuntimeError(f'libJit write/dlopen failed: {format_jiritsu_status(result)}')
     time.sleep(wait)
     start = read_file(camera, BASE + 'a7c2-exec.start')

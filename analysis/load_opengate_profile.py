@@ -40,8 +40,19 @@ if (ROOT / 'vendor').exists():
 sys.path.insert(0, str(ROOT / 'analysis'))
 sys.path.insert(0, str(ROOT / 'sony-pmca-re'))
 
-from stand import complete, read_file, write_file, unmount_pmhome, run_script, LIBJIT
+from stand import (
+    complete,
+    read_file,
+    write_file,
+    unmount_pmhome,
+    run_script,
+    LIBJIT,
+    format_jiritsu_status,
+    emergency_free_jiritsu_space,
+)
 from pmca.commands.usb import senserShellCommand
+
+MAX_DOOM_WAD_BYTES = 8_500_000  # /tmp/jiritsu is 24 MiB total; only Shareware DOOM1.WAD (~4.2 MB) fits safely
 
 ENABLE_PERSISTENT = '--persistent' in sys.argv
 FORCE_RELOAD = '--reload' in sys.argv
@@ -54,7 +65,7 @@ if ARG in ('1', '6', 'fhd1', 'noaction'):
 
 
 def ensure_doom_wad_gz():
-    """Locate or compress user-supplied DOOM1.WAD / freedoom1.wad into runtime/doom1.wad.gz."""
+    """Locate or compress user-supplied Shareware DOOM1.WAD (<= 8.5 MB) into runtime/doom1.wad.gz."""
     import gzip
     import struct
     gz_path = ROOT / 'runtime' / 'doom1.wad.gz'
@@ -62,15 +73,43 @@ def ensure_doom_wad_gz():
         ROOT / 'DOOM1.WAD', ROOT / 'doom1.wad', ROOT / 'freedoom1.wad', ROOT / 'DOOM.WAD', ROOT / 'doom.wad',
         ROOT / 'runtime' / 'DOOM1.WAD', ROOT / 'runtime' / 'doom1.wad', ROOT / 'runtime' / 'freedoom1.wad',
     ]
+    oversized = []
     for cand in candidates:
         if cand.is_file() and cand.stat().st_size > 100_000:
+            sz = cand.stat().st_size
+            if sz > MAX_DOOM_WAD_BYTES:
+                oversized.append((cand, sz))
+                continue
             raw = cand.read_bytes()
+            if raw[:4] not in (b'IWAD', b'PWAD'):
+                sys.exit(f'[ERROR] {cand.name} is not a valid DOOM IWAD/PWAD file (bad header {raw[:4]!r}).')
             if not gz_path.exists() or cand.stat().st_mtime > gz_path.stat().st_mtime:
                 print(f'[WAD] Compressing {cand.name} ({len(raw)} bytes) -> runtime/doom1.wad.gz ...')
                 gz_path.write_bytes(gzip.compress(raw, compresslevel=9))
             return gz_path, len(raw)
+    if oversized:
+        bad_cand, bad_sz = oversized[0]
+        if gz_path.is_file():
+            try:
+                cached_sz = struct.unpack('<I', gz_path.read_bytes()[-4:])[0]
+                if cached_sz > MAX_DOOM_WAD_BYTES:
+                    gz_path.unlink()
+            except Exception:
+                pass
+        sys.exit(
+            f'[ERROR] {bad_cand.name} is {bad_sz / (1024 * 1024):.1f} MB, which exceeds the 8.5 MB camera limit!\n'
+            f'        The camera\'s /tmp/jiritsu partition is only 24 MiB total.\n'
+            f'        Remove {bad_cand.name} and use the 1993 Shareware DOOM1.WAD (~4.2 MB, Episode 1 E1M1) instead,\n'
+            f'        or run "./install_clean_camera.sh og_menu" to load Open Gate 3:2 + Cinema Unlocks without DOOM.'
+        )
     if gz_path.is_file() and gz_path.stat().st_size > 50_000:
         raw_sz = struct.unpack('<I', gz_path.read_bytes()[-4:])[0]
+        if raw_sz > MAX_DOOM_WAD_BYTES:
+            gz_path.unlink()
+            sys.exit(
+                f'[ERROR] Cached runtime/doom1.wad.gz unpacked size ({raw_sz / (1024 * 1024):.1f} MB) exceeds 8.5 MB.\n'
+                f'        Removed oversized runtime/doom1.wad.gz; place Shareware DOOM1.WAD (~4.2 MB) and re-run.'
+            )
         return gz_path, raw_sz
     return None, 0
 
@@ -119,8 +158,12 @@ def load_one_so(camera, so_path: Path, wait_s: float = 2.5):
     payload = so_path.read_bytes()
     print(f'[STEP] Loading {so_path.name} ({len(payload)} bytes) via LIBJIT...')
     res = write_file(camera, LIBJIT, payload)
+    if res == b'\x0f\x00\x00\x10':
+        freed = emergency_free_jiritsu_space(camera)
+        print(f'[RECOVERY] /tmp/jiritsu full while writing {so_path.name}; freed {freed} bytes and retrying...')
+        res = write_file(camera, LIBJIT, payload)
     if res != b'\x00\x00\x00\x00':
-        raise RuntimeError(f'write LIBJIT ({so_path.name}) failed: {res.hex()}')
+        raise RuntimeError(f'write LIBJIT ({so_path.name}) failed: {format_jiritsu_status(res)}')
     time.sleep(wait_s)
     print(f'[STEP] Finished {so_path.name} (waited {wait_s}s)')
 
@@ -154,26 +197,60 @@ def ensure_base_loaded(camera):
 
 
 def upload_chunked_gz(camera, gz_path: Path, remote_target: str, expected_size: int = 0):
+    import struct
+    if expected_size <= 0 and gz_path.suffix == '.gz':
+        raw_gz = gz_path.read_bytes()
+        if len(raw_gz) >= 18:
+            expected_size = struct.unpack('<I', raw_gz[-4:])[0]
     if expected_size > 0:
-        chk = run_script(camera, f"wc -c < {remote_target} 2>/dev/null || echo 0", wait=1.5).strip()
-        if chk.endswith(str(expected_size)):
+        chk = run_script(camera, f"wc -c < {remote_target} 2>/dev/null || echo 0", wait=1.2).strip().splitlines()
+        cur_sz = int(chk[-1].strip()) if chk and chk[-1].strip().isdigit() else 0
+        if cur_sz == expected_size:
             print(f'{remote_target} already present ({expected_size} bytes), skipping upload')
             return
     data = gz_path.read_bytes()
+    # Remove any old target or leftover chunks first, then verify /tmp/jiritsu has enough free space
+    df_txt = run_script(
+        camera,
+        f"rm -f {remote_target} /tmp/jiritsu/gzpart_*; df -Pk /tmp/jiritsu | tail -n 1",
+        wait=1.2,
+    ).strip()
+    df_parts = df_txt.split()
+    if len(df_parts) >= 4 and df_parts[3].isdigit():
+        avail_bytes = int(df_parts[3]) * 1024
+        # Stream-deleting gzpart_* during gunzip means peak usage is max(compressed + unpacked_in_flight) <= data + expected_size
+        need_bytes = max(len(data), expected_size) + min(len(data), 512 * 1024) + 1_048_576
+        if avail_bytes < need_bytes:
+            raise RuntimeError(
+                f'Not enough free space in /tmp/jiritsu for {remote_target}: '
+                f'available {avail_bytes // 1024} KB, need ~{need_bytes // 1024} KB (df: {df_txt})'
+            )
     chunk_sz = 24576  # < 32KB SenserChunkSize so USB-C Smart Hubs never stall on multi-frame ZLP transfers
     chunks = [data[i:i + chunk_sz] for i in range(0, len(data), chunk_sz)]
     print(f'Uploading {gz_path.name} ({len(data)} bytes in {len(chunks)} chunks of 24KB)...')
     for idx, ch in enumerate(chunks):
         res = write_file(camera, f'/tmp/jiritsu/gzpart_{idx:03d}', ch)
         if res != b'\x00\x00\x00\x00':
-            raise RuntimeError(f'chunk {idx} write failed: {res.hex()}')
+            run_script(camera, 'rm -f /tmp/jiritsu/gzpart_*', wait=1.0)
+            raise RuntimeError(f'chunk {idx} write failed: {format_jiritsu_status(res)}')
+    unpack_wait = max(3.5, min(15.0, 2.0 + len(chunks) * 0.04))
     out = run_script(
         camera,
-        f"rm -f {remote_target}; cat /tmp/jiritsu/gzpart_* | /bin/busybox gunzip -c > {remote_target} 2>&1; "
-        f"rm -f /tmp/jiritsu/gzpart_*; chmod 755 {remote_target}; ls -l {remote_target}",
-        wait=3.0,
+        f'rm -f {remote_target}; '
+        f'(for f in /tmp/jiritsu/gzpart_*; do [ -f "$f" ] || continue; cat "$f"; rm -f "$f"; done) '
+        f'| /bin/busybox gunzip -c > {remote_target} 2>/dev/null; '
+        f'rm -f /tmp/jiritsu/gzpart_*; chmod 755 {remote_target} 2>/dev/null; '
+        f'wc -c < {remote_target} 2>/dev/null || echo 0',
+        wait=unpack_wait,
     ).strip()
-    print(f'Unpacked -> {out}')
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    got_sz = int(lines[-1]) if lines and lines[-1].isdigit() else -1
+    if (expected_size > 0 and got_sz != expected_size) or got_sz <= 0:
+        run_script(camera, f'rm -f {remote_target} /tmp/jiritsu/gzpart_*', wait=1.0)
+        raise RuntimeError(
+            f'Unpack verification failed for {remote_target}: got {got_sz} bytes, expected {expected_size} bytes (out={out!r})'
+        )
+    print(f'Unpacked -> {remote_target} ({got_sz} bytes, verified OK)')
 
 
 def upload_bytes_24k_gz(camera, raw_bytes: bytes, remote_target: str):
@@ -184,13 +261,23 @@ def upload_bytes_24k_gz(camera, raw_bytes: bytes, remote_target: str):
     for idx, ch in enumerate(chunks):
         res = write_file(camera, f'/tmp/jiritsu/dpart_{idx:03d}', ch)
         if res != b'\x00\x00\x00\x00':
-            raise RuntimeError(f'daemon chunk {idx} write failed: {res.hex()}')
-    run_script(
+            run_script(camera, 'rm -f /tmp/jiritsu/dpart_*', wait=0.8)
+            raise RuntimeError(f'daemon chunk {idx} write failed: {format_jiritsu_status(res)}')
+    unpack_wait = max(1.5, min(6.0, 1.2 + len(chunks) * 0.04))
+    out = run_script(
         camera,
-        f'rm -f {remote_target}; cat /tmp/jiritsu/dpart_* | /bin/busybox gunzip -c > {remote_target}; '
-        f'rm -f /tmp/jiritsu/dpart_*; chmod 755 {remote_target}',
-        wait=1.2,
-    )
+        f'rm -f {remote_target}; '
+        f'(for f in /tmp/jiritsu/dpart_*; do [ -f "$f" ] || continue; cat "$f"; rm -f "$f"; done) '
+        f'| /bin/busybox gunzip -c > {remote_target}; '
+        f'rm -f /tmp/jiritsu/dpart_*; chmod 755 {remote_target}; '
+        f'wc -c < {remote_target} 2>/dev/null || echo 0',
+        wait=unpack_wait,
+    ).strip()
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    got_sz = int(lines[-1]) if lines and lines[-1].isdigit() else -1
+    if got_sz != len(raw_bytes):
+        run_script(camera, f'rm -f {remote_target} /tmp/jiritsu/dpart_*', wait=0.8)
+        raise RuntimeError(f'daemon unpack mismatch for {remote_target}: got {got_sz}B, expected {len(raw_bytes)}B')
     return b'\x00\x00\x00\x00'
 
 
@@ -198,6 +285,17 @@ def runner(camera):
     global ran_ok
     complete(camera)
     write_file(camera, '/tmp/jiritsu/a7c2-exec.out', b'ok\n')
+    # Purge stale upload chunks or oversized retail WAD remnants so /tmp/jiritsu never runs out of space (Issue #3)
+    cleanup_info = run_script(
+        camera,
+        'rm -f /tmp/jiritsu/gzpart_* /tmp/jiritsu/dpart_* /tmp/jiritsu/p2part_* /tmp/jiritsu/st2_* '
+        '/tmp/jiritsu/stage_* /tmp/jiritsu/yc-frame.bin /tmp/jiritsu/raw-sample.bin 2>/dev/null; '
+        'if [ -f /tmp/jiritsu/doom1.wad ] && [ "$(wc -c < /tmp/jiritsu/doom1.wad 2>/dev/null || echo 0)" -gt 8500000 ]; then '
+        'echo PURGED_OVERSIZED_WAD; rm -f /tmp/jiritsu/doom1.wad; fi; '
+        'df -Pk /tmp/jiritsu | tail -n 1',
+        wait=1.2,
+    ).strip()
+    print(f'=== JIRITSU STORAGE CHECK ===\n{cleanup_info}')
     pp_log = (read_file(camera, '/tmp/jiritsu/persistent-preload.log') or b'').decode('utf-8', 'replace').strip()
     cb_once = (read_file(camera, '/tmp/jiritsu/cb_once') or b'').decode('utf-8', 'replace').strip()
     bt_log = (read_file(camera, '/proc/snsc_boot_time') or b'').decode('utf-8', 'replace').strip()

@@ -3,6 +3,7 @@
 #include "og_2560_patches.h"
 #include "exposure_assist_core.h"
 #include "sraw_recorder.h"
+#include "uxc_multilang_patch.h"
 
 extern "C" {
 int pthread_create(uint64_t *thread, const void *attr, void *(*start_routine)(void *), void *arg);
@@ -171,10 +172,18 @@ static const Patch4 kCpSurgicalVef2560[] = {
     { 0x00ff32d4U, 0x008700f0U, 0x00a000f0U },
 };
 
-static uint8_t g_saved_hevc_lvl[320];
+static uint8_t g_saved_hevc_lvl[544];
 static int g_saved_hevc_lvl_valid = 0;
-static uint16_t g_saved_ddx_bidx[2][2] = {{9, 10}, {9, 10}};
-static int g_saved_ddx_valid[2][2] = {{0, 0}, {0, 0}};
+static uint16_t g_saved_ddx_bidx[2][4][2] = {
+    {{9, 10}, {9, 10}, {9, 10}, {9, 10}},
+    {{9, 10}, {9, 10}, {9, 10}, {9, 10}}
+};
+static int g_saved_ddx_valid[2][4][2] = {
+    {{0, 0}, {0, 0}, {0, 0}, {0, 0}},
+    {{0, 0}, {0, 0}, {0, 0}, {0, 0}}
+};
+static uint16_t g_saved_drv_timing[4][8];
+static int g_saved_drv_valid[4] = {0, 0, 0, 0};
 
 static char maps_buf[131072];
 static long g_log_fd = -1;
@@ -190,6 +199,8 @@ static volatile int g_last_mode = 1;
 static volatile int g_desired_og_mode = 0;
 static volatile int g_applied_hw_mode = 0;
 static volatile uint32_t g_was_usb = 0;
+static volatile uint32_t g_was_movie_pb = 0;
+static volatile uint32_t g_was_still_pb = 0;
 static volatile uint32_t g_dma_busy = 0;
 static volatile uint32_t g_assist_in_dma = 0;
 static volatile uint32_t g_assist_mode = 0;
@@ -230,6 +241,11 @@ __attribute__((visibility("hidden"))) uint64_t g_orig_fbrm_swap_ret = 0;
 __attribute__((visibility("hidden"))) void call_orig_fbrm_swap(void *fbrm, int flag, void *rect);
 __attribute__((visibility("hidden"))) uint64_t g_orig_get_off_bmp_ret = 0;
 __attribute__((visibility("hidden"))) int call_orig_get_off_bmp(void **out_bmp);
+__attribute__((visibility("hidden"))) uint64_t g_35538dc_va = 0;
+__attribute__((visibility("hidden"))) uint64_t g_3553914_va = 0;
+__attribute__((visibility("hidden"))) uint64_t g_35538b8_va = 0;
+__attribute__((visibility("hidden"))) uint32_t eval_batch_dist_val(uint32_t raw_w0);
+__attribute__((visibility("hidden"))) void hook_35538a8(void);
 }
 
 __asm__(
@@ -282,7 +298,59 @@ __asm__(
     "adrp x16, g_orig_get_off_bmp_ret\n"
     "ldr x16, [x16, :lo12:g_orig_get_off_bmp_ret]\n"
     "br x16\n"
+    ".align 4\n"
+    ".global hook_35538a8\n"
+    ".hidden hook_35538a8\n"
+    ".hidden g_35538dc_va\n"
+    ".hidden g_3553914_va\n"
+    ".hidden g_35538b8_va\n"
+    ".hidden eval_batch_dist_val\n"
+    "hook_35538a8:\n"
+    "stp x29, x30, [sp, #-0x60]!\n"
+    "stp x1, x2,   [sp, #0x10]\n"
+    "stp x3, x4,   [sp, #0x20]\n"
+    "stp x5, x6,   [sp, #0x30]\n"
+    "stp x7, x8,   [sp, #0x40]\n"
+    "stp x9, x10,  [sp, #0x50]\n"
+    "stp x11, x12, [sp, #-0x30]!\n"
+    "stp x13, x14, [sp, #0x10]\n"
+    "stp x15, x17, [sp, #0x20]\n"
+    "ldr w0, [x19, #0x578]\n"
+    "bl eval_batch_dist_val\n"
+    "ldp x15, x17, [sp, #0x20]\n"
+    "ldp x13, x14, [sp, #0x10]\n"
+    "ldp x11, x12, [sp], #0x30\n"
+    "ldp x9, x10,  [sp, #0x50]\n"
+    "ldp x7, x8,   [sp, #0x40]\n"
+    "ldp x5, x6,   [sp, #0x30]\n"
+    "ldp x3, x4,   [sp, #0x20]\n"
+    "ldp x1, x2,   [sp, #0x10]\n"
+    "ldp x29, x30, [sp], #0x60\n"
+    "cbz w0, 1f\n"
+    "cmp w0, #1\n"
+    "b.eq 2f\n"
+    "adrp x16, g_35538b8_va\n"
+    "ldr x16, [x16, :lo12:g_35538b8_va]\n"
+    "br x16\n"
+    "1:\n"
+    "adrp x16, g_35538dc_va\n"
+    "ldr x16, [x16, :lo12:g_35538dc_va]\n"
+    "br x16\n"
+    "2:\n"
+    "adrp x16, g_3553914_va\n"
+    "ldr x16, [x16, :lo12:g_3553914_va]\n"
+    "br x16\n"
 );
+
+static inline int is_ee_running(void) {
+    if (!g_appfw_base) return 0;
+    uint32_t ee_b10  = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
+    uint32_t ee_busy = *(volatile uint32_t *)(g_appfw_base + 0x7f7ce38);
+    // Matches Sony's 0x26eceac guard plus Playback -1 (0xffffffff) filter:
+    // ee_b10 is 0xffffffff in Playback (SYS=4/5), 0 when stopped, and 1 when EE is running;
+    // 0x7f7ce38 is 1 while EE transition is busy and 0 when ready.
+    return (ee_b10 != 0U) && (ee_b10 != 0xffffffffU) && (ee_busy != 1U);
+}
 
 static inline int is_movie_or_sq_exp(uint32_t exp) {
     if (exp > 28U) return 0;
@@ -1159,8 +1227,45 @@ extern "C" void hook_ei_high_step(void *ctx, int delta) {
     step_ei_value(ctx, delta, 0x7f851d0U, 0x26c9aa0U, 13, 25); // Base ISO 12800: 3200..51200 EI
 }
 
+// Lens Distortion Compensation bypass in 3:2 Open Gate Movie/S&Q modes (GitHub Issue #2):
+// CP's hardware lens distortion warp mesh is built for 16:9 (2160 rows), causing a visible horizontal
+// seam at ~row 2160/2560 when Lens Distortion Comp. = Auto (which many Sony lenses grey-lock to Auto).
+// Hooking both standalone PID 0x4080 (0x355c4b0) and batch EE-start PID 0x4080 (0x35538a8) forces
+// Distortion Comp. = OFF in 3:2 Open Gate Movie/S&Q without touching NVRAM or Still Photo (SYS=2) / 16:9.
+extern "C" __attribute__((visibility("hidden"))) uint32_t eval_batch_dist_val(uint32_t raw_w0) {
+    if (g_appfw_base && g_last_mode == 1) {
+        uint32_t cur_sys = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
+        if (cur_sys != 2U) {
+            return 1U; // 1 = OFF in batch EE start packet
+        }
+    }
+    return raw_w0;
+}
+
+extern "C" void hook_355c4b0(const uint32_t *in_b, uint32_t *out) {
+    if (!g_appfw_base || !in_b) {
+        if (out) *out = 0U;
+        return;
+    }
+    uint32_t seq_num  = in_b[0];
+    uint32_t dist_val = eval_batch_dist_val(in_b[1]); // 0 = Auto (msg[8]=1), 1 = Off (msg[8]=0)
+    uint8_t msg[16];
+    for (int i = 0; i < 16; ++i) msg[i] = 0;
+    msg[0] = 5U;
+    *(uint16_t *)(msg + 2) = 0x4080U;
+    *(uint32_t *)(msg + 4) = seq_num;
+    if (dist_val == 0U) {
+        msg[8] = 1U;
+    }
+    reinterpret_cast<void (*)(uint16_t, const void *, uint64_t)>(g_appfw_base + 0x3691938)(
+        0x4080U, msg + 8, 4ULL);
+    reinterpret_cast<void (*)(uint32_t, const void *, uint64_t, uint32_t, uint64_t, uint64_t)>(g_appfw_base + 0x355277c)(
+        0x90030001U, msg, 12ULL, 0U, 0ULL, 0ULL);
+    if (out) *out = 0U;
+}
+
 static void install_hook16(uint64_t target_va, void *hook_fn) {
-    sc4(226, (long)(target_va & ~0xfffULL), 4096, 7, 0);
+    sc4(226, (long)(target_va & ~0xfffULL), 8192, 7, 0);
     *(volatile uint32_t *)(target_va + 0) = 0x58000050U; // ldr x16, #8
     *(volatile uint32_t *)(target_va + 4) = 0xd61f0200U; // br x16
     *(volatile uint64_t *)(target_va + 8) = (uint64_t)hook_fn;
@@ -1208,6 +1313,14 @@ static void restore_stock_4b72818(void) {
 
     // Install 16-byte hook on 0x355bda0 (PID 0x401c PID_SET_SHUT_DRIVE for hardware Shutter Angle)
     install_hook16(g_appfw_base + 0x355bda0, (void *)&hook_355bda0);
+
+    // Install 16-byte hooks on 0x355c4b0 and 0x35538a8 (PID 0x4080 Lens Distortion Comp bypass in 3:2 Open Gate)
+    g_35538dc_va = g_appfw_base + 0x35538dcULL;
+    g_3553914_va = g_appfw_base + 0x3553914ULL;
+    g_35538b8_va = g_appfw_base + 0x35538b8ULL;
+    __sync_synchronize();
+    install_hook16(g_appfw_base + 0x355c4b0, (void *)&hook_355c4b0);
+    install_hook16(g_appfw_base + 0x35538a8, (void *)&hook_35538a8);
 
     // Install 16-byte hook on 0x26a6f4c (Shutter Angle wheel stepper -> native 0x26a70ac)
     g_orig_26a6f5c = g_appfw_base + 0x26a6f5c;
@@ -1438,8 +1551,9 @@ static void apply_all_og_patches(int mode, const char *reason, int do_refresh) {
                 }
 
                 // HEVC EncStart Vsize_Core0 (1088 <-> 1280) and Level (-> 0xb4 Level 6.0, saved for clean restore)
+                // Covers full 0x3bd2f8..0x3def00 table including 59.94p NTSC XAVC HS 4K entries at 0x3dccf8..0x3de7f8.
                 uint32_t hevc_v0_og = 0, hevc_lvl_og = 0, idx = 0;
-                for (uint32_t off = 0x3bd2f8U; off < 0x3d0ef8U && idx < 320U; off += 0x100U, ++idx) {
+                for (uint32_t off = 0x3bd2f8U; off < 0x3df000U && idx < 544U; off += 0x100U, ++idx) {
                     if (!g_saved_hevc_lvl_valid) {
                         g_saved_hevc_lvl[idx] = *(volatile uint8_t *)(av_ptr + off + 0x9eU);
                     }
@@ -1540,6 +1654,34 @@ static void apply_all_og_patches(int mode, const char *reason, int do_refresh) {
                         }
                     }
 
+                    // Surgical NTSC/PAL-preserving DrvParam[10..13] (0x0820, 0x2820, 0x08c0, 0x28c0)
+                    for (uint32_t k = 0; k < 4U; ++k) {
+                        uint32_t drv_addr = kCpDrvParam4kBase + k * kCpDrvParamStride;
+                        uint32_t aligned_start = drv_addr & ~0x3fU;
+                        uint32_t aligned_end = (drv_addr + kCpDrvParamStride + 0x3fU) & ~0x3fU;
+                        uint32_t aligned_size = aligned_end - aligned_start;
+                        uint32_t offset = drv_addr - aligned_start;
+
+                        for (uint32_t i = 0; i < aligned_size; ++i) buf[i] = 0;
+                        if (my_sen_dma_cached(0, aligned_start, dmm_phys, buf, aligned_size) != 0) {
+                            ++cp_oth;
+                            continue;
+                        }
+                        if (cp_patch_drvparam_4k_entry(buf + offset, k, en, g_saved_drv_timing, g_saved_drv_valid) != 0) {
+                            ++cp_oth;
+                            continue;
+                        }
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        if (my_sen_dma_cached(1, dmm_phys, aligned_start, buf, aligned_size) == 0) {
+                            uint16_t cur_h = *(const uint16_t *)(buf + offset + 0x62U);
+                            if (cur_h == 2832U) ++cp_og;
+                            else if (cur_h == 2392U) ++cp_st;
+                            else ++cp_oth;
+                        } else {
+                            ++cp_oth;
+                        }
+                    }
+
                     uint32_t num_vef = sizeof(kCpSurgicalVef2560) / sizeof(Patch4);
                     uint32_t vef_og = 0, vef_st = 0, vef_oth = 0;
                     for (uint32_t idx = 0; idx < num_vef; ++idx) {
@@ -1613,14 +1755,15 @@ static void apply_all_og_patches(int mode, const char *reason, int do_refresh) {
                             uint8_t *kp = buf + key_off + 0x18U + k * 8U;
                             uint32_t dm = *(uint32_t *)(kp + 0);
                             uint8_t flg = kp[4];
-                            if (dm == 0x00000820U && (flg == 1U || flg == 2U)) {
+                            int midx = (dm == 0x0820U) ? 0 : (dm == 0x2820U) ? 1 : (dm == 0x08c0U) ? 2 : (dm == 0x28c0U) ? 3 : -1;
+                            if (midx >= 0 && (flg == 1U || flg == 2U)) {
                                 int slot = (flg == 1U) ? 0 : 1;
                                 uint16_t *bp = (uint16_t *)(kp + 6);
-                                if (!g_saved_ddx_valid[t][slot]) {
-                                    g_saved_ddx_bidx[t][slot] = (*bp != 0U) ? *bp : (uint16_t)((flg == 1U) ? 9U : 10U);
-                                    g_saved_ddx_valid[t][slot] = 1;
+                                if (!g_saved_ddx_valid[t][midx][slot]) {
+                                    g_saved_ddx_bidx[t][midx][slot] = (*bp != 0U) ? *bp : (uint16_t)((flg == 1U) ? 9U : 10U);
+                                    g_saved_ddx_valid[t][midx][slot] = 1;
                                 }
-                                uint16_t want = en ? 0U : g_saved_ddx_bidx[t][slot];
+                                uint16_t want = en ? 0U : g_saved_ddx_bidx[t][midx][slot];
                                 if (*bp != want) {
                                     *bp = want;
                                     dirty = 1;
@@ -1638,11 +1781,12 @@ static void apply_all_og_patches(int mode, const char *reason, int do_refresh) {
                             uint8_t *kp = buf + key_off + 0x18U + k * 8U;
                             uint32_t dm = *(uint32_t *)(kp + 0);
                             uint8_t flg = kp[4];
-                            if (dm == 0x00000820U && (flg == 1U || flg == 2U)) {
+                            int midx = (dm == 0x0820U) ? 0 : (dm == 0x2820U) ? 1 : (dm == 0x08c0U) ? 2 : (dm == 0x28c0U) ? 3 : -1;
+                            if (midx >= 0 && (flg == 1U || flg == 2U)) {
                                 int slot = (flg == 1U) ? 0 : 1;
                                 uint16_t cur_b = *(uint16_t *)(kp + 6);
                                 if (cur_b == 0U) ++ddx_og;
-                                else if (cur_b == g_saved_ddx_bidx[t][slot]) ++ddx_st;
+                                else if (cur_b == g_saved_ddx_bidx[t][midx][slot]) ++ddx_st;
                                 else ++ddx_oth;
                             }
                         }
@@ -1719,8 +1863,8 @@ static void execute_sensor_mode_bounce(void) {
     uint32_t ee_b10  = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
     uint32_t rec360  = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
 
-    // Matches Sony's 0x26eceac guards: SYSTEM_MODE_REC_MOVIE (3), OPT=0, B340=0 (ready), EEB10!=0 (EE running), REC360=0 (not rec)
-    if (pre_sys != 3U || pre_opt != 0U || busy340 != 0U || ee_b10 == 0U || rec360 != 0U || !is_movie_or_sq_exp(pre_exp)) {
+    // Matches Sony's 0x26eceac guards: SYSTEM_MODE_REC_MOVIE (3), OPT=0, B340=0 (ready), is_ee_running(), REC360=0 (not rec)
+    if (pre_sys != 3U || pre_opt != 0U || busy340 != 0U || !is_ee_running() || rec360 != 0U || !is_movie_or_sq_exp(pre_exp)) {
         return;
     }
 
@@ -1757,11 +1901,13 @@ static void execute_sensor_mode_bounce(void) {
 
     void *seq_mgr = reinterpret_cast<GetSeqMgrFn>(g_appfw_base + 0x31a2cd4)();
     PostSeqFn post_set_movie_format = reinterpret_cast<PostSeqFn>(g_appfw_base + 0x3283258);
+    PostSeqFn post_set_dist_corr    = reinterpret_cast<PostSeqFn>(g_appfw_base + 0x327b944);
     PostSeqFn post_restart_ee       = reinterpret_cast<PostSeqFn>(g_appfw_base + 0x32ba768);
     PostSeqFn post_hdmi_res         = reinterpret_cast<PostSeqFn>(g_appfw_base + 0x32828bc);
 
     uint64_t dummy_buf[4] = {0, 0, 0, 0};
     post_set_movie_format(seq_mgr, 0xf3U, dummy_buf, 1U);
+    post_set_dist_corr(seq_mgr, 0xb4U, dummy_buf, 1U);
     usleep(200000);
     post_restart_ee(seq_mgr, 0x2bfU, dummy_buf, 1U);
     post_hdmi_res(seq_mgr, 0xeeU, dummy_buf, 1U);
@@ -1771,8 +1917,7 @@ static void execute_sensor_mode_bounce(void) {
     for (int i = 0; i < 40; ++i) {
         uint32_t s = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
         uint32_t b = *(volatile uint32_t *)(g_appfw_base + 0x7f72340);
-        uint32_t e = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
-        if (s == 3U && b == 0U && e != 0U) {
+        if (s == 3U && b == 0U && is_ee_running()) {
             if (++stable_idle >= 3) break;
         } else {
             stable_idle = 0;
@@ -1810,21 +1955,13 @@ static void execute_sensor_mode_bounce(void) {
     }
 }
 
-static void pwrite_uxc_str(long fd, uint32_t off, uint32_t max_len, const char *str) {
-    char tmp[160];
-    if (max_len > sizeof(tmp)) max_len = sizeof(tmp);
-    for (uint32_t i = 0; i < max_len; ++i) tmp[i] = 0;
-    for (uint32_t i = 0; str[i] && i < max_len; ++i) tmp[i] = str[i];
-    sc4(68, fd, (long)tmp, max_len, off);
-}
-
-static void replace_ram_uxc_str(uint8_t *buf, uint32_t off, uint32_t max_len, const char *str) {
-    uint64_t p1 = ((uint64_t)(buf + off)) & ~0xfffULL;
-    uint64_t p2 = ((uint64_t)(buf + off + max_len)) & ~0xfffULL;
-    sc4(226, (long)p1, 0x1000, 3, 0);
-    if (p2 != p1) sc4(226, (long)p2, 0x1000, 3, 0);
-    for (uint32_t i = 0; i < max_len; ++i) buf[off + i] = 0;
-    for (uint32_t i = 0; str[i] && i < max_len; ++i) buf[off + i] = (uint8_t)str[i];
+static void uxc_ram_make_writable(uint64_t addr, uint32_t len) {
+    if (len == 0U) return;
+    uint64_t p1 = addr & ~0xfffULL;
+    uint64_t p2 = (addr + len - 1ULL) & ~0xfffULL;
+    for (uint64_t p = p1; p <= p2; p += 0x1000ULL) {
+        sc4(226, (long)p, 0x1000, 3, 0);
+    }
 }
 
 static int g_pfd[2] = {-1, -1};
@@ -1843,55 +1980,7 @@ static void try_patch_ram_uxc_cand(uint64_t cand) {
     if (!safe_read_mem(cand, tmp, 16)) return;
     if (tmp[0] == 0x75 && tmp[1] == 0x78 && tmp[2] == 0x63 && tmp[3] == 0x07 &&
         tmp[10] == 0xe3 && tmp[11] == 0x00) {
-        uint8_t lang = tmp[8];
-        uint32_t probe_off = (lang == 0x0f) ? 0x3d500U : 0x22100U;
-        if (!safe_read_mem(cand + probe_off, tmp, 16)) return;
-        uint8_t *ram_uxc = reinterpret_cast<uint8_t *>(cand);
-        if (lang == 0x08 && ram_uxc[0x0c2bc] == 0x34 && ram_uxc[0x0c2bd] == 0x65) {
-            replace_ram_uxc_str(ram_uxc, 0x0c2bc + 4, 3, "\xee\x99\xa0");
-            replace_ram_uxc_str(ram_uxc, 0x0c2d8 + 4, 3, "\xee\x82\x8b");
-            replace_ram_uxc_str(ram_uxc, 0x20ff0, 4, "2.0x");
-            replace_ram_uxc_str(ram_uxc, 0x2101c, 25, "Open Gate 3:2 3840x2560");
-            replace_ram_uxc_str(ram_uxc, 0x0c2c3, 17, "1993 DOOM (E1M1)");
-            replace_ram_uxc_str(ram_uxc, 0x0c2df, 17, "1993 DOOM (E1M1)");
-            replace_ram_uxc_str(ram_uxc, 0x0c1d8, 82, "Launches classic 1993 DOOM (E1M1: Hangar) with music & sound effects.");
-            replace_ram_uxc_str(ram_uxc, 0x0c230, 68, "Exits DOOM overlay and returns to normal camera display.");
-            replace_ram_uxc_str(ram_uxc, 0x0c27c, 60, "Launches classic 1993 DOOM (E1M1: Hangar) on camera screen.");
-            replace_ram_uxc_str(ram_uxc, 0x09344, 23, "\xee\x99\xa4" "Exposure Assist");
-            replace_ram_uxc_str(ram_uxc, 0x1d164, 13, "False Color");
-            replace_ram_uxc_str(ram_uxc, 0x1d178, 26, "Waveform");
-            replace_ram_uxc_str(ram_uxc, 0x1d198, 51, "FC + Waveform");
-            replace_ram_uxc_str(ram_uxc, 0x092a8, 64, "Turns off False Color and Luma Waveform exposure tools.");
-            replace_ram_uxc_str(ram_uxc, 0x092f0, 78, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.");
-            replace_ram_uxc_str(ram_uxc, 0x1d1d0, 98, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.");
-            replace_ram_uxc_str(ram_uxc, 0x22074, 17, "Exposure Assist");
-            replace_ram_uxc_str(ram_uxc, 0x21f70, 74, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.");
-            replace_ram_uxc_str(ram_uxc, 0x05fe0, 20, "12-bit SRAW Video");
-            replace_ram_uxc_str(ram_uxc, 0x061ac, 12, "Off (MP4)");
-            replace_ram_uxc_str(ram_uxc, 0x061bc, 12, "SRAW LT");
-            replace_ram_uxc_str(ram_uxc, 0x061cc, 16, "SRAW HQ");
-            replace_ram_uxc_str(ram_uxc, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.");
-            replace_ram_uxc_str(ram_uxc, 0x060dc, 92, "12-bit SRAW LT + MP4 (~70 MB/s): 4240x2832 RAW + native camera playback.");
-            replace_ram_uxc_str(ram_uxc, 0x0613c, 108, "12-bit SRAW HQ + MP4 (~293 MB/s): 1:1 RDC6 Bayer + native playback (CFexpress Type A).");
-            replace_ram_uxc_str(ram_uxc, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD (+MP4).");
-        } else if (lang == 0x0f && ram_uxc[0x15a38] == 0x34 && ram_uxc[0x15a39] == 0x65) {
-            replace_ram_uxc_str(ram_uxc, 0x15a3f, 28, "1993 DOOM (E1M1)");
-            replace_ram_uxc_str(ram_uxc, 0x15a63, 28, "1993 DOOM (E1M1)");
-            replace_ram_uxc_str(ram_uxc, 0x3b750, 34, "Open Gate 3:2 Recording");
-            replace_ram_uxc_str(ram_uxc, 0x10360, 32, "\xee\x99\xa4" "Exposure Assist");
-            replace_ram_uxc_str(ram_uxc, 0x345f8, 26, "False Color");
-            replace_ram_uxc_str(ram_uxc, 0x34618, 51, "Waveform");
-            replace_ram_uxc_str(ram_uxc, 0x34650, 99, "FC + Waveform");
-            replace_ram_uxc_str(ram_uxc, 0x1024c, 134, "Turns off False Color and Luma Waveform exposure tools.");
-            replace_ram_uxc_str(ram_uxc, 0x102d8, 129, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.");
-            replace_ram_uxc_str(ram_uxc, 0x346b8, 209, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.");
-            replace_ram_uxc_str(ram_uxc, 0x3d440, 32, "Exposure Assist");
-            replace_ram_uxc_str(ram_uxc, 0x3d228, 158, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.");
-            replace_ram_uxc_str(ram_uxc, 0x0a2e0, 32, "12-bit SRAW Video");
-            replace_ram_uxc_str(ram_uxc, 0x0a614, 28, "Off (MP4)");
-            replace_ram_uxc_str(ram_uxc, 0x0a634, 28, "SRAW LT");
-            replace_ram_uxc_str(ram_uxc, 0x0a654, 20, "SRAW HQ");
-        }
+        uxc_patch_bank_00e3(reinterpret_cast<uint8_t *>(cand), 0U, safe_read_mem, uxc_ram_make_writable);
     }
 }
 
@@ -1957,43 +2046,24 @@ static void patch_uxc_ram_only(void) {
 }
 
 static void patch_uxc_doom_strings(void) {
-    long fd = sc4(56, -100, (long)"/tmp/jiritsu/string_english_f.uxc", 1, 0);
-    if (fd >= 0) {
-        static const uint8_t hdr32[4] = {0x32, 0x65, 0x1c, 0x1e};
-        static const uint8_t hdr33[4] = {0x33, 0x65, 0x1c, 0x1e};
-        static const uint8_t hdr34[7] = {0x34, 0x65, 0x1c, 0x1e, 0xee, 0x99, 0xa0};
-        static const uint8_t hdr35[7] = {0x35, 0x65, 0x1c, 0x1e, 0xee, 0x82, 0x8b};
-        static const uint8_t hdr36[4] = {0x36, 0x65, 0x1c, 0x1e};
-        sc4(68, fd, (long)hdr32, 4, 0x0c22c);
-        sc4(68, fd, (long)hdr33, 4, 0x0c278);
-        sc4(68, fd, (long)hdr34, 7, 0x0c2bc);
-        sc4(68, fd, (long)hdr35, 7, 0x0c2d8);
-        sc4(68, fd, (long)hdr36, 4, 0x0c2f4);
-        pwrite_uxc_str(fd, 0x20ff0, 4, "2.0x");
-        pwrite_uxc_str(fd, 0x2101c, 25, "Open Gate 3:2 3840x2560");
-        pwrite_uxc_str(fd, 0x0c2c3, 17, "1993 DOOM (E1M1)");
-        pwrite_uxc_str(fd, 0x0c2df, 17, "1993 DOOM (E1M1)");
-        pwrite_uxc_str(fd, 0x0c1d8, 82, "Launches classic 1993 DOOM (E1M1: Hangar) with music & sound effects.");
-        pwrite_uxc_str(fd, 0x0c230, 68, "Exits DOOM overlay and returns to normal camera display.");
-        pwrite_uxc_str(fd, 0x0c27c, 60, "Launches classic 1993 DOOM (E1M1: Hangar) on camera screen.");
-        pwrite_uxc_str(fd, 0x09344, 23, "\xee\x99\xa4" "Exposure Assist");
-        pwrite_uxc_str(fd, 0x1d164, 13, "False Color");
-        pwrite_uxc_str(fd, 0x1d178, 26, "Waveform");
-        pwrite_uxc_str(fd, 0x1d198, 51, "FC + Waveform");
-        pwrite_uxc_str(fd, 0x092a8, 64, "Turns off False Color and Luma Waveform exposure tools.");
-        pwrite_uxc_str(fd, 0x092f0, 78, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.");
-        pwrite_uxc_str(fd, 0x1d1d0, 98, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.");
-        pwrite_uxc_str(fd, 0x22074, 17, "Exposure Assist");
-        pwrite_uxc_str(fd, 0x21f70, 74, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.");
-        pwrite_uxc_str(fd, 0x05fe0, 20, "12-bit SRAW Video");
-        pwrite_uxc_str(fd, 0x061ac, 12, "Off (MP4)");
-        pwrite_uxc_str(fd, 0x061bc, 12, "SRAW LT");
-        pwrite_uxc_str(fd, 0x061cc, 16, "SRAW HQ");
-        pwrite_uxc_str(fd, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.");
-        pwrite_uxc_str(fd, 0x060dc, 92, "12-bit SRAW LT + MP4 (~70 MB/s): 4240x2832 RAW + native camera playback.");
-        pwrite_uxc_str(fd, 0x0613c, 108, "12-bit SRAW HQ + MP4 (~293 MB/s): 1:1 RDC6 Bayer + native playback (CFexpress Type A).");
-        pwrite_uxc_str(fd, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD (+MP4).");
-        sc4(57, fd, 0, 0, 0);
+    // Also refresh any staged RAM-tmpfs UXC file (/tmp_wbshd/string_*_f.uxc) if present
+    static const char *const kStagedUxcPaths[2] = {
+        "/tmp_wbshd/string_english_f.uxc",
+        "/tmp/jiritsu/string_english_f.uxc"
+    };
+    for (int i = 0; i < 2; ++i) {
+        long fd = sc4(56, -100, (long)kStagedUxcPaths[i], 2 /* O_RDWR */, 0);
+        if (fd >= 0) {
+            long fsz = sc4(62 /* lseek */, fd, 0, 2 /* SEEK_END */, 0);
+            if (fsz >= 0x8000 && fsz <= 0x60000) {
+                long map_va = sc6(222 /* mmap */, 0, fsz, 3 /* RW */, 1 /* MAP_SHARED */, fd, 0);
+                if (map_va > 0 && (uint64_t)map_va < 0xfffffffffffff000ULL) {
+                    uxc_patch_bank_00e3(reinterpret_cast<uint8_t *>(map_va), (uint32_t)fsz, 0, 0);
+                    sc4(215 /* munmap */, map_va, fsz, 0, 0);
+                }
+            }
+            sc4(57, fd, 0, 0, 0);
+        }
     }
     patch_uxc_ram_only();
 }
@@ -2050,8 +2120,8 @@ static inline int is_live_view_screen(void) {
     uint32_t detail = *(volatile uint32_t *)(g_appfw_base + 0x7f64ac0);
     uint32_t excl   = *(volatile uint32_t *)(g_appfw_base + 0x7f64b50);
     uint32_t yuv    = *(volatile uint32_t *)(g_appfw_base + 0x7f64b90);
-    uint32_t max_layout = (cur_sys == 3U) ? 2U : 1U;
-    return (layout <= max_layout) && (detail == 5U || detail == 0U) && (excl == 0U) && (yuv == 0U);
+    // layout: 0=SHOOT_NORMAL (LCD LV), 1=SHOOT_EVF (EVF LV); never match 2=PLAY during Playback->LV transition!
+    return (layout <= 1U) && (detail == 5U || detail == 0U) && (excl == 0U) && (yuv == 0U);
 }
 
 static inline int is_menu_closed(void) {
@@ -2620,7 +2690,6 @@ static void *assist_worker(void *) {
 
         uint32_t cur_sys = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
         uint32_t busy340 = *(volatile uint32_t *)(g_appfw_base + 0x7f72340);
-        uint32_t ee_b10  = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
         int want_draw = is_live_view_screen() && (mode != 0U || has_banner);
 
         if (!want_draw) {
@@ -2639,7 +2708,7 @@ static void *assist_worker(void *) {
         uint32_t last_cp32 = 0;
         uint64_t t_dma0 = assist_now_us();
 
-        if (mode != 0U && !g_dma_busy && busy340 == 0U && ee_b10 != 0U && g_uipc_base) {
+        if (mode != 0U && !g_dma_busy && busy340 == 0U && is_ee_running() && g_uipc_base) {
             g_assist_in_dma = 1;
             __sync_synchronize();
             if (!g_dma_busy) {
@@ -2989,23 +3058,23 @@ static void *og_worker(void *) {
         g_last_prio = prio;
         g_last_mode = (prio == 0) ? 1 : 2;
         g_applied_hw_mode = g_last_mode;
-        apply_all_og_patches(g_last_mode, "INIT_V33_SRAW12_NEON", 1);
+        apply_all_og_patches(g_last_mode, "INIT_V34_MULTILANG_V152", 1);
         uint32_t cur_sys = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
         uint32_t cur_opt = *(volatile uint32_t *)(g_appfw_base + 0x7f72268);
         uint32_t cur_exp = *(volatile uint32_t *)(g_appfw_base + 0x7f99b78);
         uint32_t busy340 = *(volatile uint32_t *)(g_appfw_base + 0x7f72340);
-        uint32_t ee_b10  = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
         uint32_t rec360  = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
         prev_sys = cur_sys;
         if (cur_sys == 4U && cur_opt == 2U) {
             g_was_usb = 1;
-        } else if (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && rec360 == 0U && !sraw::is_mpr_recording() && is_movie_or_sq_exp(cur_exp)) {
+        } else if (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && is_ee_running() && rec360 == 0U && !sraw::is_mpr_recording() && is_movie_or_sq_exp(cur_exp)) {
             // Immediately reconfigure Movie Format + EE right after patching CP RAM so CP does not stream stale 16:9 frames
             g_pending_sensor_restart = 0;
             execute_sensor_mode_bounce();
         }
     }
     uint32_t uxc_tick = 0;
+    uint32_t wbi2_tick = 0;
     uint32_t menu_closed_ticks = 4;
     uint32_t last_shut_mode = 0xffffffffU;
     uint32_t last_angle_val = 0xffffffffU;
@@ -3136,7 +3205,12 @@ static void *og_worker(void *) {
         *(volatile uint8_t *)(g_appfw_base + 0x7f84f2d) = 0;
         *(volatile uint8_t *)(g_appfw_base + 0x7f84f2e) = 0;
 
-        if (!is_menu_closed()) {
+        int menu_now_closed = is_menu_closed();
+        if (!menu_now_closed) {
+            if (menu_closed_ticks > 0U && !( *(volatile uint32_t *)(g_appfw_base + 0x7f72360) != 0U || sraw::is_mpr_recording() || sraw::is_busy() )) {
+                // Patch newly loaded UXC bank 0x00e3 in RAM immediately as MENU opens (supports all 34 languages)
+                patch_uxc_ram_only();
+            }
             menu_closed_ticks = 0U;
         } else if (menu_closed_ticks < 10U) {
             ++menu_closed_ticks;
@@ -3146,9 +3220,9 @@ static void *og_worker(void *) {
         uint32_t cur_opt = *(volatile uint32_t *)(g_appfw_base + 0x7f72268);
         uint32_t cur_exp = *(volatile uint32_t *)(g_appfw_base + 0x7f99b78);
         uint32_t busy340 = *(volatile uint32_t *)(g_appfw_base + 0x7f72340);
-        uint32_t ee_b10  = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
         uint32_t rec360  = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
         uint32_t prio    = *(volatile uint32_t *)(g_appfw_base + 0x7f83490);
+        int      ee_ok   = is_ee_running();
         int      any_rec = (rec360 != 0U || sraw::is_mpr_recording() || sraw::is_busy()) ? 1 : 0;
 
         if (g_desired_og_mode != 0) {
@@ -3184,7 +3258,7 @@ static void *og_worker(void *) {
             fh ^= *(volatile uint32_t *)(g_appfw_base + 0x7f82630) * 59U; // S&Q Frame Rate (Normal)
             fh ^= *(volatile uint32_t *)(g_appfw_base + 0x7f82660) * 61U; // S&Q Frame Rate (DCI)
             fh ^= (cur_exp << 16);
-            int in_movie_lv = (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && !any_rec && is_movie_or_sq_exp(cur_exp));
+            int in_movie_lv = (cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_ok && !any_rec && is_movie_or_sq_exp(cur_exp));
             if (in_movie_lv) {
                 if (sm != last_shut_mode || (sm == 1U && (ang != last_angle_val || fh != last_fps_hash || cur_sys != last_angle_sys))) {
                     int mode_off_transition = (last_shut_mode == 1U && sm == 0U);
@@ -3207,8 +3281,14 @@ static void *og_worker(void *) {
         }
 
         // SYSTEM_MODE_PLAY_STILL (4) + SYSTEM_MODE_OPTION_MASS_STORAGE_MTP (2) == USB Mass Storage
+        // SYSTEM_MODE_PLAY_MOVIE_STREAM (5) == In-Camera Movie Playback (requires full VDF + EE resync on return to SYS=3, Issue #5)
+        // SYSTEM_MODE_PLAY_STILL (4, opt=0) == Thumbnail/Still Playback (requires lightweight VDF CMD=0x0147 resync on return to SYS=3)
         if (cur_sys == 4U && cur_opt == 2U) {
             g_was_usb = 1;
+        } else if (cur_sys == 5U) {
+            g_was_movie_pb = 1;
+        } else if (cur_sys == 4U && cur_opt == 0U) {
+            g_was_still_pb = 1;
         }
 
         // Defer live Open Gate <-> 16:9 hardware patching until Sony's MENU is closed (~180ms settle)
@@ -3241,17 +3321,56 @@ static void *og_worker(void *) {
             patch_uxc_ram_only();
         }
 
+        // Volatile RAM WBI2 warm-wake CP resync (GitHub Issue #4):
+        // Short power-switch Off/On without --persistent resumes Linux RAM (im.elf + og_menu_daemon)
+        // via Sony WBI2 hibernation while CP cold-boots from NAND back to stock 16:9 (0x013ec2dc == 0x08700f00).
+        // Every ~1.5s while idle in Movie Live View with Open Gate On, probe 64B at 0x013ec2c0 and re-sync if reset.
+        if (g_last_mode == 1 && g_applied_hw_mode == 1 &&
+            !g_pending_sensor_restart && !g_was_usb && !g_was_movie_pb &&
+            cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_ok &&
+            !any_rec && !sraw::is_player_active() && menu_closed_ticks >= 5U &&
+            !g_dma_busy && !g_assist_in_dma && g_uipc_base) {
+            if ((++wbi2_tick % 25U) == 0U) {
+                uint32_t cp_vef_sentinel = 0U;
+                g_dma_busy = 1;
+                __sync_synchronize();
+                for (int w = 0; w < 40 && g_assist_in_dma; ++w) usleep(2000);
+                if (*(volatile uint64_t *)(g_uipc_base + 0x1b560 + 8) == 0) p_u_osal_init();
+                uint64_t sh_pa = 0;
+                uint8_t *sh_va = 0;
+                uint32_t sh_sz = 0;
+                if (sraw::shared_dmm_acquire(&sh_pa, &sh_va, &sh_sz) == 0) {
+                    if (sh_sz >= 0x10100U) {
+                        uint64_t dmm_phys = sh_pa + 0x10000ULL;
+                        uint8_t *buf = sh_va + 0x10000ULL;
+                        for (uint32_t i = 0; i < 64U; ++i) buf[i] = 0;
+                        if (my_sen_dma_cached(0, 0x013ec2c0U, dmm_phys, buf, 64U) == 0) {
+                            cp_vef_sentinel = *(const uint32_t *)(buf + 0x1cU);
+                        }
+                    }
+                    sraw::shared_dmm_release();
+                }
+                __sync_synchronize();
+                g_dma_busy = 0;
+                if (cp_vef_sentinel == 0x08700f00U) {
+                    apply_all_og_patches(1, "WBI2_WAKE_RESYNC", 1);
+                }
+            }
+        }
+
         // SYSTEM_MODE_REC_MOVIE == 3U: reconfigure CP sensor+VEF+DDX once Movie Live View is idle and MENU closed
-        if (!any_rec && !sraw::is_player_active() && (g_pending_sensor_restart || (g_was_usb && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U))) {
-            if (menu_closed_ticks >= 3U && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_b10 != 0U && is_movie_or_sq_exp(cur_exp)) {
+        if (!any_rec && !sraw::is_player_active() &&
+            (g_pending_sensor_restart || ((g_was_usb || g_was_movie_pb) && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_ok))) {
+            if (menu_closed_ticks >= 3U && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_ok && is_movie_or_sq_exp(cur_exp)) {
                 usleep(80000);
                 uint32_t s2 = *(volatile uint32_t *)(g_appfw_base + 0x7f721f8);
                 uint32_t o2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72268);
                 uint32_t x2 = *(volatile uint32_t *)(g_appfw_base + 0x7f99b78);
                 uint32_t b2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72340);
-                uint32_t e2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72b10);
                 uint32_t r2 = *(volatile uint32_t *)(g_appfw_base + 0x7f72360);
-                if (is_menu_closed() && s2 == 3U && o2 == 0U && b2 == 0U && e2 != 0U && r2 == 0U && !sraw::is_mpr_recording() && !sraw::is_busy() && is_movie_or_sq_exp(x2)) {
+                if (is_menu_closed() && s2 == 3U && o2 == 0U && b2 == 0U && is_ee_running() && r2 == 0U && !sraw::is_mpr_recording() && !sraw::is_busy() && is_movie_or_sq_exp(x2)) {
+                    g_was_movie_pb = 0;
+                    g_was_still_pb = 0;
                     if (g_was_usb) {
                         g_was_usb = 0;
                         patch_uxc_ram_only();
@@ -3271,6 +3390,18 @@ static void *og_worker(void *) {
                         sraw::run_diagnostic_probe(g_last_mode == 1);
                     }
                 }
+            }
+        } else if (!any_rec && !sraw::is_player_active() && g_was_still_pb &&
+                   menu_closed_ticks >= 3U && cur_sys == 3U && cur_opt == 0U && busy340 == 0U && ee_ok && is_movie_or_sq_exp(cur_exp)) {
+            usleep(60000);
+            if (is_menu_closed() &&
+                *(volatile uint32_t *)(g_appfw_base + 0x7f721f8) == 3U &&
+                *(volatile uint32_t *)(g_appfw_base + 0x7f72268) == 0U &&
+                *(volatile uint32_t *)(g_appfw_base + 0x7f72340) == 0U &&
+                is_ee_running()) {
+                g_was_still_pb = 0;
+                patch_viewport_table(g_last_mode);
+                refresh_yuv_viewport();
             }
         }
     }

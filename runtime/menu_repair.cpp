@@ -1,7 +1,8 @@
 #include <stdint.h>
+#include "uxc_multilang_patch.h"
 
 static char maps[131072];
-static uint8_t uxc_buf[163840];
+static uint8_t uxc_buf[327680];
 
 static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     register long x0 __asm__("x0") = a;
@@ -192,75 +193,12 @@ static void activate_leaf_and_opts(uint64_t base, uint32_t lid, uint32_t oid0, u
     for (uint32_t i = 0; i < cnt; ++i)
         activate_cache_entry(base, 0x75564e0, oid0 + i, 0, 0);
 }
-static void replace_uxc_buf_at(uint8_t *buf, uint32_t off, uint32_t max_len, const char *str, int do_mprotect) {
-    if (do_mprotect) {
-        uint64_t p1 = ((uint64_t)(buf + off)) & ~0xfffUL;
-        uint64_t p2 = ((uint64_t)(buf + off + max_len)) & ~0xfffUL;
-        sc4(226, (long)p1, 0x1000, 3, 0);
-        if (p2 != p1) sc4(226, (long)p2, 0x1000, 3, 0);
-    }
-    for (uint32_t i = 0; i < max_len; ++i) buf[off + i] = 0;
-    for (uint32_t i = 0; str[i] && i < max_len; ++i) buf[off + i] = (uint8_t)str[i];
-}
-static void apply_uxc_patches_to_buf(uint8_t *buf, int do_mprotect) {
-    if (!buf) return;
-    if (buf[0] != 0x75 || buf[1] != 0x78 || buf[2] != 0x63 || buf[3] != 0x07) return;
-    if (buf[10] != 0xe3 || buf[11] != 0x00) return;
-    uint8_t lang = buf[8];
-    if (lang == 0x08 && buf[0x0c2bc] == 0x34 && buf[0x0c2bd] == 0x65) {
-        if (do_mprotect) {
-            sc4(226, (long)(((uint64_t)(buf + 0x0c100)) & ~0xfffUL), 0x2000, 3, 0);
-            sc4(226, (long)(((uint64_t)(buf + 0x20600)) & ~0xfffUL), 0x2000, 3, 0);
-        }
-        buf[0x0c2bc + 4] = 0xee; buf[0x0c2bc + 5] = 0x99; buf[0x0c2bc + 6] = 0xa0;
-        buf[0x0c2d8 + 4] = 0xee; buf[0x0c2d8 + 5] = 0x82; buf[0x0c2d8 + 6] = 0x8b;
-        replace_uxc_buf_at(buf, 0x20ff0, 4, "2.0x", do_mprotect);
-        replace_uxc_buf_at(buf, 0x2101c, 25, "Open Gate 3:2 Recording", do_mprotect);
-        replace_uxc_buf_at(buf, 0x2065c, 139, "Switches between Full-Frame 3:2 Open Gate (4240x2826 -> 3840x2560) and standard 16:9 4K movie recording.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x206ec, 105, "Records Full-Frame 3:2 Open Gate (4240x2826 sensor -> 3840x2560 MP4, SAR 27:32).", do_mprotect);
-        replace_uxc_buf_at(buf, 0x207d4, 135, "Sets Full-Frame 3:2 Open Gate (4240x2826 -> 3840x2560, SAR 27:32) or standard 16:9 4K movie recording.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x2087c, 112, "Records standard 16:9 4K movie format (4240x2385 sensor -> 3840x2160 MP4, SAR 1:1).", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0c2c3, 17, "1993 DOOM (E1M1)", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0c2df, 17, "1993 DOOM (E1M1)", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0c1d8, 82, "Launches classic 1993 DOOM (E1M1: Hangar) with music & sound effects.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0c230, 68, "Exits DOOM overlay and returns to normal camera display.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0c27c, 60, "Launches classic 1993 DOOM (E1M1: Hangar) on camera screen.", do_mprotect);
-        // Exposure Assist menu (leaf 0x43e) & native Custom Key (0x59e / 0x5b4)
-        replace_uxc_buf_at(buf, 0x09344, 23, "\xee\x99\xa4" "Exposure Assist", do_mprotect);
-        replace_uxc_buf_at(buf, 0x1d164, 13, "False Color", do_mprotect);
-        replace_uxc_buf_at(buf, 0x1d178, 26, "Waveform", do_mprotect);
-        replace_uxc_buf_at(buf, 0x1d198, 51, "FC + Waveform", do_mprotect);
-        replace_uxc_buf_at(buf, 0x092a8, 64, "Turns off False Color and Luma Waveform exposure tools.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x092f0, 78, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x1d1d0, 98, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x22074, 17, "Exposure Assist", do_mprotect);
-        replace_uxc_buf_at(buf, 0x21f70, 74, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.", do_mprotect);
-        // 12-bit SRAW Video menu (repurposed Video Light Mode leaf 0x476 @ 0x58610f8, oid 0xdc0..0xdc3)
-        replace_uxc_buf_at(buf, 0x05fe0, 20, "12-bit SRAW Video", do_mprotect);
-        replace_uxc_buf_at(buf, 0x061ac, 12, "Off (MP4)", do_mprotect);
-        replace_uxc_buf_at(buf, 0x061bc, 12, "SRAW LT", do_mprotect);
-        replace_uxc_buf_at(buf, 0x061cc, 16, "SRAW HQ", do_mprotect);
-        replace_uxc_buf_at(buf, 0x06088, 80, "Records normal Sony XAVC MP4 video on the Movie REC button.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x060dc, 92, "12-bit SRAW LT (~128 MB/s): full 4240x2832 Open Gate RAW for regular SD cards.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0613c, 108, "12-bit SRAW HQ (~293 MB/s): 1:1 hardware RDC6 12-bit Bayer for CFexpress Type A cards.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0604c, 56, "Auto: SRAW HQ on CFexpress, SRAW LT on SD card.", do_mprotect);
-    } else if (lang == 0x0f && buf[0x15a38] == 0x34 && buf[0x15a39] == 0x65) {
-        replace_uxc_buf_at(buf, 0x15a3f, 28, "1993 DOOM (E1M1)", do_mprotect);
-        replace_uxc_buf_at(buf, 0x15a63, 28, "1993 DOOM (E1M1)", do_mprotect);
-        replace_uxc_buf_at(buf, 0x3b750, 34, "Open Gate 3:2 Recording", do_mprotect);
-        replace_uxc_buf_at(buf, 0x10360, 32, "\xee\x99\xa4" "Exposure Assist", do_mprotect);
-        replace_uxc_buf_at(buf, 0x345f8, 26, "False Color", do_mprotect);
-        replace_uxc_buf_at(buf, 0x34618, 51, "Waveform", do_mprotect);
-        replace_uxc_buf_at(buf, 0x34650, 99, "FC + Waveform", do_mprotect);
-        replace_uxc_buf_at(buf, 0x1024c, 134, "Turns off False Color and Luma Waveform exposure tools.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x102d8, 129, "Live ARRI False Color / Luma Waveform. Assignable to any Custom Key.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x346b8, 209, "Live ARRI False Color & Luma Waveform (S-Log3 / Rec.709). Assignable to any Custom Key.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x3d440, 32, "Exposure Assist", do_mprotect);
-        replace_uxc_buf_at(buf, 0x3d228, 158, "Cycles Exposure Assist: Off -> False Color -> Waveform -> FC+Waveform.", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0a2e0, 32, "12-bit SRAW Video", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0a614, 28, "Off (MP4)", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0a634, 28, "SRAW LT", do_mprotect);
-        replace_uxc_buf_at(buf, 0x0a654, 20, "SRAW HQ", do_mprotect);
+static void uxc_make_writable(uint64_t addr, uint32_t len) {
+    if (len == 0U) return;
+    uint64_t p1 = addr & ~0xfffUL;
+    uint64_t p2 = (addr + len - 1ULL) & ~0xfffUL;
+    for (uint64_t p = p1; p <= p2; p += 0x1000UL) {
+        sc4(226, (long)p, 0x1000, 3, 0);
     }
 }
 static int g_pfd[2] = {-1, -1};
@@ -278,10 +216,7 @@ static void try_patch_uxc_cand(uint64_t cand) {
     if (safe_read_mem(cand, hdr, 16) &&
         hdr[0] == 0x75 && hdr[1] == 0x78 && hdr[2] == 0x63 && hdr[3] == 0x07 &&
         hdr[10] == 0xe3 && hdr[11] == 0x00) {
-        uint32_t probe_off = (hdr[8] == 0x0f) ? 0x3d500U : 0x22100U;
-        if (safe_read_mem(cand + probe_off, hdr, 16)) {
-            apply_uxc_patches_to_buf(reinterpret_cast<uint8_t *>(cand), 1);
-        }
+        uxc_patch_bank_00e3(reinterpret_cast<uint8_t *>(cand), 0U, safe_read_mem, uxc_make_writable);
     }
 }
 static void try_patch_bank_obj(uint64_t bank_obj) {
@@ -346,11 +281,11 @@ static void patch_uxc_in_ram() {
         g_pfd[0] = g_pfd[1] = -1;
     }
 }
-static void patch_uxc_strings() {
+static void bind_patch_one_uxc(const char *src_path, const char *tmp_path) {
     for (int i = 0; i < 64; ++i) {
-        if (sc4(39, (long)"/usr/share/app/string_english_f.uxc", 2 /* MNT_DETACH */, 0, 0) != 0) break;
+        if (sc4(39, (long)src_path, 2 /* MNT_DETACH */, 0, 0) != 0) break;
     }
-    long fd = sc4(56, -100, (long)"/usr/share/app/string_english_f.uxc", 0, 0);
+    long fd = sc4(56, -100, (long)src_path, 0, 0);
     if (fd >= 0) {
         long used = 0;
         while (used < (long)sizeof(uxc_buf)) {
@@ -359,13 +294,60 @@ static void patch_uxc_strings() {
             used += got;
         }
         sc4(57, fd, 0, 0, 0);
-        if (used >= 0x21100) {
-            apply_uxc_patches_to_buf(uxc_buf, 0);
-            long ofd = sc4(56, -100, (long)"/tmp/jiritsu/string_english_f.uxc", 1 | 64 | 512, 0644);
-            if (ofd >= 0) {
-                sc4(64, ofd, (long)uxc_buf, used, 0);
-                sc4(57, ofd, 0, 0, 0);
-                sc5(40, (long)"/tmp/jiritsu/string_english_f.uxc", (long)"/usr/share/app/string_english_f.uxc", 0, 4096 /* MS_BIND */, 0);
+        if (used >= 0x8000 && used < (long)sizeof(uxc_buf)) {
+            if (uxc_patch_bank_00e3(uxc_buf, (uint32_t)used, 0, 0) > 0U) {
+                long ofd = sc4(56, -100, (long)tmp_path, 1 | 64 | 512, 0644);
+                if (ofd >= 0) {
+                    sc4(64, ofd, (long)uxc_buf, used, 0);
+                    sc4(57, ofd, 0, 0, 0);
+                    sc5(40, (long)tmp_path, (long)src_path, 0, 4096 /* MS_BIND */, 0);
+                }
+            }
+        }
+    }
+}
+static int starts_with(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (*s++ != *prefix++) return 0;
+    }
+    return 1;
+}
+static void patch_uxc_strings() {
+    // Stage bind-mounted UXC files in RAM tmpfs (/tmp_wbshd) instead of /tmp/jiritsu NAND partition,
+    // and remove legacy /tmp/jiritsu/string_english_f.uxc once detached to free ~154 KB on /tmp/jiritsu.
+    bind_patch_one_uxc("/usr/share/app/string_english_f.uxc", "/tmp_wbshd/string_english_f.uxc");
+    sc4(35 /* unlinkat */, -100, (long)"/tmp/jiritsu/string_english_f.uxc", 0, 0);
+
+    // Also detect any currently open non-English /usr/share/app/string_*_f.uxc via /proc/self/fd
+    // and bind-mount a patched RAM copy so opening MENU for the first time shows labels immediately.
+    for (int fdn = 3; fdn < 128; ++fdn) {
+        char fd_path[32];
+        int p = 0;
+        const char *pfx = "/proc/self/fd/";
+        while (pfx[p]) { fd_path[p] = pfx[p]; ++p; }
+        if (fdn >= 100) { fd_path[p++] = (char)('0' + (fdn / 100)); }
+        if (fdn >= 10)  { fd_path[p++] = (char)('0' + ((fdn / 10) % 10)); }
+        fd_path[p++] = (char)('0' + (fdn % 10));
+        fd_path[p] = 0;
+        char link_buf[128];
+        long rl = sc4(78 /* readlinkat */, -100, (long)fd_path, (long)link_buf, sizeof(link_buf) - 1);
+        if (rl > 24 && rl < (long)sizeof(link_buf)) {
+            link_buf[rl] = 0;
+            if (starts_with(link_buf, "/usr/share/app/string_") &&
+                contains(link_buf, "_f.uxc") &&
+                !contains(link_buf, "string_english_f.uxc") &&
+                !contains(link_buf, "string_canadianfrench_f.uxc")) {
+                char dst_buf[128];
+                const char *dp = "/tmp_wbshd/";
+                int di = 0;
+                while (dp[di]) { dst_buf[di] = dp[di]; ++di; }
+                const char *bn = link_buf + 15; // after "/usr/share/app/"
+                while (*bn && di < 120) { dst_buf[di++] = *bn++; }
+                dst_buf[di] = 0;
+                bind_patch_one_uxc(link_buf, dst_buf);
+                // If Canadian French is active, French base pack is also open or needed:
+            } else if (starts_with(link_buf, "/usr/share/app/string_canadianfrench_f.uxc")) {
+                bind_patch_one_uxc("/usr/share/app/string_french_f.uxc", "/tmp_wbshd/string_french_f.uxc");
             }
         }
     }
